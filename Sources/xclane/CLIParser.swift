@@ -1,0 +1,796 @@
+import Foundation
+import XCLaneCore
+
+public struct XcodeBuildCommandOptions: Sendable, Equatable {
+    public var fromDir: String?
+    public var slot: Int?
+    public var waitSeconds: Int?
+    public var noYield: Bool
+    public var noCache: Bool
+    public var simSlot: Bool?
+    public var simDevice: String?
+    public var simOS: String?
+    public var productsDir: String?
+    public var json: Bool
+    public var summary: Bool
+    public var quiet: Bool
+    public var stallTimeoutSeconds: Int?
+    public var xcodebuildArgs: [String]
+
+    public init(
+        fromDir: String? = nil,
+        slot: Int? = nil,
+        waitSeconds: Int? = nil,
+        noYield: Bool = false,
+        noCache: Bool = false,
+        simSlot: Bool? = nil,
+        simDevice: String? = nil,
+        simOS: String? = nil,
+        productsDir: String? = nil,
+        json: Bool = false,
+        summary: Bool = false,
+        quiet: Bool = false,
+        stallTimeoutSeconds: Int? = nil,
+        xcodebuildArgs: [String] = []
+    ) {
+        self.fromDir = fromDir
+        self.slot = slot
+        self.waitSeconds = waitSeconds
+        self.noYield = noYield
+        self.noCache = noCache
+        self.simSlot = simSlot
+        self.simDevice = simDevice
+        self.simOS = simOS
+        self.productsDir = productsDir
+        self.json = json
+        self.summary = summary
+        self.quiet = quiet
+        self.stallTimeoutSeconds = stallTimeoutSeconds
+        self.xcodebuildArgs = xcodebuildArgs
+    }
+}
+
+public struct RunCommandOptions: Sendable, Equatable {
+    public var fromDir: String?
+    public var slot: Int?
+    public var waitSeconds: Int?
+    public var noYield: Bool
+    public var noCache: Bool
+    public var json: Bool
+    public var quiet: Bool
+    public var stallTimeoutSeconds: Int?
+    public var command: [String]
+
+    public init(
+        fromDir: String? = nil,
+        slot: Int? = nil,
+        waitSeconds: Int? = nil,
+        noYield: Bool = false,
+        noCache: Bool = false,
+        json: Bool = false,
+        quiet: Bool = false,
+        stallTimeoutSeconds: Int? = nil,
+        command: [String] = []
+    ) {
+        self.fromDir = fromDir
+        self.slot = slot
+        self.waitSeconds = waitSeconds
+        self.noYield = noYield
+        self.noCache = noCache
+        self.json = json
+        self.quiet = quiet
+        self.stallTimeoutSeconds = stallTimeoutSeconds
+        self.command = command
+    }
+}
+
+public enum SlotsSubcommand: Sendable, Equatable {
+    case list(fromDir: String?, json: Bool, sizes: Bool)
+    case remove(fromDir: String?, slotNumber: Int?, all: Bool, yes: Bool, json: Bool)
+    case prune(json: Bool)
+}
+
+public enum SimSubcommand: Sendable, Equatable {
+    case list(json: Bool)
+    case lease(device: String?, osVersion: String?, waitSeconds: Int?, json: Bool)
+    case release(udid: String, json: Bool)
+    case prune(idleDays: Int?, json: Bool)
+}
+
+public enum GUILockSubcommand: Sendable, Equatable {
+    case acquire(id: String, label: String, ttlSeconds: Int?, json: Bool)
+    case release(id: String, json: Bool)
+    case status(json: Bool)
+}
+
+public enum PluginClient: String, Codable, Sendable, CaseIterable {
+    case antigravity
+    case claude
+    case codex
+    case all
+}
+
+public enum PluginSubcommand: Sendable, Equatable {
+    case install(
+        sourceDir: String?,
+        binaryDir: String?,
+        pluginDir: String?,
+        client: PluginClient,
+        skipBinary: Bool,
+        json: Bool
+    )
+}
+
+public enum CLICommand: Sendable, Equatable {
+    case xcodebuild(XcodeBuildCommandOptions)
+    case run(RunCommandOptions)
+    case mcp
+    case status(fromDir: String?, json: Bool, sizes: Bool)
+    case slots(SlotsSubcommand)
+    case sim(SimSubcommand)
+    case guiLock(GUILockSubcommand)
+    case doctor(fromDir: String?, json: Bool, checkEnv: Bool)
+    case commands(json: Bool)
+    case plugin(PluginSubcommand)
+    case version
+    case help(topic: String?)
+}
+
+public enum CLIParser {
+    public static let versionString = "0.1.0"
+
+    public static func parse(_ argv: [String]) throws(XCLaneError) -> CLICommand {
+        let args = Array(argv.dropFirst())
+        guard let first = args.first else {
+            return .help(topic: nil)
+        }
+
+        let rest = Array(args.dropFirst())
+        switch first {
+        case "--version", "-V", "version":
+            return .version
+        case "--help", "-h", "help":
+            return .help(topic: rest.first)
+        case "xcodebuild":
+            if wantsHelpBeforePassthrough(
+                rest,
+                valueFlags: [
+                    "--from", "--slot", "--wait", "--sim-device", "--sim-os",
+                    "--products", "--products-to", "--stall-timeout",
+                ],
+                boolFlags: [
+                    "--no-wait", "--no-yield", "--no-cache", "--sim-slot", "--no-sim-slot",
+                    "--json", "--summary", "--quiet",
+                ]
+            ) {
+                return .help(topic: "xcodebuild")
+            }
+            return .xcodebuild(try parseXcodebuild(rest))
+        case "run":
+            if wantsHelpBeforePassthrough(
+                rest,
+                valueFlags: ["--from", "--slot", "--wait", "--stall-timeout"],
+                boolFlags: ["--no-wait", "--no-yield", "--no-cache", "--json", "--quiet"]
+            ) {
+                return .help(topic: "run")
+            }
+            return .run(try parseRun(rest))
+        case "mcp":
+            if rest.contains("--help") || rest.contains("-h") {
+                return .help(topic: "mcp")
+            }
+            return .mcp
+        case "status":
+            if rest.contains("--help") || rest.contains("-h") {
+                return .help(topic: "status")
+            }
+            var fromDir: String?
+            var json = false
+            var sizes = false
+            var i = 0
+            while i < rest.count {
+                let arg = rest[i]
+                switch arg {
+                case "--from": fromDir = try parseStringValue(args: rest, index: &i, flag: "--from")
+                case "--json": json = true
+                case "--sizes": sizes = true
+                default:
+                    throw XCLaneError(.usageError, "Unknown option for status: \(arg)")
+                }
+                i += 1
+            }
+            return .status(fromDir: fromDir, json: json, sizes: sizes)
+        case "slots":
+            if rest.contains("--help") || rest.contains("-h") {
+                return .help(topic: "slots")
+            }
+            return .slots(try parseSlots(rest))
+        case "sim":
+            if rest.contains("--help") || rest.contains("-h") {
+                return .help(topic: "sim")
+            }
+            return .sim(try parseSim(rest))
+        case "gui-lock":
+            if rest.contains("--help") || rest.contains("-h") {
+                return .help(topic: "gui-lock")
+            }
+            return .guiLock(try parseGUILock(rest))
+        case "doctor":
+            if rest.contains("--help") || rest.contains("-h") {
+                return .help(topic: "doctor")
+            }
+            var fromDir: String?
+            var json = false
+            var checkEnv = false
+            var i = 0
+            while i < rest.count {
+                let arg = rest[i]
+                switch arg {
+                case "--from": fromDir = try parseStringValue(args: rest, index: &i, flag: "--from")
+                case "--json": json = true
+                case "--env": checkEnv = true
+                default:
+                    throw XCLaneError(.usageError, "Unknown option for doctor: \(arg)")
+                }
+                i += 1
+            }
+            return .doctor(fromDir: fromDir, json: json, checkEnv: checkEnv)
+        case "commands":
+            if rest.contains("--help") || rest.contains("-h") {
+                return .help(topic: "commands")
+            }
+            var json = false
+            for arg in rest {
+                if arg == "--json" {
+                    json = true
+                } else {
+                    throw XCLaneError(.usageError, "Unknown option for commands: \(arg)")
+                }
+            }
+            return .commands(json: json)
+        case "plugin":
+            if rest.contains("--help") || rest.contains("-h") {
+                return .help(topic: "plugin")
+            }
+            return .plugin(try parsePlugin(rest))
+        default:
+            throw XCLaneError(
+                .usageError,
+                "Unknown command: \(first)",
+                hint: "Run `xclane --help` or `xclane commands --json` to see available commands.",
+                next: [NextAction(command: "xclane --help", why: "show usage")]
+            )
+        }
+    }
+
+    private static func parseXcodebuild(_ args: [String]) throws(XCLaneError) -> XcodeBuildCommandOptions {
+        var opts = XcodeBuildCommandOptions()
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
+            if arg == "--" {
+                opts.xcodebuildArgs.append(contentsOf: args[(i + 1)...])
+                break
+            }
+            switch arg {
+            case "--from":
+                opts.fromDir = try parseStringValue(args: args, index: &i, flag: "--from")
+            case "--slot":
+                opts.slot = try parseIntValue(args: args, index: &i, flag: "--slot", min: 1)
+            case "--wait":
+                opts.waitSeconds = try parseIntValue(args: args, index: &i, flag: "--wait", min: 0)
+            case "--no-wait":
+                opts.waitSeconds = 0
+            case "--no-yield":
+                opts.noYield = true
+            case "--no-cache":
+                opts.noCache = true
+            case "--sim-slot":
+                opts.simSlot = true
+            case "--no-sim-slot":
+                opts.simSlot = false
+            case "--sim-device":
+                opts.simDevice = try parseStringValue(args: args, index: &i, flag: "--sim-device")
+            case "--sim-os":
+                opts.simOS = try parseStringValue(args: args, index: &i, flag: "--sim-os")
+            case "--products", "--products-to":
+                opts.productsDir = try parseStringValue(args: args, index: &i, flag: arg)
+            case "--json":
+                opts.json = true
+            case "--summary":
+                opts.summary = true
+            case "--quiet":
+                opts.quiet = true
+            case "--stall-timeout":
+                opts.stallTimeoutSeconds = try parseIntValue(args: args, index: &i, flag: "--stall-timeout", min: 0)
+            default:
+                opts.xcodebuildArgs.append(contentsOf: args[i...])
+                i = args.count
+                continue
+            }
+            i += 1
+        }
+        return opts
+    }
+
+    private static func parseRun(_ args: [String]) throws(XCLaneError) -> RunCommandOptions {
+        var opts = RunCommandOptions()
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
+            if arg == "--" {
+                opts.command = Array(args[(i + 1)...])
+                break
+            }
+            switch arg {
+            case "--from":
+                opts.fromDir = try parseStringValue(args: args, index: &i, flag: "--from")
+            case "--slot":
+                opts.slot = try parseIntValue(args: args, index: &i, flag: "--slot", min: 1)
+            case "--wait":
+                opts.waitSeconds = try parseIntValue(args: args, index: &i, flag: "--wait", min: 0)
+            case "--no-wait":
+                opts.waitSeconds = 0
+            case "--no-yield":
+                opts.noYield = true
+            case "--no-cache":
+                opts.noCache = true
+            case "--json":
+                opts.json = true
+            case "--quiet":
+                opts.quiet = true
+            case "--stall-timeout":
+                opts.stallTimeoutSeconds = try parseIntValue(args: args, index: &i, flag: "--stall-timeout", min: 0)
+            default:
+                opts.command = Array(args[i...])
+                i = args.count
+                continue
+            }
+            i += 1
+        }
+        if opts.command.isEmpty {
+            throw XCLaneError(
+                .usageError,
+                "`xclane run` requires a command after `--`",
+                hint: "Example: xclane run -- swift test"
+            )
+        }
+        return opts
+    }
+
+    private static func parseSlots(_ args: [String]) throws(XCLaneError) -> SlotsSubcommand {
+        guard let sub = args.first else {
+            return .list(fromDir: nil, json: false, sizes: false)
+        }
+        let rest = Array(args.dropFirst())
+        switch sub {
+        case "list":
+            var fromDir: String?
+            var json = false
+            var sizes = false
+            var i = 0
+            while i < rest.count {
+                let arg = rest[i]
+                switch arg {
+                case "--from": fromDir = try parseStringValue(args: rest, index: &i, flag: "--from")
+                case "--json": json = true
+                case "--sizes": sizes = true
+                default: throw XCLaneError(.usageError, "Unknown option for `slots list`: \(arg)")
+                }
+                i += 1
+            }
+            return .list(fromDir: fromDir, json: json, sizes: sizes)
+        case "remove":
+            var fromDir: String?
+            var slotNumber: Int?
+            var all = false
+            var yes = false
+            var json = false
+            var i = 0
+            while i < rest.count {
+                let arg = rest[i]
+                switch arg {
+                case "--from": fromDir = try parseStringValue(args: rest, index: &i, flag: "--from")
+                case "--all": all = true
+                case "--yes", "-y", "--confirm": yes = true
+                case "--json": json = true
+                case "--slot":
+                    slotNumber = try parseIntValue(args: rest, index: &i, flag: "--slot", min: 1)
+                default:
+                    if let n = Int(arg), n >= 1, slotNumber == nil {
+                        slotNumber = n
+                    } else {
+                        throw XCLaneError(.usageError, "Unknown option for `slots remove`: \(arg)")
+                    }
+                }
+                i += 1
+            }
+            if !all && slotNumber == nil {
+                throw XCLaneError(
+                    .usageError,
+                    "`slots remove` requires a slot number or `--all`",
+                    hint: "Example: xclane slots remove 1 --yes"
+                )
+            }
+            return .remove(fromDir: fromDir, slotNumber: slotNumber, all: all, yes: yes, json: json)
+        case "prune":
+            var json = false
+            for arg in rest {
+                if arg == "--json" {
+                    json = true
+                } else {
+                    throw XCLaneError(.usageError, "Unknown option for `slots prune`: \(arg)")
+                }
+            }
+            return .prune(json: json)
+        default:
+            throw XCLaneError(.usageError, "Unknown slots subcommand: \(sub)", hint: "Use list, remove, or prune.")
+        }
+    }
+
+    private static func parseSim(_ args: [String]) throws(XCLaneError) -> SimSubcommand {
+        guard let sub = args.first else {
+            return .list(json: false)
+        }
+        let rest = Array(args.dropFirst())
+        switch sub {
+        case "list":
+            var json = false
+            for arg in rest {
+                if arg == "--json" {
+                    json = true
+                } else {
+                    throw XCLaneError(.usageError, "Unknown option for `sim list`: \(arg)")
+                }
+            }
+            return .list(json: json)
+        case "lease":
+            var device: String?
+            var osVersion: String?
+            var waitSeconds: Int?
+            var json = false
+            var i = 0
+            while i < rest.count {
+                let arg = rest[i]
+                switch arg {
+                case "--device":
+                    device = try parseStringValue(args: rest, index: &i, flag: "--device")
+                case "--os":
+                    osVersion = try parseStringValue(args: rest, index: &i, flag: "--os")
+                case "--wait":
+                    waitSeconds = try parseIntValue(args: rest, index: &i, flag: "--wait", min: 0)
+                case "--json":
+                    json = true
+                default:
+                    throw XCLaneError(.usageError, "Unknown option for `sim lease`: \(arg)")
+                }
+                i += 1
+            }
+            return .lease(device: device, osVersion: osVersion, waitSeconds: waitSeconds, json: json)
+        case "release":
+            var udid: String?
+            var json = false
+            var i = 0
+            while i < rest.count {
+                let arg = rest[i]
+                switch arg {
+                case "--udid":
+                    udid = try parseStringValue(args: rest, index: &i, flag: "--udid")
+                case "--json":
+                    json = true
+                default:
+                    if udid == nil && !arg.hasPrefix("-") {
+                        udid = arg
+                    } else {
+                        throw XCLaneError(.usageError, "Unknown option for `sim release`: \(arg)")
+                    }
+                }
+                i += 1
+            }
+            guard let udid, !udid.isEmpty else {
+                throw XCLaneError(.usageError, "`sim release` requires a simulator UDID")
+            }
+            return .release(udid: udid, json: json)
+        case "prune":
+            var idleDays: Int?
+            var json = false
+            var i = 0
+            while i < rest.count {
+                let arg = rest[i]
+                switch arg {
+                case "--idle-days":
+                    idleDays = try parseIntValue(args: rest, index: &i, flag: "--idle-days", min: 0)
+                case "--json":
+                    json = true
+                default:
+                    throw XCLaneError(.usageError, "Unknown option for `sim prune`: \(arg)")
+                }
+                i += 1
+            }
+            return .prune(idleDays: idleDays, json: json)
+        default:
+            throw XCLaneError(.usageError, "Unknown sim subcommand: \(sub)", hint: "Use list, lease, release, or prune.")
+        }
+    }
+
+    private static func parseGUILock(_ args: [String]) throws(XCLaneError) -> GUILockSubcommand {
+        guard let sub = args.first else {
+            return .status(json: false)
+        }
+        let rest = Array(args.dropFirst())
+        switch sub {
+        case "acquire":
+            var id: String?
+            var label = "XcodeGUI"
+            var ttlSeconds: Int?
+            var json = false
+            var i = 0
+            while i < rest.count {
+                let arg = rest[i]
+                switch arg {
+                case "--id":
+                    id = try parseStringValue(args: rest, index: &i, flag: "--id")
+                case "--label":
+                    label = try parseStringValue(args: rest, index: &i, flag: "--label")
+                case "--ttl":
+                    ttlSeconds = try parseIntValue(args: rest, index: &i, flag: "--ttl", min: 1)
+                case "--json":
+                    json = true
+                default:
+                    throw XCLaneError(.usageError, "Unknown option for `gui-lock acquire`: \(arg)")
+                }
+                i += 1
+            }
+            guard let id, !id.isEmpty else {
+                throw XCLaneError(.usageError, "`gui-lock acquire` requires `--id <lease-id>`")
+            }
+            return .acquire(id: id, label: label, ttlSeconds: ttlSeconds, json: json)
+        case "release":
+            var id: String?
+            var json = false
+            var i = 0
+            while i < rest.count {
+                let arg = rest[i]
+                switch arg {
+                case "--id":
+                    id = try parseStringValue(args: rest, index: &i, flag: "--id")
+                case "--json":
+                    json = true
+                default:
+                    if id == nil && !arg.hasPrefix("-") {
+                        id = arg
+                    } else {
+                        throw XCLaneError(.usageError, "Unknown option for `gui-lock release`: \(arg)")
+                    }
+                }
+                i += 1
+            }
+            guard let id, !id.isEmpty else {
+                throw XCLaneError(.usageError, "`gui-lock release` requires `--id <lease-id>`")
+            }
+            return .release(id: id, json: json)
+        case "status":
+            var json = false
+            for arg in rest {
+                if arg == "--json" {
+                    json = true
+                } else {
+                    throw XCLaneError(.usageError, "Unknown option for `gui-lock status`: \(arg)")
+                }
+            }
+            return .status(json: json)
+        default:
+            throw XCLaneError(.usageError, "Unknown gui-lock subcommand: \(sub)", hint: "Use acquire, release, or status.")
+        }
+    }
+
+    private static func parsePlugin(_ args: [String]) throws(XCLaneError) -> PluginSubcommand {
+        guard let sub = args.first else {
+            throw XCLaneError(.usageError, "`plugin` requires a subcommand (install)")
+        }
+        let rest = Array(args.dropFirst())
+        switch sub {
+        case "install":
+            var sourceDir: String?
+            var binaryDir: String?
+            var pluginDir: String?
+            var client: PluginClient = .antigravity
+            var skipBinary = false
+            var json = false
+            var i = 0
+            while i < rest.count {
+                let arg = rest[i]
+                switch arg {
+                case "--source-dir":
+                    sourceDir = try parseStringValue(args: rest, index: &i, flag: "--source-dir")
+                case "--binary-dir":
+                    binaryDir = try parseStringValue(args: rest, index: &i, flag: "--binary-dir")
+                case "--plugin-dir":
+                    pluginDir = try parseStringValue(args: rest, index: &i, flag: "--plugin-dir")
+                case "--client":
+                    let raw = try parseStringValue(args: rest, index: &i, flag: "--client")
+                    guard let parsed = PluginClient(rawValue: raw.lowercased()) else {
+                        throw XCLaneError(
+                            .usageError,
+                            "Unknown client '\(raw)' (expected antigravity, claude, codex, or all)"
+                        )
+                    }
+                    client = parsed
+                case "--skip-binary":
+                    skipBinary = true
+                case "--json":
+                    json = true
+                default:
+                    throw XCLaneError(.usageError, "Unknown option for `plugin install`: \(arg)")
+                }
+                i += 1
+            }
+            return .install(
+                sourceDir: sourceDir,
+                binaryDir: binaryDir,
+                pluginDir: pluginDir,
+                client: client,
+                skipBinary: skipBinary,
+                json: json
+            )
+        default:
+            throw XCLaneError(.usageError, "Unknown plugin subcommand: \(sub)", hint: "Use `xclane plugin install`.")
+        }
+    }
+
+    private static func parseIntValue(
+        args: [String],
+        index: inout Int,
+        flag: String,
+        min: Int
+    ) throws(XCLaneError) -> Int {
+        guard index + 1 < args.count else {
+            throw XCLaneError(.usageError, "\(flag) requires an integer value")
+        }
+        index += 1
+        guard let val = Int(args[index]), val >= min else {
+            throw XCLaneError(.usageError, "\(flag) must be an integer >= \(min) (got \(args[index]))")
+        }
+        return val
+    }
+
+    private static func parseStringValue(
+        args: [String],
+        index: inout Int,
+        flag: String
+    ) throws(XCLaneError) -> String {
+        guard index + 1 < args.count else {
+            throw XCLaneError(.usageError, "\(flag) requires a value")
+        }
+        index += 1
+        return args[index]
+    }
+
+    private static func wantsHelpBeforePassthrough(
+        _ args: [String],
+        valueFlags: Set<String>,
+        boolFlags: Set<String>
+    ) -> Bool {
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
+            if arg == "--" {
+                return false
+            }
+            if arg == "--help" || arg == "-h" {
+                return true
+            }
+            if valueFlags.contains(arg) {
+                i += 2
+                continue
+            }
+            if boolFlags.contains(arg) {
+                i += 1
+                continue
+            }
+            return false
+        }
+        return false
+    }
+
+    public static func helpText(topic: String? = nil) -> String {
+        switch topic {
+        case "xcodebuild":
+            return """
+            Usage: xclane xcodebuild [options] [--] <xcodebuild args...>
+
+            Options:
+              --from <dir>            Worktree directory (defaults to current directory)
+              --slot <n>              Pin to a specific slot number
+              --wait <seconds>        Max wait time for permit/slot/GUI yield
+              --no-wait               Fail immediately if busy
+              --no-yield              Do not yield to Xcode GUI builds
+              --no-cache              Disable shared compilation cache for this build
+              --sim-slot              Force leasing an isolated simulator clone
+              --no-sim-slot           Disable automatic simulator clone leasing
+              --sim-device <name>     Override simulator device name
+              --sim-os <version>      Override simulator OS version
+              --products-to <dir>     Clone built products and remapped dSYMs to <dir>
+              --stall-timeout <secs>  Kill stalled build after N idle seconds (0 disables)
+              --summary               Print compact build summary instead of raw xcodebuild logs
+              --json                  Output structured BuildSummary JSON envelope
+              --quiet                 Suppress streaming xcodebuild output
+            """
+        case "run":
+            return """
+            Usage: xclane run [options] -- <command...>
+
+            Run an arbitrary command inside a warm synchronized slot worktree.
+
+            Options:
+              --from <dir>            Worktree directory (defaults to current directory)
+              --slot <n>              Pin to a specific slot number
+              --wait <seconds>        Max wait time for permit/slot/GUI yield
+              --no-wait               Fail immediately if busy
+              --no-yield              Do not yield to Xcode GUI builds
+              --no-cache              Disable shared compilation cache
+              --stall-timeout <secs>  Kill stalled command after N idle seconds (0 disables)
+              --json                  Output structured JSON envelope
+              --quiet                 Suppress streaming output
+            """
+        case "slots":
+            return """
+            Usage: xclane slots <subcommand> [options]
+
+            Subcommands:
+              list [--from <dir>] [--sizes] [--json]
+              remove <n>|--all [--from <dir>] [--yes] [--json]
+              prune [--json]
+            """
+        case "sim":
+            return """
+            Usage: xclane sim <subcommand> [options]
+
+            Subcommands:
+              list [--json]
+              lease [--device <name>] [--os <version>] [--wait <seconds>] [--json]
+              release <udid> [--json]
+              prune [--idle-days <n>] [--json]
+            """
+        case "gui-lock":
+            return """
+            Usage: xclane gui-lock <subcommand> [options]
+
+            Subcommands:
+              status [--json]
+              acquire --id <lease-id> [--label <reason>] [--ttl <seconds>] [--json]
+              release --id <lease-id> [--json]
+            """
+        case "plugin":
+            return """
+            Usage: xclane plugin install [options]
+
+            Options:
+              --client <target>       antigravity (default), claude, codex, or all
+              --source-dir <dir>      Plugin source directory
+              --binary-dir <dir>      Destination for xclane binary (default: ~/.local/bin)
+              --plugin-dir <dir>      Destination for Antigravity plugin files (default: ~/.gemini/config/plugins/xclane)
+              --skip-binary           Install client integrations only
+              --json                  Output structured JSON envelope
+            """
+        default:
+            return """
+            xclane \(versionString) — Warm build slot orchestrator, simulator pool, and MCP server for Xcode
+
+            Usage:
+              xclane xcodebuild [opts] <args...>
+              xclane run [opts] -- <cmd...>
+              xclane mcp
+              xclane status [--json] [--sizes]
+              xclane slots list|remove|prune
+              xclane sim list|lease|release|prune
+              xclane gui-lock acquire|release|status
+              xclane doctor [--json] [--env]
+              xclane commands [--json]
+              xclane plugin install [--client antigravity|claude|codex|all] [--source-dir <dir>]
+              xclane --version
+              xclane --help
+            """
+        }
+    }
+}

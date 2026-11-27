@@ -1,0 +1,997 @@
+import Foundation
+import XCLaneCore
+
+private final class ProgressTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var step = 0
+    private var lastEmittedAt: ContinuousClock.Instant? = nil
+
+    func next() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        step += 1
+        lastEmittedAt = .now
+        return step
+    }
+
+    func timeSinceLastEmission() -> Duration? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let last = lastEmittedAt else { return nil }
+        return ContinuousClock.now - last
+    }
+}
+
+private struct BackgroundJobRecord: Sendable {
+    let id: String
+    let tool: String
+    let cwd: String
+    let startedAtEpochMs: Int64
+    var finishedAtEpochMs: Int64?
+    var state: String
+    var recentStatus: [String]
+    var resultText: String?
+    var isError: Bool
+    var task: Task<Void, Never>?
+}
+
+private struct BackgroundJobSnapshot: Codable, Sendable {
+    let jobId: String
+    let tool: String
+    let cwd: String
+    let state: String
+    let startedAtEpochMs: Int64
+    let finishedAtEpochMs: Int64?
+    let elapsedSeconds: Double
+    let recentStatus: [String]
+    let isError: Bool
+    let resultText: String?
+}
+
+public final class XCLaneMCPServer: @unchecked Sendable {
+    public let serverName: String
+    public let serverVersion: String
+    public let env: [String: String]
+    public let home: String
+    public let defaultCwd: String
+    public let progressHeartbeatInterval: Duration
+    public let onNotification: (@Sendable (String) -> Void)?
+
+    private let stdoutLock = NSLock()
+    private let tasksLock = NSLock()
+    private var activeTasks: [JSONRPCID: (token: UUID, task: Task<Void, Never>)] = [:]
+    private let jobsLock = NSLock()
+    private var jobs: [String: BackgroundJobRecord] = [:]
+
+    public init(
+        serverName: String = "xclane",
+        serverVersion: String = "0.1.0",
+        env: [String: String] = ProcessInfo.processInfo.environment,
+        home: String? = nil,
+        defaultCwd: String = FileManager.default.currentDirectoryPath,
+        progressHeartbeatInterval: Duration = .seconds(15),
+        onNotification: (@Sendable (String) -> Void)? = nil
+    ) {
+        self.serverName = serverName
+        self.serverVersion = serverVersion
+        self.env = env
+        self.home = home ?? XCLaneLayout.effectiveHome(env: env)
+        self.defaultCwd = defaultCwd
+        self.progressHeartbeatInterval = progressHeartbeatInterval
+        self.onNotification = onNotification
+    }
+
+    /// Runs the newline-delimited JSON-RPC 2.0 stdio loop until EOF.
+    /// Tool calls run concurrently so `xclane_status` and `notifications/cancelled` stay responsive during builds.
+    /// Stdout is strictly reserved for JSON-RPC frames; all logs go to stderr.
+    public func runStdioLoop() async {
+        let lines = AsyncStream<String> { continuation in
+            let thread = Thread {
+                while let line = readLine(strippingNewline: true) {
+                    let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        continuation.yield(trimmed)
+                    }
+                }
+                continuation.finish()
+            }
+            thread.name = "xclane.mcp.stdin"
+            thread.start()
+        }
+
+        for await line in lines {
+            guard let data = line.data(using: .utf8) else {
+                writeStdoutLine(
+                    MCPProtocol.encodeResponse(
+                        JSONRPCResponse(
+                            id: .null,
+                            error: JSONRPCError(code: JSONRPCError.parseErrorCode, message: "Invalid UTF-8 input")
+                        )
+                    )
+                )
+                continue
+            }
+
+            let request: JSONRPCRequest
+            do {
+                request = try JSONDecoder().decode(JSONRPCRequest.self, from: data)
+            } catch {
+                writeStdoutLine(
+                    MCPProtocol.encodeResponse(
+                        JSONRPCResponse(
+                            id: .null,
+                            error: JSONRPCError(
+                                code: JSONRPCError.parseErrorCode,
+                                message: "Parse error: \(error.localizedDescription)"
+                            )
+                        )
+                    )
+                )
+                continue
+            }
+
+            if request.method == "notifications/cancelled" {
+                _ = handleCancellation(params: request.params)
+                continue
+            }
+
+            if request.method == "notifications/initialized" || request.id == nil {
+                continue
+            }
+
+            guard let id = request.id else { continue }
+
+            if request.method == "tools/call" {
+                let token = UUID()
+                let params = request.params
+                registerTask(for: id, token: token) { [weak self] in
+                    guard let self else { return }
+                    defer { self.removeTask(for: id, token: token) }
+                    let response = await self.processToolsCall(id: id, params: params)
+                    if !Task.isCancelled {
+                        self.writeStdoutLine(response)
+                    }
+                }
+            } else if let response = await handleDecodedRequest(request) {
+                writeStdoutLine(response)
+            }
+        }
+
+        // Cancel and drain any in-flight tool calls and background jobs before closing stdout on EOF so child builds do not orphan.
+        let pending = drainActiveTasks() + drainBackgroundJobs()
+        for task in pending {
+            task.cancel()
+        }
+        for task in pending {
+            await task.value
+        }
+    }
+
+    /// Processes a single newline-delimited JSON-RPC 2.0 request line and returns the response JSON string,
+    /// or `nil` for notifications.
+    public func handleLine(_ line: String) async -> String? {
+        guard let data = line.data(using: .utf8) else {
+            return MCPProtocol.encodeResponse(
+                JSONRPCResponse(
+                    id: .null,
+                    error: JSONRPCError(code: JSONRPCError.parseErrorCode, message: "Invalid UTF-8 input")
+                )
+            )
+        }
+
+        let request: JSONRPCRequest
+        do {
+            request = try JSONDecoder().decode(JSONRPCRequest.self, from: data)
+        } catch {
+            return MCPProtocol.encodeResponse(
+                JSONRPCResponse(
+                    id: .null,
+                    error: JSONRPCError(
+                        code: JSONRPCError.parseErrorCode,
+                        message: "Parse error: \(error.localizedDescription)"
+                    )
+                )
+            )
+        }
+
+        if request.method == "notifications/cancelled" {
+            _ = handleCancellation(params: request.params)
+            return nil
+        }
+
+        if request.method == "notifications/initialized" {
+            return nil
+        }
+
+        return await handleDecodedRequest(request)
+    }
+
+    @discardableResult
+    public func cancelRequest(_ id: JSONRPCID) -> Bool {
+        tasksLock.lock()
+        let entry = activeTasks.removeValue(forKey: id)
+        tasksLock.unlock()
+        guard let entry else { return false }
+        entry.task.cancel()
+        return true
+    }
+
+    private func handleCancellation(params: [String: JSONValue]?) -> Bool {
+        guard let rawID = params?["requestId"] else { return false }
+        let targetID: JSONRPCID
+        switch rawID {
+        case .int(let i): targetID = .int(i)
+        case .string(let s): targetID = .string(s)
+        case .double(let d): targetID = .int(Int(d))
+        default: return false
+        }
+        return cancelRequest(targetID)
+    }
+
+    private func registerTask(
+        for id: JSONRPCID,
+        token: UUID,
+        operation: @escaping @Sendable () async -> Void
+    ) {
+        tasksLock.lock()
+        let task = Task.detached(operation: operation)
+        activeTasks[id] = (token: token, task: task)
+        tasksLock.unlock()
+    }
+
+    private func removeTask(for id: JSONRPCID, token: UUID) {
+        tasksLock.lock()
+        if activeTasks[id]?.token == token {
+            activeTasks.removeValue(forKey: id)
+        }
+        tasksLock.unlock()
+    }
+
+    private func drainActiveTasks() -> [Task<Void, Never>] {
+        tasksLock.lock()
+        let list = Array(activeTasks.values.map(\.task))
+        activeTasks.removeAll()
+        tasksLock.unlock()
+        return list
+    }
+
+    private func handleDecodedRequest(_ request: JSONRPCRequest) async -> String? {
+        guard let id = request.id else {
+            return nil
+        }
+
+        switch request.method {
+        case "initialize":
+            let requestedVersion = request.params?["protocolVersion"]?.stringValue
+            let negotiated = MCPProtocol.negotiateProtocolVersion(requestedVersion)
+            let result: JSONValue = .object([
+                "protocolVersion": .string(negotiated),
+                "capabilities": .object([
+                    "tools": .object(["listChanged": .bool(false)])
+                ]),
+                "serverInfo": .object([
+                    "name": .string(serverName),
+                    "version": .string(serverVersion),
+                ]),
+            ])
+            return MCPProtocol.encodeResponse(JSONRPCResponse(id: id, result: result))
+
+        case "ping":
+            return MCPProtocol.encodeResponse(JSONRPCResponse(id: id, result: .object([:])))
+
+        case "tools/list":
+            let result: JSONValue = .object([
+                "tools": .array(Self.toolDefinitions())
+            ])
+            return MCPProtocol.encodeResponse(JSONRPCResponse(id: id, result: result))
+
+        case "tools/call":
+            return await processToolsCall(id: id, params: request.params)
+
+        default:
+            return MCPProtocol.encodeResponse(
+                JSONRPCResponse(
+                    id: id,
+                    error: JSONRPCError(
+                        code: JSONRPCError.methodNotFoundCode,
+                        message: "Method not found: \(request.method)"
+                    )
+                )
+            )
+        }
+    }
+
+    private func processToolsCall(id: JSONRPCID, params: [String: JSONValue]?) async -> String {
+        guard let toolName = params?["name"]?.stringValue else {
+            return MCPProtocol.encodeResponse(
+                JSONRPCResponse(
+                    id: id,
+                    error: JSONRPCError(
+                        code: JSONRPCError.invalidParamsCode,
+                        message: "Missing required parameter 'name'"
+                    )
+                )
+            )
+        }
+        let args = params?["arguments"]?.objectValue ?? [:]
+        let progressToken = params?["_meta"]?.objectValue?["progressToken"]
+        let result = await dispatchTool(name: toolName, arguments: args, progressToken: progressToken)
+        return MCPProtocol.encodeResponse(JSONRPCResponse(id: id, result: result))
+    }
+
+    // MARK: - Tool Dispatch
+
+    private func dispatchTool(
+        name: String,
+        arguments: [String: JSONValue],
+        progressToken: JSONValue?,
+        forceForeground: Bool = false,
+        statusObserver: (@Sendable (String) -> Void)? = nil
+    ) async -> JSONValue {
+        do {
+            let coordinator = try SlotCoordinator.loadDefault(env: env, home: home)
+            let cwd = arguments["cwd"]?.stringValue ?? defaultCwd
+
+            if !forceForeground,
+               (name == "xclane_build" || name == "xclane_test" || name == "xclane_run"),
+               arguments["background"]?.boolValue == true
+            {
+                let snapshot = startBackgroundJob(name: name, cwd: cwd, arguments: arguments)
+                let envelope = SuccessEnvelope(
+                    data: snapshot,
+                    summary: "Started background \(name) job \(snapshot.jobId)"
+                )
+                return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
+            }
+
+            let tracker = ProgressTracker()
+
+            let statusEmitter: @Sendable (String) -> Void = { [weak self] msg in
+                self?.writeStderrLine("[xclane] \(msg)")
+                statusObserver?(msg)
+                if let progressToken {
+                    let step = tracker.next()
+                    let notif = JSONRPCNotification(
+                        method: "notifications/progress",
+                        params: .object([
+                            "progressToken": progressToken,
+                            "progress": .int(step),
+                            "message": .string(msg),
+                        ])
+                    )
+                    self?.emitNotification(MCPProtocol.encodeNotification(notif))
+                }
+            }
+
+            let startedAt = ContinuousClock.now
+            let shouldHeartbeat = progressToken != nil
+                && (name == "xclane_build" || name == "xclane_test" || name == "xclane_run")
+            let heartbeatTask: Task<Void, Never>?
+            if shouldHeartbeat, let progressToken {
+                let interval = progressHeartbeatInterval
+                heartbeatTask = Task.detached { [weak self] in
+                    while !Task.isCancelled {
+                        try? await Task.sleep(for: interval)
+                        if Task.isCancelled { break }
+                        if let sinceLast = tracker.timeSinceLastEmission(), sinceLast < interval {
+                            continue
+                        }
+                        let elapsed = ContinuousClock.now - startedAt
+                        let elapsedSec = Int(elapsed.components.seconds)
+                        let step = tracker.next()
+                        let notif = JSONRPCNotification(
+                            method: "notifications/progress",
+                            params: .object([
+                                "progressToken": progressToken,
+                                "progress": .int(step),
+                                "message": .string("Still running \(name) (\(elapsedSec)s)..."),
+                            ])
+                        )
+                        self?.emitNotification(MCPProtocol.encodeNotification(notif))
+                    }
+                }
+            } else {
+                heartbeatTask = nil
+            }
+            defer { heartbeatTask?.cancel() }
+
+            switch name {
+            case "xclane_build":
+                return try await handleXcodebuildTool(
+                    coordinator: coordinator,
+                    cwd: cwd,
+                    arguments: arguments,
+                    defaultAction: "build",
+                    onStatus: statusEmitter
+                )
+            case "xclane_test":
+                return try await handleXcodebuildTool(
+                    coordinator: coordinator,
+                    cwd: cwd,
+                    arguments: arguments,
+                    defaultAction: "test",
+                    onStatus: statusEmitter
+                )
+            case "xclane_run":
+                return try await handleRunTool(
+                    coordinator: coordinator,
+                    cwd: cwd,
+                    arguments: arguments,
+                    onStatus: statusEmitter
+                )
+            case "xclane_job":
+                return try await handleJobTool(arguments: arguments)
+            case "xclane_status":
+                let sizes = arguments["sizes"]?.boolValue ?? false
+                let report = await coordinator.status(from: cwd, sizes: sizes)
+                let storageSuffix = report.storage.map { ", Storage: \($0.totalPhysicalBytes / (1024 * 1024)) MB" } ?? ""
+                let envelope = SuccessEnvelope(
+                    data: report,
+                    summary: "Permits: \(report.activePermits.count)/\(report.maxConcurrent), GUI: \(report.gui.busy ? "busy" : "idle"), Slots: \(report.slots.count)\(storageSuffix)"
+                )
+                return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
+            case "xclane_slots":
+                return try handleSlotsTool(coordinator: coordinator, cwd: cwd, arguments: arguments)
+            case "xclane_sim":
+                return try await handleSimTool(coordinator: coordinator, arguments: arguments)
+            case "xclane_doctor":
+                let checkEnv = arguments["checkEnv"]?.boolValue ?? false
+                let report = await coordinator.doctor(from: cwd, checkEnv: checkEnv, rawEnv: env)
+                let envelope = SuccessEnvelope(
+                    data: report,
+                    summary: report.ok ? "All doctor checks passed" : "Some doctor checks reported issues"
+                )
+                return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: !report.ok)
+            default:
+                let err = XCLaneError(.usageError, "Unknown tool: \(name)")
+                return MCPProtocol.toolResult(text: err.jsonEnvelope(), isError: true)
+            }
+        } catch let error as XCLaneError {
+            return MCPProtocol.toolResult(text: error.jsonEnvelope(), isError: true)
+        } catch {
+            let err = XCLaneError(.internalError, error.localizedDescription)
+            return MCPProtocol.toolResult(text: err.jsonEnvelope(), isError: true)
+        }
+    }
+
+    private func handleXcodebuildTool(
+        coordinator: SlotCoordinator,
+        cwd: String,
+        arguments: [String: JSONValue],
+        defaultAction: String,
+        onStatus: @escaping @Sendable (String) -> Void
+    ) async throws -> JSONValue {
+        var args: [String] = []
+        if let project = arguments["project"]?.stringValue {
+            args.append(contentsOf: ["-project", project])
+        }
+        if let workspace = arguments["workspace"]?.stringValue {
+            args.append(contentsOf: ["-workspace", workspace])
+        }
+        if let scheme = arguments["scheme"]?.stringValue {
+            args.append(contentsOf: ["-scheme", scheme])
+        }
+        if let configuration = arguments["configuration"]?.stringValue {
+            args.append(contentsOf: ["-configuration", configuration])
+        }
+        if let destination = arguments["destination"]?.stringValue {
+            args.append(contentsOf: ["-destination", destination])
+        }
+        if let testPlan = arguments["testPlan"]?.stringValue {
+            args.append(contentsOf: ["-testPlan", testPlan])
+        }
+        if let onlyTesting = arguments["onlyTesting"]?.stringArrayValue {
+            for target in onlyTesting {
+                args.append("-only-testing:\(target)")
+            }
+        }
+        if let skipTesting = arguments["skipTesting"]?.stringArrayValue {
+            for target in skipTesting {
+                args.append("-skip-testing:\(target)")
+            }
+        }
+        if let extra = arguments["extraArgs"]?.stringArrayValue {
+            args.append(contentsOf: extra)
+        }
+        if let action = arguments["action"]?.stringValue {
+            args.append(action)
+        } else if !args.contains(defaultAction) && !args.contains("test-without-building") && !args.contains("build-for-testing") {
+            args.append(defaultAction)
+        }
+
+        let request = XcodeBuildRunRequest(
+            args: args,
+            cwd: cwd,
+            requestedSlot: arguments["slot"]?.intValue,
+            waitSeconds: arguments["waitSeconds"]?.intValue,
+            noYield: arguments["noYield"]?.boolValue ?? false,
+            noCache: arguments["noCache"]?.boolValue ?? false,
+            simSlot: arguments["simSlot"]?.boolValue,
+            simDevice: arguments["simDevice"]?.stringValue,
+            simOS: arguments["simOS"]?.stringValue,
+            productsDir: arguments["productsDir"]?.stringValue,
+            stallTimeoutSeconds: arguments["stallTimeoutSeconds"]?.intValue,
+            rawEnv: env
+        )
+
+        let summary = try await coordinator.runXcodebuild(
+            request,
+            onStdout: { _ in },
+            onStderr: { _ in },
+            onStatus: onStatus
+        )
+
+        let envelope = SuccessEnvelope(
+            ok: summary.ok,
+            data: summary,
+            summary: summary.ok
+                ? "xcodebuild \(defaultAction) succeeded on slot \(summary.slot) in \(String(format: "%.1fs", summary.durationSeconds))"
+                : "xcodebuild \(defaultAction) failed (exit \(summary.exitCode)) with \(summary.errors.count) error(s)"
+        )
+        return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: !summary.ok)
+    }
+
+    private func handleRunTool(
+        coordinator: SlotCoordinator,
+        cwd: String,
+        arguments: [String: JSONValue],
+        onStatus: @escaping @Sendable (String) -> Void
+    ) async throws -> JSONValue {
+        guard let command = arguments["command"]?.stringArrayValue, !command.isEmpty else {
+            throw XCLaneError(.usageError, "`xclane_run` requires a non-empty `command` string array")
+        }
+
+        let request = CommandRunRequest(
+            command: command,
+            cwd: cwd,
+            requestedSlot: arguments["slot"]?.intValue,
+            waitSeconds: arguments["waitSeconds"]?.intValue,
+            noYield: arguments["noYield"]?.boolValue ?? false,
+            noCache: arguments["noCache"]?.boolValue ?? false,
+            stallTimeoutSeconds: arguments["stallTimeoutSeconds"]?.intValue,
+            rawEnv: env
+        )
+
+        let summary = try await coordinator.runCommand(
+            request,
+            onStdout: { _ in },
+            onStderr: { _ in },
+            onStatus: onStatus
+        )
+        let envelope = SuccessEnvelope(
+            ok: summary.ok,
+            data: summary,
+            summary: summary.ok
+                ? "Command succeeded on slot \(summary.slot)"
+                : "Command failed (exit \(summary.exitCode))"
+        )
+        return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: !summary.ok)
+    }
+
+    private func handleSlotsTool(
+        coordinator: SlotCoordinator,
+        cwd: String,
+        arguments: [String: JSONValue]
+    ) throws -> JSONValue {
+        let action = arguments["action"]?.stringValue ?? "list"
+        switch action {
+        case "list":
+            let sizes = arguments["sizes"]?.boolValue ?? false
+            let slots = try coordinator.listSlots(from: cwd, sizes: sizes)
+            let envelope = SuccessEnvelope(data: slots, summary: "\(slots.count) slot(s)")
+            return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
+        case "remove":
+            let removed = try coordinator.removeSlots(
+                from: cwd,
+                slotNumber: arguments["slot"]?.intValue,
+                all: arguments["all"]?.boolValue ?? false,
+                confirmed: arguments["confirm"]?.boolValue ?? false
+            )
+            let envelope = SuccessEnvelope(data: removed, summary: "Removed slot(s): \(removed)")
+            return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
+        case "prune":
+            let report = Housekeeping.sweepIfDue(root: coordinator.root, config: coordinator.config, force: true)
+                ?? HousekeepingReport()
+            let envelope = SuccessEnvelope(data: report, summary: "Housekeeping sweep complete")
+            return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
+        default:
+            throw XCLaneError(.usageError, "Unknown slots action: \(action) (expected list, remove, or prune)")
+        }
+    }
+
+    private func handleSimTool(
+        coordinator: SlotCoordinator,
+        arguments: [String: JSONValue]
+    ) async throws -> JSONValue {
+        let pool = SimulatorPool(root: coordinator.root, config: coordinator.config.simPool)
+        let action = arguments["action"]?.stringValue ?? "list"
+        switch action {
+        case "list":
+            let sims = try pool.list()
+            let envelope = SuccessEnvelope(data: sims, summary: "\(sims.count) managed simulator clone(s)")
+            return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
+        case "prune":
+            let removed = try pool.prune(idleDays: arguments["idleDays"]?.intValue)
+            let envelope = SuccessEnvelope(data: removed, summary: "Pruned \(removed.count) simulator clone(s)")
+            return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
+        default:
+            throw XCLaneError(.usageError, "Unknown sim action: \(action) (expected list or prune)")
+        }
+    }
+
+    private func handleJobTool(arguments: [String: JSONValue]) async throws -> JSONValue {
+        let action = arguments["action"]?.stringValue ?? "status"
+        switch action {
+        case "list":
+            let all = listJobSnapshots()
+            let envelope = SuccessEnvelope(data: all, summary: "\(all.count) background job(s)")
+            return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
+        case "status":
+            guard let jobId = arguments["jobId"]?.stringValue, !jobId.isEmpty else {
+                throw XCLaneError(.usageError, "`xclane_job` action=status requires `jobId`")
+            }
+            guard let snapshot = getJobSnapshot(jobId: jobId) else {
+                throw XCLaneError(.usageError, "Unknown background jobId: \(jobId)")
+            }
+            let envelope = SuccessEnvelope(
+                data: snapshot,
+                summary: "Job \(jobId): \(snapshot.state) (\(String(format: "%.1fs", snapshot.elapsedSeconds)))"
+            )
+            return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
+        case "wait":
+            guard let jobId = arguments["jobId"]?.stringValue, !jobId.isEmpty else {
+                throw XCLaneError(.usageError, "`xclane_job` action=wait requires `jobId`")
+            }
+            let maxWait = min(max(arguments["timeoutSeconds"]?.intValue ?? 30, 1), 120)
+            let deadline = ContinuousClock.now + .seconds(maxWait)
+            var current: BackgroundJobSnapshot
+            while true {
+                guard let snap = getJobSnapshot(jobId: jobId) else {
+                    throw XCLaneError(.usageError, "Unknown background jobId: \(jobId)")
+                }
+                current = snap
+                if snap.state != "running" || ContinuousClock.now >= deadline || Task.isCancelled {
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(150))
+            }
+            let envelope = SuccessEnvelope(
+                data: current,
+                summary: "Job \(jobId): \(current.state) (\(String(format: "%.1fs", current.elapsedSeconds)))"
+            )
+            return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
+        case "cancel":
+            guard let jobId = arguments["jobId"]?.stringValue, !jobId.isEmpty else {
+                throw XCLaneError(.usageError, "`xclane_job` action=cancel requires `jobId`")
+            }
+            guard let snapshot = cancelJob(jobId: jobId) else {
+                throw XCLaneError(.usageError, "Unknown background jobId: \(jobId)")
+            }
+            let envelope = SuccessEnvelope(
+                data: snapshot,
+                summary: "Cancelled background job \(jobId)"
+            )
+            return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
+        default:
+            throw XCLaneError(.usageError, "Unknown job action: \(action) (expected status, wait, list, or cancel)")
+        }
+    }
+
+    private func startBackgroundJob(
+        name: String,
+        cwd: String,
+        arguments: [String: JSONValue]
+    ) -> BackgroundJobSnapshot {
+        let jobId = "job-" + UUID().uuidString.prefix(8).lowercased()
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+
+        jobsLock.lock()
+        let record = BackgroundJobRecord(
+            id: jobId,
+            tool: name,
+            cwd: cwd,
+            startedAtEpochMs: nowMs,
+            finishedAtEpochMs: nil,
+            state: "running",
+            recentStatus: ["Started \(name) in background"],
+            resultText: nil,
+            isError: false,
+            task: nil
+        )
+        jobs[jobId] = record
+        let task = Task.detached { [weak self] in
+            guard let self else { return }
+            let result = await self.dispatchTool(
+                name: name,
+                arguments: arguments,
+                progressToken: nil,
+                forceForeground: true,
+                statusObserver: { [weak self] msg in
+                    self?.appendJobStatus(jobId: jobId, message: msg)
+                }
+            )
+            self.finishJob(jobId: jobId, result: result)
+        }
+        jobs[jobId]?.task = task
+        let snapshot = makeJobSnapshot(jobs[jobId]!, nowMs: nowMs)
+        jobsLock.unlock()
+        return snapshot
+    }
+
+    private func appendJobStatus(jobId: String, message: String) {
+        jobsLock.lock()
+        if var rec = jobs[jobId] {
+            rec.recentStatus.append(message)
+            if rec.recentStatus.count > 20 {
+                rec.recentStatus.removeFirst(rec.recentStatus.count - 20)
+            }
+            jobs[jobId] = rec
+        }
+        jobsLock.unlock()
+    }
+
+    private func finishJob(jobId: String, result: JSONValue) {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let isErr = result.objectValue?["isError"]?.boolValue ?? false
+        var text: String? = nil
+        if case .array(let content) = result.objectValue?["content"] {
+            text = content.first?.objectValue?["text"]?.stringValue
+        }
+
+        jobsLock.lock()
+        if var rec = jobs[jobId] {
+            if rec.state != "cancelled" {
+                rec.state = isErr ? "failed" : "completed"
+            }
+            rec.finishedAtEpochMs = rec.finishedAtEpochMs ?? nowMs
+            rec.resultText = text
+            rec.isError = isErr
+            rec.task = nil
+            jobs[jobId] = rec
+        }
+        jobsLock.unlock()
+    }
+
+    private func getJobSnapshot(jobId: String) -> BackgroundJobSnapshot? {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        jobsLock.lock()
+        defer { jobsLock.unlock() }
+        guard let rec = jobs[jobId] else { return nil }
+        return makeJobSnapshot(rec, nowMs: nowMs)
+    }
+
+    private func listJobSnapshots() -> [BackgroundJobSnapshot] {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        jobsLock.lock()
+        defer { jobsLock.unlock() }
+        return jobs.values
+            .sorted { $0.startedAtEpochMs > $1.startedAtEpochMs }
+            .map { makeJobSnapshot($0, nowMs: nowMs) }
+    }
+
+    private func cancelJob(jobId: String) -> BackgroundJobSnapshot? {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        jobsLock.lock()
+        guard var rec = jobs[jobId] else {
+            jobsLock.unlock()
+            return nil
+        }
+        let task = rec.task
+        if rec.state == "running" {
+            rec.state = "cancelled"
+            rec.finishedAtEpochMs = nowMs
+            rec.recentStatus.append("Cancelled via xclane_job")
+            if rec.recentStatus.count > 20 {
+                rec.recentStatus.removeFirst(rec.recentStatus.count - 20)
+            }
+        }
+        rec.task = nil
+        jobs[jobId] = rec
+        let snapshot = makeJobSnapshot(rec, nowMs: nowMs)
+        jobsLock.unlock()
+        task?.cancel()
+        return snapshot
+    }
+
+    private func drainBackgroundJobs() -> [Task<Void, Never>] {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        jobsLock.lock()
+        defer { jobsLock.unlock() }
+        var tasks: [Task<Void, Never>] = []
+        for (id, var rec) in jobs {
+            if let task = rec.task {
+                tasks.append(task)
+                rec.task = nil
+            }
+            if rec.state == "running" {
+                rec.state = "cancelled"
+                rec.finishedAtEpochMs = nowMs
+            }
+            jobs[id] = rec
+        }
+        return tasks
+    }
+
+    private func makeJobSnapshot(_ rec: BackgroundJobRecord, nowMs: Int64) -> BackgroundJobSnapshot {
+        let endMs = rec.finishedAtEpochMs ?? nowMs
+        let elapsed = max(0.0, Double(endMs - rec.startedAtEpochMs) / 1000.0)
+        return BackgroundJobSnapshot(
+            jobId: rec.id,
+            tool: rec.tool,
+            cwd: rec.cwd,
+            state: rec.state,
+            startedAtEpochMs: rec.startedAtEpochMs,
+            finishedAtEpochMs: rec.finishedAtEpochMs,
+            elapsedSeconds: elapsed,
+            recentStatus: rec.recentStatus,
+            isError: rec.isError,
+            resultText: rec.resultText
+        )
+    }
+
+    // MARK: - Tool Schemas
+
+    public static func toolDefinitions() -> [JSONValue] {
+        [
+            toolDef(
+                name: "xclane_build",
+                description: "Run an xcodebuild build in a warm synchronized xclane build slot with shared caches and Xcode GUI yield. First cold build warms the slot; subsequent builds across worktrees run incrementally.",
+                properties: [
+                    "cwd": prop("string", "Working directory inside the target git worktree"),
+                    "project": prop("string", "Path to .xcodeproj"),
+                    "workspace": prop("string", "Path to .xcworkspace"),
+                    "scheme": prop("string", "Xcode scheme name"),
+                    "configuration": prop("string", "Build configuration (e.g. Debug, Release)"),
+                    "destination": prop("string", "xcodebuild -destination specifier"),
+                    "extraArgs": arrayProp("Additional xcodebuild arguments"),
+                    "slot": prop("integer", "Pin to a specific slot number"),
+                    "waitSeconds": prop("integer", "Maximum seconds to wait for GUI yield, permit, or slot"),
+                    "stallTimeoutSeconds": prop("integer", "Kill stalled build after N idle seconds (0 disables)"),
+                    "noYield": prop("boolean", "Bypass Xcode GUI yield gate"),
+                    "noCache": prop("boolean", "Disable shared compilation cache"),
+                    "productsDir": prop("string", "Clone built products and remapped dSYMs to this directory"),
+                    "background": prop("boolean", "Run asynchronously in the background and return a jobId immediately (poll with xclane_job) to avoid hard MCP tool timeouts on cold builds"),
+                ]
+            ),
+            toolDef(
+                name: "xclane_test",
+                description: "Run xcodebuild test in a warm xclane build slot with automatic isolated simulator clone leasing and parsed test results.",
+                properties: [
+                    "cwd": prop("string", "Working directory inside the target git worktree"),
+                    "project": prop("string", "Path to .xcodeproj"),
+                    "workspace": prop("string", "Path to .xcworkspace"),
+                    "scheme": prop("string", "Xcode scheme name"),
+                    "configuration": prop("string", "Build configuration"),
+                    "destination": prop("string", "xcodebuild -destination specifier"),
+                    "testPlan": prop("string", "Xcode test plan name"),
+                    "onlyTesting": arrayProp("Test identifiers to include (-only-testing:<id>)"),
+                    "skipTesting": arrayProp("Test identifiers to exclude (-skip-testing:<id>)"),
+                    "extraArgs": arrayProp("Additional xcodebuild arguments"),
+                    "slot": prop("integer", "Pin to a specific slot number"),
+                    "waitSeconds": prop("integer", "Maximum seconds to wait for GUI yield, permit, slot, or simulator"),
+                    "stallTimeoutSeconds": prop("integer", "Kill stalled test run after N idle seconds (0 disables)"),
+                    "simSlot": prop("boolean", "Explicitly enable/disable simulator clone leasing"),
+                    "simDevice": prop("string", "Override simulator device name"),
+                    "simOS": prop("string", "Override simulator OS version"),
+                    "noYield": prop("boolean", "Bypass Xcode GUI yield gate"),
+                    "background": prop("boolean", "Run asynchronously in the background and return a jobId immediately (poll with xclane_job) to avoid hard MCP tool timeouts"),
+                ]
+            ),
+            toolDef(
+                name: "xclane_run",
+                description: "Run an arbitrary command inside a warm synchronized xclane build slot.",
+                properties: [
+                    "cwd": prop("string", "Working directory inside the target git worktree"),
+                    "command": arrayProp("Command and arguments to execute"),
+                    "slot": prop("integer", "Pin to a specific slot number"),
+                    "waitSeconds": prop("integer", "Maximum seconds to wait for GUI yield, permit, or slot"),
+                    "stallTimeoutSeconds": prop("integer", "Kill stalled command after N idle seconds (0 disables)"),
+                    "noYield": prop("boolean", "Bypass Xcode GUI yield gate"),
+                    "background": prop("boolean", "Run asynchronously in the background and return a jobId immediately (poll with xclane_job)"),
+                ],
+                required: ["command"]
+            ),
+            toolDef(
+                name: "xclane_job",
+                description: "Inspect, wait on, list, or cancel background jobs launched with background=true on xclane_build, xclane_test, or xclane_run.",
+                properties: [
+                    "action": prop("string", "Action to perform: status, wait, list, or cancel (default: status)"),
+                    "jobId": prop("string", "Background job ID returned by a background=true call"),
+                    "timeoutSeconds": prop("integer", "Max seconds for action=wait to block before returning current state (1-120, default: 30)"),
+                ]
+            ),
+            toolDef(
+                name: "xclane_status",
+                description: "Inspect active machine-wide permits, Xcode GUI yield status, repo build slots, and managed simulator clones.",
+                properties: [
+                    "cwd": prop("string", "Working directory to resolve repo slots"),
+                    "sizes": prop("boolean", "Include disk size calculation for each slot"),
+                ]
+            ),
+            toolDef(
+                name: "xclane_slots",
+                description: "List, remove, or prune warm build slots for a repository.",
+                properties: [
+                    "cwd": prop("string", "Working directory inside the target git repo"),
+                    "action": prop("string", "Action to perform: list, remove, or prune"),
+                    "slot": prop("integer", "Slot number to remove (when action=remove)"),
+                    "all": prop("boolean", "Remove all slots (when action=remove)"),
+                    "confirm": prop("boolean", "Confirm destructive slot removal"),
+                    "sizes": prop("boolean", "Include disk size calculation (when action=list)"),
+                ]
+            ),
+            toolDef(
+                name: "xclane_sim",
+                description: "List or prune xclane-managed simulator clones.",
+                properties: [
+                    "action": prop("string", "Action to perform: list or prune"),
+                    "idleDays": prop("integer", "Idle days threshold for prune"),
+                ]
+            ),
+            toolDef(
+                name: "xclane_doctor",
+                description: "Run xclane environment, toolchain, configuration, and env-stability diagnostics.",
+                properties: [
+                    "cwd": prop("string", "Working directory to inspect"),
+                    "checkEnv": prop("boolean", "Compare sanitized environment against last build"),
+                ]
+            ),
+        ]
+    }
+
+    private static func toolDef(
+        name: String,
+        description: String,
+        properties: [String: JSONValue],
+        required: [String] = []
+    ) -> JSONValue {
+        var schema: [String: JSONValue] = [
+            "type": .string("object"),
+            "properties": .object(properties),
+        ]
+        if !required.isEmpty {
+            schema["required"] = .array(required.map { .string($0) })
+        }
+        return .object([
+            "name": .string(name),
+            "description": .string(description),
+            "inputSchema": .object(schema),
+        ])
+    }
+
+    private static func prop(_ type: String, _ description: String) -> JSONValue {
+        .object([
+            "type": .string(type),
+            "description": .string(description),
+        ])
+    }
+
+    private static func arrayProp(_ description: String) -> JSONValue {
+        .object([
+            "type": .string("array"),
+            "items": .object(["type": .string("string")]),
+            "description": .string(description),
+        ])
+    }
+
+    private func emitNotification(_ line: String) {
+        if let onNotification {
+            onNotification(line)
+        } else {
+            writeStdoutLine(line)
+        }
+    }
+
+    private func writeStdoutLine(_ line: String) {
+        guard let data = (line + "\n").data(using: .utf8) else { return }
+        stdoutLock.lock()
+        FileHandle.standardOutput.write(data)
+        stdoutLock.unlock()
+    }
+
+    private func writeStderrLine(_ line: String) {
+        if let data = (line + "\n").data(using: .utf8) {
+            FileHandle.standardError.write(data)
+        }
+    }
+}

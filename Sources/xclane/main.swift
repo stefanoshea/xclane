@@ -1,0 +1,831 @@
+import Darwin
+import Foundation
+import XCLaneCore
+import XCLaneMCP
+
+@main
+struct XCLaneCLI {
+    static func main() async {
+        let code = await run(argv: CommandLine.arguments)
+        Darwin.exit(code)
+    }
+
+    static func run(argv: [String]) async -> Int32 {
+        let wantsJSON = argv.contains("--json")
+        do {
+            let command = try CLIParser.parse(argv)
+            return try await execute(command)
+        } catch let error as XCLaneError {
+            if wantsJSON {
+                writeStdoutLine(error.jsonEnvelope())
+            } else {
+                writeStderrLine("error [\(error.code.rawValue)]: \(error.message)")
+                if let hint = error.hint {
+                    writeStderrLine("hint: \(hint)")
+                }
+            }
+            return error.code.exitCode
+        } catch {
+            let wrapped = XCLaneError(.internalError, error.localizedDescription)
+            if wantsJSON {
+                writeStdoutLine(wrapped.jsonEnvelope())
+            } else {
+                writeStderrLine("error: \(error.localizedDescription)")
+            }
+            return wrapped.code.exitCode
+        }
+    }
+
+    private static func execute(_ command: CLICommand) async throws -> Int32 {
+        let cwd = FileManager.default.currentDirectoryPath
+        let env = ProcessInfo.processInfo.environment
+        let home = XCLaneLayout.effectiveHome(env: env)
+
+        switch command {
+        case .version:
+            writeStdoutLine("xclane \(CLIParser.versionString)")
+            return 0
+
+        case .help(let topic):
+            writeStdoutLine(CLIParser.helpText(topic: topic))
+            return 0
+
+        case .commands(let json):
+            struct CommandInfo: Codable, Sendable {
+                let name: String
+                let summary: String
+            }
+            let list = [
+                CommandInfo(name: "xcodebuild", summary: "Run xcodebuild inside a warm synchronized build slot"),
+                CommandInfo(name: "run", summary: "Run an arbitrary command inside a warm build slot"),
+                CommandInfo(name: "mcp", summary: "Start the built-in stdio MCP JSON-RPC 2.0 server"),
+                CommandInfo(name: "status", summary: "Inspect active permits, Xcode GUI status, slots, and simulators"),
+                CommandInfo(name: "slots", summary: "Manage repository build slots (list, remove, prune)"),
+                CommandInfo(name: "sim", summary: "Manage isolated simulator clones (list, lease, release, prune)"),
+                CommandInfo(name: "gui-lock", summary: "Acquire, release, or inspect Xcode GUI yield leases"),
+                CommandInfo(name: "doctor", summary: "Check toolchain, config, and environment stability"),
+                CommandInfo(name: "commands", summary: "List available xclane subcommands"),
+                CommandInfo(name: "plugin", summary: "Install the Antigravity xclane plugin bundle"),
+            ]
+            if json {
+                writeStdoutLine(SuccessEnvelope(data: list, summary: "\(list.count) commands").jsonString())
+            } else {
+                for item in list {
+                    writeStdoutLine("\(item.name.padding(toLength: 12, withPad: " ", startingAt: 0)) \(item.summary)")
+                }
+            }
+            return 0
+
+        case .mcp:
+            let server = XCLaneMCPServer(env: env, home: home, defaultCwd: cwd)
+            await server.runStdioLoop()
+            return 0
+
+        case .xcodebuild(let opts):
+            let coordinator = try SlotCoordinator.loadDefault(env: env, home: home)
+            let effectiveCwd = resolveDir(opts.fromDir, against: cwd)
+            let request = XcodeBuildRunRequest(
+                args: opts.xcodebuildArgs,
+                cwd: effectiveCwd,
+                requestedSlot: opts.slot,
+                waitSeconds: opts.waitSeconds,
+                noYield: opts.noYield,
+                noCache: opts.noCache,
+                simSlot: opts.simSlot,
+                simDevice: opts.simDevice,
+                simOS: opts.simOS,
+                productsDir: opts.productsDir,
+                stallTimeoutSeconds: opts.stallTimeoutSeconds,
+                rawEnv: env
+            )
+            let suppressOutput = opts.quiet || opts.json || opts.summary
+            let summary = try await coordinator.runXcodebuild(
+                request,
+                onStdout: { data in
+                    if !suppressOutput { FileHandle.standardOutput.write(data) }
+                },
+                onStderr: { data in
+                    if !suppressOutput { FileHandle.standardError.write(data) }
+                },
+                onStatus: { msg in
+                    if !opts.quiet { writeStderrLine("[xclane] \(msg)") }
+                }
+            )
+            if opts.json {
+                let envelope = SuccessEnvelope(
+                    ok: summary.ok,
+                    data: summary,
+                    summary: summary.ok ? "Build succeeded" : "Build failed (exit \(summary.exitCode))"
+                )
+                writeStdoutLine(envelope.jsonString())
+            } else if opts.summary {
+                printCompactSummary(summary)
+            }
+            return summary.exitCode
+
+        case .run(let opts):
+            let coordinator = try SlotCoordinator.loadDefault(env: env, home: home)
+            let effectiveCwd = resolveDir(opts.fromDir, against: cwd)
+            let request = CommandRunRequest(
+                command: opts.command,
+                cwd: effectiveCwd,
+                requestedSlot: opts.slot,
+                waitSeconds: opts.waitSeconds,
+                noYield: opts.noYield,
+                noCache: opts.noCache,
+                stallTimeoutSeconds: opts.stallTimeoutSeconds,
+                rawEnv: env
+            )
+            let suppressOutput = opts.quiet || opts.json
+            let summary = try await coordinator.runCommand(
+                request,
+                onStdout: { data in
+                    if !suppressOutput { FileHandle.standardOutput.write(data) }
+                },
+                onStderr: { data in
+                    if !suppressOutput { FileHandle.standardError.write(data) }
+                },
+                onStatus: { msg in
+                    if !opts.quiet { writeStderrLine("[xclane] \(msg)") }
+                }
+            )
+            if opts.json {
+                let envelope = SuccessEnvelope(
+                    ok: summary.ok,
+                    data: summary,
+                    summary: summary.ok ? "Command succeeded" : "Command failed (exit \(summary.exitCode))"
+                )
+                writeStdoutLine(envelope.jsonString())
+            }
+            return summary.exitCode
+
+        case .status(let fromDir, let json, let sizes):
+            let coordinator = try SlotCoordinator.loadDefault(env: env, home: home)
+            let effectiveCwd = resolveDir(fromDir, against: cwd)
+            let report = await coordinator.status(from: effectiveCwd, sizes: sizes)
+            if json {
+                writeStdoutLine(
+                    SuccessEnvelope(
+                        data: report,
+                        summary: "Permits: \(report.activePermits.count)/\(report.maxConcurrent), GUI: \(report.gui.busy ? "busy" : "idle")"
+                    ).jsonString()
+                )
+            } else {
+                writeStdoutLine("xclane root: \(report.root)")
+                writeStdoutLine("permits: \(report.activePermits.count)/\(report.maxConcurrent)")
+                writeStdoutLine("xcode gui: \(report.gui.busy ? "busy (\(report.gui.reasons.joined(separator: "; ")))" : "idle")")
+                if let wt = report.repoWorktree {
+                    writeStdoutLine("repo: \(wt)")
+                    for slot in report.slots {
+                        let stateDesc = slot.busy ? "BUSY" : (slot.head != nil ? "warm" : "cold")
+                        let sizeStr = slot.sizeBytes.map { " (\($0 / (1024 * 1024)) MB)" } ?? ""
+                        writeStdoutLine("  slot \(slot.slot): \(stateDesc)\(sizeStr) source=\(slot.source ?? "-")")
+                    }
+                }
+                if !report.simulators.isEmpty {
+                    writeStdoutLine("simulators: \(report.simulators.count) managed")
+                }
+                if let storage = report.storage {
+                    let mb = { (bytes: Int64) in bytes / (1024 * 1024) }
+                    writeStdoutLine(
+                        "storage (physical): slots=\(mb(storage.slotsPhysicalBytes)) MB, cache=\(mb(storage.cachePhysicalBytes)) MB, logs=\(mb(storage.logsPhysicalBytes)) MB, simulators=\(mb(storage.simulatorsPhysicalBytes)) MB, total=\(mb(storage.totalPhysicalBytes)) MB"
+                    )
+                }
+            }
+            return 0
+
+        case .slots(let sub):
+            let coordinator = try SlotCoordinator.loadDefault(env: env, home: home)
+            switch sub {
+            case .list(let fromDir, let json, let sizes):
+                let effectiveCwd = resolveDir(fromDir, against: cwd)
+                let slots = try coordinator.listSlots(from: effectiveCwd, sizes: sizes)
+                if json {
+                    writeStdoutLine(SuccessEnvelope(data: slots, summary: "\(slots.count) slot(s)").jsonString())
+                } else {
+                    for slot in slots {
+                        let stateDesc = slot.busy ? "BUSY" : (slot.head != nil ? "warm" : "cold")
+                        let sizeStr = slot.sizeBytes.map { " (\($0 / (1024 * 1024)) MB)" } ?? ""
+                        writeStdoutLine("slot \(slot.slot): \(stateDesc)\(sizeStr) source=\(slot.source ?? "-")")
+                    }
+                }
+                return 0
+            case .remove(let fromDir, let slotNumber, let all, let yes, let json):
+                let effectiveCwd = resolveDir(fromDir, against: cwd)
+                let removed = try coordinator.removeSlots(
+                    from: effectiveCwd,
+                    slotNumber: slotNumber,
+                    all: all,
+                    confirmed: yes
+                )
+                if json {
+                    writeStdoutLine(SuccessEnvelope(data: removed, summary: "Removed slots: \(removed)").jsonString())
+                } else {
+                    writeStdoutLine("Removed slot(s): \(removed.map(String.init).joined(separator: ", "))")
+                }
+                return 0
+            case .prune(let json):
+                let report = Housekeeping.sweepIfDue(root: coordinator.root, config: coordinator.config, force: true)
+                    ?? HousekeepingReport()
+                if json {
+                    writeStdoutLine(SuccessEnvelope(data: report, summary: "Prune complete").jsonString())
+                } else {
+                    writeStdoutLine("Pruned \(report.removedOrphanRepos.count) orphan repo(s), \(report.expiredSlots.count) slot(s), \(report.rotatedLogs) old log(s), \(report.prunedCacheItems) stale cache item(s), \(report.prunedSimulators.count) simulator(s)")
+                }
+                return 0
+            }
+
+        case .sim(let sub):
+            let coordinator = try SlotCoordinator.loadDefault(env: env, home: home)
+            let pool = SimulatorPool(root: coordinator.root, config: coordinator.config.simPool)
+            switch sub {
+            case .list(let json):
+                let sims = try pool.list()
+                if json {
+                    writeStdoutLine(SuccessEnvelope(data: sims, summary: "\(sims.count) simulator(s)").jsonString())
+                } else if sims.isEmpty {
+                    writeStdoutLine("No managed simulator clones.")
+                } else {
+                    for sim in sims {
+                        writeStdoutLine("\(sim.udid)  \(sim.name)  [\(sim.busy ? "BUSY" : "idle")]")
+                    }
+                }
+                return 0
+            case .lease(let device, let osVersion, let waitSeconds, let json):
+                let deviceName = device ?? coordinator.config.simPool.defaultDeviceName ?? "iPhone 16 Pro"
+                let lease = try await pool.lease(
+                    deviceName: deviceName,
+                    osVersion: osVersion,
+                    label: "cli-lease",
+                    waitSeconds: waitSeconds ?? coordinator.config.waitSeconds
+                )
+                defer { lease.release() }
+                struct LeaseInfo: Codable, Sendable {
+                    let udid: String
+                    let name: String
+                    let runtimeIdentifier: String
+                }
+                let info = LeaseInfo(udid: lease.udid, name: lease.name, runtimeIdentifier: lease.runtimeIdentifier)
+                if json {
+                    writeStdoutLine(SuccessEnvelope(data: info, summary: "Leased \(lease.name)").jsonString())
+                } else {
+                    writeStdoutLine("\(lease.udid) \(lease.name)")
+                }
+                return 0
+            case .release(let udid, let json):
+                try SimulatorPool.validateUDID(udid)
+                // Kernel locks are owned by live processes; releasing by UDID removes stale owner metadata if unlocked.
+                let lp = pool.lockPath(for: udid)
+                let op = pool.ownerPath(for: udid)
+                let stillHeld = KernelLock.isHeld(lockPath: lp)
+                if !stillHeld {
+                    try? FileManager.default.removeItem(atPath: op)
+                }
+                struct ReleaseInfo: Codable, Sendable {
+                    let udid: String
+                    let released: Bool
+                }
+                let info = ReleaseInfo(udid: udid, released: !stillHeld)
+                if json {
+                    writeStdoutLine(SuccessEnvelope(data: info, summary: stillHeld ? "Simulator lock held by active process" : "Released").jsonString())
+                } else {
+                    writeStdoutLine(stillHeld ? "Simulator \(udid) is still held by an active process" : "Released \(udid)")
+                }
+                return 0
+            case .prune(let idleDays, let json):
+                let removed = try pool.prune(idleDays: idleDays)
+                if json {
+                    writeStdoutLine(SuccessEnvelope(data: removed, summary: "Pruned \(removed.count) simulator(s)").jsonString())
+                } else {
+                    writeStdoutLine("Pruned \(removed.count) simulator clone(s)")
+                }
+                return 0
+            }
+
+        case .guiLock(let sub):
+            let coordinator = try SlotCoordinator.loadDefault(env: env, home: home)
+            switch sub {
+            case .acquire(let id, let label, let ttlSeconds, let json):
+                let lease = try XcodeGUIWatcher.acquireLease(
+                    root: coordinator.root,
+                    reason: label,
+                    timeoutSeconds: ttlSeconds ?? coordinator.config.guiLeaseTimeoutSeconds,
+                    id: id
+                )
+                if json {
+                    writeStdoutLine(SuccessEnvelope(data: lease, summary: "Acquired GUI lease \(lease.id)").jsonString())
+                } else {
+                    writeStdoutLine("Acquired GUI lease \(lease.id) (\(lease.reason))")
+                }
+                return 0
+            case .release(let id, let json):
+                let count = try XcodeGUIWatcher.releaseLease(root: coordinator.root, id: id)
+                struct ReleaseResult: Codable, Sendable {
+                    let id: String
+                    let removed: Int
+                }
+                let res = ReleaseResult(id: id, removed: count)
+                if json {
+                    writeStdoutLine(SuccessEnvelope(data: res, summary: "Released \(count) lease(s)").jsonString())
+                } else {
+                    writeStdoutLine("Released GUI lease \(id) (removed: \(count))")
+                }
+                return 0
+            case .status(let json):
+                let watcher = XcodeGUIWatcher(root: coordinator.root, config: coordinator.config)
+                let status = await watcher.status(sampleProcessCPU: false)
+                if json {
+                    writeStdoutLine(SuccessEnvelope(data: status, summary: status.busy ? "Xcode GUI busy" : "Xcode GUI idle").jsonString())
+                } else {
+                    writeStdoutLine(status.busy ? "Xcode GUI busy: \(status.reasons.joined(separator: "; "))" : "Xcode GUI idle")
+                }
+                return 0
+            }
+
+        case .doctor(let fromDir, let json, let checkEnv):
+            let coordinator = try SlotCoordinator.loadDefault(env: env, home: home)
+            let effectiveCwd = resolveDir(fromDir, against: cwd)
+            let report = await coordinator.doctor(from: effectiveCwd, checkEnv: checkEnv, rawEnv: env)
+            if json {
+                writeStdoutLine(SuccessEnvelope(data: report, summary: report.ok ? "All checks passed" : "Issues found").jsonString())
+            } else {
+                writeStdoutLine("Config: \(report.configPath)")
+                writeStdoutLine("Root:   \(report.root)")
+                for check in report.checks {
+                    writeStdoutLine("  [\(check.ok ? "OK" : "FAIL")] \(check.name): \(check.detail)")
+                }
+            }
+            return report.ok ? 0 : 1
+
+        case .plugin(let sub):
+            switch sub {
+            case .install(let sourceDir, let binaryDir, let pluginDir, let client, let skipBinary, let json):
+                return try installPlugin(
+                    sourceDir: sourceDir,
+                    binaryDir: binaryDir,
+                    pluginDir: pluginDir,
+                    client: client,
+                    skipBinary: skipBinary,
+                    json: json,
+                    home: home,
+                    env: env
+                )
+            }
+        }
+    }
+
+    private static func installPlugin(
+        sourceDir: String?,
+        binaryDir: String?,
+        pluginDir: String?,
+        client: PluginClient,
+        skipBinary: Bool,
+        json: Bool,
+        home: String,
+        env: [String: String]
+    ) throws(XCLaneError) -> Int32 {
+        let fm = FileManager.default
+        let resolvedSource = try resolvePluginSourceDir(override: sourceDir, home: home)
+
+        var installedBinaryPath: String?
+        if !skipBinary {
+            let binDir = binaryDir.map { XCLaneLayout.expandTilde($0, home: home) }
+                ?? URL(fileURLWithPath: home).appendingPathComponent(".local/bin").path
+            let currentExe = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().path
+            let destBin = URL(fileURLWithPath: binDir).appendingPathComponent("xclane").path
+            do {
+                try fm.createDirectory(atPath: binDir, withIntermediateDirectories: true)
+                if fm.fileExists(atPath: destBin), destBin != currentExe {
+                    try fm.removeItem(atPath: destBin)
+                }
+                if destBin != currentExe {
+                    try fm.copyItem(atPath: currentExe, toPath: destBin)
+                    _ = Darwin.chmod(destBin, 0o755)
+                }
+                installedBinaryPath = destBin
+            } catch {
+                throw XCLaneError(
+                    .internalError,
+                    "Failed to install xclane binary to \(destBin): \(error.localizedDescription)",
+                    details: ["destination": destBin]
+                )
+            }
+        }
+
+        let defaultLocalBin = URL(fileURLWithPath: home).appendingPathComponent(".local/bin/xclane").path
+        let mcpCommand = installedBinaryPath
+            ?? (fm.isExecutableFile(atPath: defaultLocalBin) ? defaultLocalBin : nil)
+            ?? ProcessRunner.resolveExecutable("xclane", env: env)
+            ?? "xclane"
+
+        let targets: [PluginClient] = (client == .all) ? [.antigravity, .claude, .codex] : [client]
+        var installedDestinations: [String: String] = [:]
+
+        for target in targets {
+            switch target {
+            case .antigravity:
+                let dest = try installAntigravityPlugin(
+                    sourceDir: resolvedSource,
+                    pluginDir: pluginDir,
+                    mcpCommand: mcpCommand,
+                    home: home
+                )
+                installedDestinations["antigravity"] = dest
+            case .claude:
+                let dest = try installClaudeCodeIntegration(
+                    sourceDir: resolvedSource,
+                    mcpCommand: mcpCommand,
+                    home: home
+                )
+                installedDestinations["claude"] = dest
+            case .codex:
+                let dest = try installCodexIntegration(
+                    sourceDir: resolvedSource,
+                    mcpCommand: mcpCommand,
+                    home: home
+                )
+                installedDestinations["codex"] = dest
+            case .all:
+                break
+            }
+        }
+
+        struct InstallResult: Codable, Sendable {
+            let client: String
+            let pluginSource: String
+            let pluginDestination: String?
+            let destinations: [String: String]
+            let binaryPath: String?
+        }
+        let result = InstallResult(
+            client: client.rawValue,
+            pluginSource: resolvedSource,
+            pluginDestination: installedDestinations["antigravity"] ?? installedDestinations.values.first,
+            destinations: installedDestinations,
+            binaryPath: installedBinaryPath
+        )
+        if json {
+            writeStdoutLine(SuccessEnvelope(data: result, summary: "Installed xclane integration (\(client.rawValue))").jsonString())
+        } else {
+            for (name, dest) in installedDestinations.sorted(by: { $0.key < $1.key }) {
+                writeStdoutLine("Installed \(name) integration to \(dest)")
+            }
+            if let bin = installedBinaryPath {
+                writeStdoutLine("Installed binary to \(bin)")
+            }
+        }
+        return 0
+    }
+
+    private static func installAntigravityPlugin(
+        sourceDir: String,
+        pluginDir: String?,
+        mcpCommand: String,
+        home: String
+    ) throws(XCLaneError) -> String {
+        let fm = FileManager.default
+        let targetPluginDir = pluginDir.map { XCLaneLayout.expandTilde($0, home: home) }
+            ?? URL(fileURLWithPath: home).appendingPathComponent(".gemini/config/plugins/xclane").path
+
+        do {
+            let parent = URL(fileURLWithPath: targetPluginDir).deletingLastPathComponent().path
+            try fm.createDirectory(atPath: parent, withIntermediateDirectories: true)
+            if fm.fileExists(atPath: targetPluginDir) {
+                try fm.removeItem(atPath: targetPluginDir)
+            }
+            try fm.copyItem(atPath: sourceDir, toPath: targetPluginDir)
+            let installedHook = URL(fileURLWithPath: targetPluginDir)
+                .appendingPathComponent("hooks/xclane-hook.sh")
+                .path
+            if fm.fileExists(atPath: installedHook) {
+                _ = Darwin.chmod(installedHook, 0o755)
+            }
+        } catch {
+            throw XCLaneError(
+                .internalError,
+                "Failed to install Antigravity plugin to \(targetPluginDir): \(error.localizedDescription)",
+                details: ["source": sourceDir, "destination": targetPluginDir]
+            )
+        }
+
+        let mcpConfigPath = URL(fileURLWithPath: targetPluginDir)
+            .appendingPathComponent("mcp_config.json")
+            .path
+        let mcpPayload: [String: Any] = [
+            "mcpServers": [
+                "xclane": [
+                    "command": mcpCommand,
+                    "args": ["mcp"],
+                ]
+            ]
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: mcpPayload, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) {
+            try? data.write(to: URL(fileURLWithPath: mcpConfigPath), options: .atomic)
+        }
+        return targetPluginDir
+    }
+
+    private static func installClaudeCodeIntegration(
+        sourceDir: String,
+        mcpCommand: String,
+        home: String
+    ) throws(XCLaneError) -> String {
+        let claudeDir = URL(fileURLWithPath: home).appendingPathComponent(".claude").path
+        let skillDst = URL(fileURLWithPath: claudeDir).appendingPathComponent("skills/xclane/SKILL.md").path
+        let hookDst = URL(fileURLWithPath: claudeDir).appendingPathComponent("hooks/xclane-hook.sh").path
+        let settingsPath = URL(fileURLWithPath: claudeDir).appendingPathComponent("settings.json").path
+        let claudeJSONPath = URL(fileURLWithPath: home).appendingPathComponent(".claude.json").path
+
+        try copySkillAndHook(sourceDir: sourceDir, skillDst: skillDst, hookDst: hookDst)
+        try upsertHooksJSON(
+            at: settingsPath,
+            hookCommand: hookDst,
+            shellMatcher: "Bash",
+            mcpMatcher: "mcp__xcode__.*",
+            wrappedUnderHooksKey: true
+        )
+        try upsertMCPServersJSON(at: claudeJSONPath, mcpCommand: mcpCommand)
+        return claudeDir
+    }
+
+    private static func installCodexIntegration(
+        sourceDir: String,
+        mcpCommand: String,
+        home: String
+    ) throws(XCLaneError) -> String {
+        let codexDir = URL(fileURLWithPath: home).appendingPathComponent(".codex").path
+        let skillDst = URL(fileURLWithPath: codexDir).appendingPathComponent("skills/xclane/SKILL.md").path
+        let hookDst = URL(fileURLWithPath: codexDir).appendingPathComponent("hooks/xclane-hook.sh").path
+        let hooksJSONPath = URL(fileURLWithPath: codexDir).appendingPathComponent("hooks.json").path
+        let configTOMLPath = URL(fileURLWithPath: codexDir).appendingPathComponent("config.toml").path
+
+        try copySkillAndHook(sourceDir: sourceDir, skillDst: skillDst, hookDst: hookDst)
+        try upsertHooksJSON(
+            at: hooksJSONPath,
+            hookCommand: hookDst,
+            shellMatcher: "Bash|shell|exec_command",
+            mcpMatcher: "mcp__xcode__.*",
+            wrappedUnderHooksKey: true
+        )
+        try upsertCodexTOMLMCP(at: configTOMLPath, mcpCommand: mcpCommand)
+        return codexDir
+    }
+
+    private static func copySkillAndHook(sourceDir: String, skillDst: String, hookDst: String) throws(XCLaneError) {
+        let fm = FileManager.default
+        let skillSrc = URL(fileURLWithPath: sourceDir).appendingPathComponent("skills/xclane/SKILL.md").path
+        let hookSrc = URL(fileURLWithPath: sourceDir).appendingPathComponent("hooks/xclane-hook.sh").path
+        do {
+            try fm.createDirectory(
+                atPath: URL(fileURLWithPath: skillDst).deletingLastPathComponent().path,
+                withIntermediateDirectories: true
+            )
+            if fm.fileExists(atPath: skillDst) { try fm.removeItem(atPath: skillDst) }
+            try fm.copyItem(atPath: skillSrc, toPath: skillDst)
+
+            try fm.createDirectory(
+                atPath: URL(fileURLWithPath: hookDst).deletingLastPathComponent().path,
+                withIntermediateDirectories: true
+            )
+            if fm.fileExists(atPath: hookDst) { try fm.removeItem(atPath: hookDst) }
+            try fm.copyItem(atPath: hookSrc, toPath: hookDst)
+            _ = Darwin.chmod(hookDst, 0o755)
+        } catch {
+            throw XCLaneError(
+                .internalError,
+                "Failed to copy xclane skill/hook: \(error.localizedDescription)",
+                details: ["skill": skillDst, "hook": hookDst]
+            )
+        }
+    }
+
+    private static func upsertHooksJSON(
+        at path: String,
+        hookCommand: String,
+        shellMatcher: String,
+        mcpMatcher: String,
+        wrappedUnderHooksKey: Bool
+    ) throws(XCLaneError) {
+        var root = loadJSONObject(at: path) ?? [:]
+        var hooksDict: [String: Any]
+        if wrappedUnderHooksKey {
+            hooksDict = (root["hooks"] as? [String: Any]) ?? [:]
+        } else {
+            hooksDict = root
+        }
+
+        func stripXCLaneEntries(from entries: [[String: Any]]) -> [[String: Any]] {
+            entries.filter { entry in
+                guard let nested = entry["hooks"] as? [[String: Any]] else { return true }
+                return !nested.contains { h in
+                    (h["command"] as? String)?.contains("xclane-hook.sh") == true
+                }
+            }
+        }
+
+        func makeEntry(matcher: String) -> [String: Any] {
+            [
+                "matcher": matcher,
+                "hooks": [
+                    [
+                        "type": "command",
+                        "command": hookCommand,
+                        "timeout": 10,
+                    ]
+                ],
+            ]
+        }
+
+        var pre = stripXCLaneEntries(from: (hooksDict["PreToolUse"] as? [[String: Any]]) ?? [])
+        pre.append(makeEntry(matcher: shellMatcher))
+        pre.append(makeEntry(matcher: mcpMatcher))
+        hooksDict["PreToolUse"] = pre
+
+        var post = stripXCLaneEntries(from: (hooksDict["PostToolUse"] as? [[String: Any]]) ?? [])
+        post.append(makeEntry(matcher: mcpMatcher))
+        hooksDict["PostToolUse"] = post
+
+        if wrappedUnderHooksKey {
+            root["hooks"] = hooksDict
+        } else {
+            root = hooksDict
+        }
+        try writeJSONObjectAtomically(root, to: path)
+    }
+
+    private static func upsertMCPServersJSON(at path: String, mcpCommand: String) throws(XCLaneError) {
+        var root = loadJSONObject(at: path) ?? [:]
+        var mcpServers = (root["mcpServers"] as? [String: Any]) ?? [:]
+        mcpServers["xclane"] = [
+            "command": mcpCommand,
+            "args": ["mcp"],
+        ]
+        root["mcpServers"] = mcpServers
+        try writeJSONObjectAtomically(root, to: path)
+    }
+
+    private static func upsertCodexTOMLMCP(at path: String, mcpCommand: String) throws(XCLaneError) {
+        let escapedCmd = mcpCommand
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let newSection = """
+        [mcp_servers.xclane]
+        command = "\(escapedCmd)"
+        args = ["mcp"]
+        """
+
+        let existing = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
+        var keptLines: [String] = []
+        var skipping = false
+        for rawLine in existing.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            let line = String(rawLine)
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("[") {
+                if trimmed == "[mcp_servers.xclane]" || trimmed.hasPrefix("[mcp_servers.xclane.") {
+                    skipping = true
+                    continue
+                } else {
+                    skipping = false
+                }
+            }
+            if !skipping {
+                keptLines.append(line)
+            }
+        }
+        while let last = keptLines.last, last.trimmingCharacters(in: .whitespaces).isEmpty {
+            keptLines.removeLast()
+        }
+
+        let updated: String
+        if keptLines.isEmpty {
+            updated = newSection + "\n"
+        } else {
+            updated = keptLines.joined(separator: "\n") + "\n\n" + newSection + "\n"
+        }
+
+        do {
+            try FileManager.default.createDirectory(
+                atPath: URL(fileURLWithPath: path).deletingLastPathComponent().path,
+                withIntermediateDirectories: true
+            )
+            try Data(updated.utf8).write(to: URL(fileURLWithPath: path), options: .atomic)
+        } catch {
+            throw XCLaneError(
+                .internalError,
+                "Failed to update Codex config at \(path): \(error.localizedDescription)",
+                details: ["path": path]
+            )
+        }
+    }
+
+    private static func loadJSONObject(at path: String) -> [String: Any]? {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return nil
+        }
+        return obj
+    }
+
+    private static func writeJSONObjectAtomically(_ obj: [String: Any], to path: String) throws(XCLaneError) {
+        do {
+            try FileManager.default.createDirectory(
+                atPath: URL(fileURLWithPath: path).deletingLastPathComponent().path,
+                withIntermediateDirectories: true
+            )
+            let data = try JSONSerialization.data(
+                withJSONObject: obj,
+                options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+            )
+            try data.write(to: URL(fileURLWithPath: path), options: .atomic)
+        } catch {
+            throw XCLaneError(
+                .internalError,
+                "Failed to write config JSON at \(path): \(error.localizedDescription)",
+                details: ["path": path]
+            )
+        }
+    }
+
+    private static func resolvePluginSourceDir(override: String?, home: String) throws(XCLaneError) -> String {
+        let fm = FileManager.default
+        if let override {
+            let expanded = XCLaneLayout.expandTilde(override, home: home)
+            let manifest = URL(fileURLWithPath: expanded).appendingPathComponent("plugin.json").path
+            if fm.fileExists(atPath: manifest) {
+                return expanded
+            }
+            throw XCLaneError(.usageError, "No plugin.json found in --source-dir: \(expanded)")
+        }
+
+        let exeURL = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+        let exeDir = exeURL.deletingLastPathComponent()
+        let cwdURL = URL(fileURLWithPath: fm.currentDirectoryPath)
+
+        let candidates = [
+            cwdURL.appendingPathComponent("plugin").path,
+            exeDir.appendingPathComponent("plugin").path,
+            exeDir.deletingLastPathComponent().appendingPathComponent("plugin").path,
+            exeDir.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("plugin").path,
+            exeDir.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("plugin").path,
+        ]
+        for candidate in candidates {
+            let manifest = URL(fileURLWithPath: candidate).appendingPathComponent("plugin.json").path
+            if fm.fileExists(atPath: manifest) {
+                return candidate
+            }
+        }
+        throw XCLaneError(
+            .usageError,
+            "Could not locate xclane plugin/ directory; pass `--source-dir <path-to-plugin>`"
+        )
+    }
+
+    private static func resolveDir(_ override: String?, against cwd: String) -> String {
+        guard let override, !override.isEmpty else { return cwd }
+        if override.hasPrefix("/") {
+            return URL(fileURLWithPath: override).standardizedFileURL.path
+        }
+        return URL(fileURLWithPath: cwd).appendingPathComponent(override).standardizedFileURL.path
+    }
+
+    private static func printCompactSummary(_ summary: BuildSummary) {
+        let statusText = summary.ok ? "SUCCEEDED" : "FAILED (exit \(summary.exitCode))"
+        writeStdoutLine("xclane \(statusText) | slot \(summary.slot) | \(String(format: "%.2fs", summary.durationSeconds)) | synced: \(summary.syncedFiles) | swiftCompile: \(summary.compiledSwiftFiles)")
+        if let sim = summary.simulator {
+            writeStdoutLine("simulator: \(sim)")
+        }
+        if let tests = summary.tests {
+            writeStdoutLine("tests: \(tests.passed) passed, \(tests.failed) failed, \(tests.skipped) skipped")
+            for failure in tests.failures.prefix(10) {
+                let loc = failure.file.map { "\($0):\(failure.line ?? 0): " } ?? ""
+                writeStdoutLine("  [FAIL] \(failure.testName): \(loc)\(failure.message)")
+            }
+        }
+        if !summary.errors.isEmpty {
+            writeStdoutLine("errors (\(summary.errors.count)):")
+            for err in summary.errors.prefix(10) {
+                let loc = err.file.map { "\($0):\(err.line ?? 0): " } ?? ""
+                writeStdoutLine("  \(loc)\(err.message)")
+            }
+        }
+        if summary.warningCount > 0 {
+            writeStdoutLine("warnings: \(summary.warningCount)")
+        }
+        if let logPath = summary.logPath {
+            writeStdoutLine("log: \(logPath)")
+        }
+    }
+
+    private static func writeStdoutLine(_ line: String) {
+        if let data = (line + "\n").data(using: .utf8) {
+            FileHandle.standardOutput.write(data)
+        }
+    }
+
+    private static func writeStderrLine(_ line: String) {
+        if let data = (line + "\n").data(using: .utf8) {
+            FileHandle.standardError.write(data)
+        }
+    }
+}

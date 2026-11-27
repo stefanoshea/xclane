@@ -1,0 +1,712 @@
+import CryptoKit
+import Darwin
+import Foundation
+
+public struct FileStatRecord: Codable, Sendable, Equatable {
+    public let size: Int64
+    public let mtimeNs: Int64
+    public let mode: UInt16
+
+    public init(size: Int64, mtimeNs: Int64, mode: UInt16) {
+        self.size = size
+        self.mtimeNs = mtimeNs
+        self.mode = mode
+    }
+
+    public var isSymlink: Bool {
+        (mode & UInt16(S_IFMT)) == UInt16(S_IFLNK)
+    }
+
+    public var isRegularFile: Bool {
+        (mode & UInt16(S_IFMT)) == UInt16(S_IFREG)
+    }
+
+    public var isDirectory: Bool {
+        (mode & UInt16(S_IFMT)) == UInt16(S_IFDIR)
+    }
+}
+
+public struct MirroredFileState: Codable, Sendable, Equatable {
+    public var src: FileStatRecord
+    public var dst: FileStatRecord
+    public var gitOID: String?
+
+    public init(src: FileStatRecord, dst: FileStatRecord, gitOID: String? = nil) {
+        self.src = src
+        self.dst = dst
+        self.gitOID = gitOID
+    }
+}
+
+public struct SyncResult: Sendable, Equatable {
+    public let copied: Int
+    public let skippedStatHit: Int
+    public let skippedOIDHit: Int
+    public let skippedContentMatch: Int
+    public let deleted: Int
+
+    public init(
+        copied: Int = 0,
+        skippedStatHit: Int = 0,
+        skippedOIDHit: Int = 0,
+        skippedContentMatch: Int = 0,
+        deleted: Int = 0
+    ) {
+        self.copied = copied
+        self.skippedStatHit = skippedStatHit
+        self.skippedOIDHit = skippedOIDHit
+        self.skippedContentMatch = skippedContentMatch
+        self.deleted = deleted
+    }
+}
+
+public struct WriteBackResult: Sendable, Equatable {
+    public let returned: [String]
+    public let deleted: [String]
+    public let conflicts: [String]
+
+    public init(returned: [String] = [], deleted: [String] = [], conflicts: [String] = []) {
+        self.returned = returned
+        self.deleted = deleted
+        self.conflicts = conflicts
+    }
+}
+
+public struct FileHashSnapshot: Sendable, Equatable {
+    public let mtimeNs: Int64
+    public let sha256: String
+
+    public init(mtimeNs: Int64, sha256: String) {
+        self.mtimeNs = mtimeNs
+        self.sha256 = sha256
+    }
+}
+
+public enum WorktreeMirror {
+    public static let productsMarker = ".xclane-products"
+
+    public static let neverMirrored: Set<String> = [
+        ".git",
+        "DerivedData",
+        ".build",
+        "Pods",
+        "Carthage",
+        "node_modules",
+        ".swiftpm",
+        "build",
+        ".xclane-products",
+    ]
+
+    private static let chunkSize = 65_536
+
+    public static func isSafeRelativePath(_ relPath: String) -> Bool {
+        guard !relPath.isEmpty, !relPath.hasPrefix("/"), !relPath.contains("\0") else {
+            return false
+        }
+        for component in relPath.split(separator: "/", omittingEmptySubsequences: false) {
+            if component.isEmpty || component == "." || component == ".." {
+                return false
+            }
+        }
+        return true
+    }
+
+    public static func syncInto(
+        worktree: String,
+        head: String,
+        slotSrc: String,
+        files: inout [String: MirroredFileState],
+        includeIgnored: [String] = [],
+        sameWorktree: Bool = false
+    ) throws(XCLaneError) -> SyncResult {
+        _ = head
+        let trackedOIDs = try GitClient.listTrackedWithOIDs(in: worktree)
+        let dirty = try GitClient.dirtyPaths(in: worktree)
+        let untracked = try GitClient.listUntracked(in: worktree)
+        let rawIgnored = try GitClient.listIgnored(in: worktree, pathspecs: includeIgnored)
+
+        let ignored = rawIgnored.filter { relPath in
+            !hasNeverMirroredComponent(relPath) && !isInsideProductsDir(relPath, root: worktree)
+        }
+
+        var desiredSet: Set<String> = []
+        desiredSet.reserveCapacity(trackedOIDs.count + untracked.count + ignored.count)
+
+        for path in trackedOIDs.keys where isSafeRelativePath(path) {
+            if !isInsideProductsDir(path, root: worktree), statFile(at: joinPath(worktree, path)) != nil {
+                desiredSet.insert(path)
+            }
+        }
+        for path in untracked where isSafeRelativePath(path) {
+            if !hasEphemeralXcodeComponent(path),
+               !isInsideProductsDir(path, root: worktree),
+               statFile(at: joinPath(worktree, path)) != nil
+            {
+                desiredSet.insert(path)
+            }
+        }
+        for path in ignored where isSafeRelativePath(path) {
+            if !hasEphemeralXcodeComponent(path),
+               statFile(at: joinPath(worktree, path)) != nil
+            {
+                desiredSet.insert(path)
+            }
+        }
+
+        // Remove files that were previously mirrored (or tracked in git) but no longer desired in worktree.
+        // Delete BEFORE copying so case-only renames on case-insensitive APFS unlink the old name first.
+        var toRemove = Set(files.keys).subtracting(desiredSet)
+        for trackedPath in trackedOIDs.keys where !desiredSet.contains(trackedPath) {
+            if statFile(at: joinPath(slotSrc, trackedPath)) != nil {
+                toRemove.insert(trackedPath)
+            }
+        }
+
+        var deletedCount = 0
+        for relPath in toRemove.sorted() {
+            let dstPath = joinPath(slotSrc, relPath)
+            if statFile(at: dstPath) != nil {
+                if Darwin.unlink(dstPath) == 0 {
+                    deletedCount += 1
+                    pruneEmptyParents(of: dstPath, stopAt: slotSrc)
+                }
+            }
+            files.removeValue(forKey: relPath)
+        }
+
+        let canonicalSlotRoot = URL(fileURLWithPath: slotSrc).resolvingSymlinksInPath().path
+        var copiedCount = 0
+        var skippedStatHit = 0
+        var skippedOIDHit = 0
+        var skippedContentMatch = 0
+
+        for relPath in desiredSet.sorted() {
+            let srcPath = joinPath(worktree, relPath)
+            let dstPath = joinPath(slotSrc, relPath)
+
+            guard let srcStat = statFile(at: srcPath), !srcStat.isDirectory else {
+                continue
+            }
+
+            let prev = files[relPath]
+            let dstStat = statFile(at: dstPath)
+            let cleanOID: String? = dirty.contains(relPath) ? nil : trackedOIDs[relPath]
+
+            // Tier 1: same-worktree stat hit -> skip
+            if sameWorktree, let prev, let dstStat, prev.src == srcStat, prev.dst == dstStat {
+                skippedStatHit += 1
+                continue
+            }
+
+            // Tier 2: cross-worktree clean tracked Git blob OID hit + unchanged dst stat -> skip with ZERO file reads
+            if let cleanOID, let prev, prev.gitOID == cleanOID, let dstStat, prev.dst == dstStat {
+                files[relPath] = MirroredFileState(src: srcStat, dst: dstStat, gitOID: cleanOID)
+                skippedOIDHit += 1
+                continue
+            }
+
+            // Detect case-only rename already present on disk in slotSrc before writing new paths
+            if prev == nil,
+               let actualDstName = actualCasePath(at: dstPath, canonicalRoot: canonicalSlotRoot),
+               actualDstName != relPath
+            {
+                _ = Darwin.unlink(joinPath(slotSrc, actualDstName))
+                files.removeValue(forKey: actualDstName)
+            }
+
+            // Tier 3: dirty / untracked / changed -> compare & clonefile
+            if srcStat.isSymlink {
+                let srcTarget = try readSymlinkTarget(at: srcPath)
+                if let dstStat, dstStat.isSymlink,
+                   let dstTarget = try? readSymlinkTarget(at: dstPath),
+                   dstTarget == srcTarget
+                {
+                    files[relPath] = MirroredFileState(src: srcStat, dst: dstStat, gitOID: cleanOID)
+                    skippedContentMatch += 1
+                    continue
+                }
+                try replaceSymlink(
+                    target: srcTarget,
+                    at: dstPath,
+                    prevDstMtimeNs: prev?.dst.mtimeNs ?? dstStat?.mtimeNs
+                )
+                if let newDstStat = statFile(at: dstPath) {
+                    files[relPath] = MirroredFileState(src: srcStat, dst: newDstStat, gitOID: cleanOID)
+                }
+                copiedCount += 1
+                continue
+            }
+
+            if let dstStat, dstStat.isRegularFile, dstStat.size == srcStat.size,
+               filesHaveIdenticalBytes(srcPath, dstPath)
+            {
+                if (dstStat.mode & 0o7777) != (srcStat.mode & 0o7777) {
+                    _ = Darwin.chmod(dstPath, mode_t(srcStat.mode & 0o7777))
+                }
+                let updatedDstStat = statFile(at: dstPath) ?? dstStat
+                files[relPath] = MirroredFileState(src: srcStat, dst: updatedDstStat, gitOID: cleanOID)
+                skippedContentMatch += 1
+                continue
+            }
+
+            try cloneOrCopyFile(
+                from: srcPath,
+                to: dstPath,
+                mode: srcStat.mode,
+                prevDstMtimeNs: prev?.dst.mtimeNs ?? dstStat?.mtimeNs
+            )
+            if let newDstStat = statFile(at: dstPath) {
+                files[relPath] = MirroredFileState(src: srcStat, dst: newDstStat, gitOID: cleanOID)
+            }
+            copiedCount += 1
+        }
+
+        return SyncResult(
+            copied: copiedCount,
+            skippedStatHit: skippedStatHit,
+            skippedOIDHit: skippedOIDHit,
+            skippedContentMatch: skippedContentMatch,
+            deleted: deletedCount
+        )
+    }
+
+    public static func writeBack(
+        slotSrc: String,
+        worktree: String,
+        files: inout [String: MirroredFileState],
+        terminatedBySignal: Int32?
+    ) throws(XCLaneError) -> WriteBackResult {
+        if terminatedBySignal != nil {
+            return WriteBackResult()
+        }
+
+        let slotTracked = (try? GitClient.listTrackedWithOIDs(in: slotSrc)) ?? [:]
+        let slotUntracked = (try? GitClient.listUntracked(in: slotSrc)) ?? []
+        var slotPaths = Set(slotTracked.keys)
+        slotPaths.formUnion(slotUntracked)
+        slotPaths.formUnion(files.keys)
+
+        var returned: [String] = []
+        var deleted: [String] = []
+        var conflicts: [String] = []
+
+        for relPath in slotPaths.sorted() {
+            guard isSafeRelativePath(relPath) else {
+                continue
+            }
+            if hasEphemeralXcodeComponent(relPath) || isInsideProductsDir(relPath, root: slotSrc) {
+                continue
+            }
+
+            let dstPath = joinPath(slotSrc, relPath)
+            let srcPath = joinPath(worktree, relPath)
+            let currentDstStat = statFile(at: dstPath)
+            let prev = files[relPath]
+
+            // Case 1: file was deleted in slotSrc
+            if currentDstStat == nil {
+                guard let prev else { continue }
+                if hasSymlinkParent(relativePath: relPath, under: worktree) {
+                    conflicts.append(relPath)
+                    continue
+                }
+                guard let currentSrcStat = statFile(at: srcPath) else {
+                    files.removeValue(forKey: relPath)
+                    continue
+                }
+                if currentSrcStat == prev.src {
+                    if Darwin.unlink(srcPath) == 0 {
+                        pruneEmptyParents(of: srcPath, stopAt: worktree)
+                        deleted.append(relPath)
+                        files.removeValue(forKey: relPath)
+                    }
+                } else {
+                    conflicts.append(relPath)
+                }
+                continue
+            }
+
+            guard let currentDstStat, !currentDstStat.isDirectory else {
+                continue
+            }
+
+            // Case 2: file existed before and is unchanged in slotSrc
+            if let prev, prev.dst == currentDstStat {
+                continue
+            }
+
+            // Case 3: file is new or modified in slotSrc
+            if hasSymlinkParent(relativePath: relPath, under: worktree) {
+                conflicts.append(relPath)
+                continue
+            }
+            let currentSrcStat = statFile(at: srcPath)
+
+            // If worktree already has identical content, just refresh metadata
+            if let currentSrcStat, statsAndContentMatch(srcPath: srcPath, srcStat: currentSrcStat, dstPath: dstPath, dstStat: currentDstStat) {
+                files[relPath] = MirroredFileState(src: currentSrcStat, dst: currentDstStat, gitOID: prev?.gitOID)
+                continue
+            }
+
+            // Conflict check: never clobber concurrent edits in worktree
+            if let prev {
+                if currentSrcStat != prev.src {
+                    conflicts.append(relPath)
+                    continue
+                }
+            } else if currentSrcStat != nil {
+                // Brand new file in slotSrc collides with an existing different file in worktree
+                conflicts.append(relPath)
+                continue
+            }
+
+            // Copy back to worktree
+            if currentDstStat.isSymlink {
+                let target = try readSymlinkTarget(at: dstPath)
+                try replaceSymlink(target: target, at: srcPath, prevDstMtimeNs: nil)
+            } else {
+                try cloneOrCopyFile(from: dstPath, to: srcPath, mode: currentDstStat.mode, prevDstMtimeNs: nil)
+            }
+
+            if let newSrcStat = statFile(at: srcPath) {
+                files[relPath] = MirroredFileState(src: newSrcStat, dst: currentDstStat, gitOID: nil)
+            }
+            returned.append(relPath)
+        }
+
+        return WriteBackResult(
+            returned: returned.sorted(),
+            deleted: deleted.sorted(),
+            conflicts: conflicts.sorted()
+        )
+    }
+
+    public static func snapshotFileHashes(paths: [String]) -> [String: FileHashSnapshot] {
+        var result: [String: FileHashSnapshot] = [:]
+        for path in paths {
+            guard let st = statFile(at: path), st.isRegularFile,
+                  let digest = sha256Hex(at: path)
+            else {
+                continue
+            }
+            result[path] = FileHashSnapshot(mtimeNs: st.mtimeNs, sha256: digest)
+        }
+        return result
+    }
+
+    public static func restoreMtimes(before: [String: FileHashSnapshot]) {
+        for (path, snap) in before {
+            guard let currentStat = statFile(at: path), currentStat.isRegularFile else {
+                continue
+            }
+            if let currentHash = sha256Hex(at: path), currentHash == snap.sha256 {
+                setMtime(at: path, mtimeNs: snap.mtimeNs)
+            }
+        }
+    }
+
+    public static func statFile(at path: String) -> FileStatRecord? {
+        var st = Darwin.stat()
+        guard Darwin.lstat(path, &st) == 0 else { return nil }
+        let mtimeNs = Int64(st.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(st.st_mtimespec.tv_nsec)
+        return FileStatRecord(
+            size: Int64(st.st_size),
+            mtimeNs: mtimeNs,
+            mode: UInt16(st.st_mode)
+        )
+    }
+
+    public static func setMtime(at path: String, mtimeNs: Int64) {
+        let sec = Int(mtimeNs / 1_000_000_000)
+        let nsec = Int(mtimeNs % 1_000_000_000)
+        var times = [
+            timespec(tv_sec: sec, tv_nsec: nsec),
+            timespec(tv_sec: sec, tv_nsec: nsec),
+        ]
+        _ = utimensat(AT_FDCWD, path, &times, AT_SYMLINK_NOFOLLOW)
+    }
+
+    public static func sha256Hex(at path: String) -> String? {
+        let fd = Darwin.open(path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { _ = Darwin.close(fd) }
+
+        var hasher = SHA256()
+        var buffer = [UInt8](repeating: 0, count: chunkSize)
+        while true {
+            let n = buffer.withUnsafeMutableBytes { raw -> Int in
+                Darwin.read(fd, raw.baseAddress, chunkSize)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                return nil
+            }
+            if n == 0 { break }
+            buffer.withUnsafeBytes { raw in
+                hasher.update(bufferPointer: UnsafeRawBufferPointer(rebasing: raw.prefix(n)))
+            }
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func statsAndContentMatch(
+        srcPath: String,
+        srcStat: FileStatRecord,
+        dstPath: String,
+        dstStat: FileStatRecord
+    ) -> Bool {
+        if srcStat.isSymlink && dstStat.isSymlink {
+            return (try? readSymlinkTarget(at: srcPath)) == (try? readSymlinkTarget(at: dstPath))
+        }
+        if srcStat.isRegularFile && dstStat.isRegularFile && srcStat.size == dstStat.size {
+            return filesHaveIdenticalBytes(srcPath, dstPath)
+        }
+        return false
+    }
+
+    private static func filesHaveIdenticalBytes(_ pathA: String, _ pathB: String) -> Bool {
+        let fdA = Darwin.open(pathA, O_RDONLY | O_CLOEXEC)
+        guard fdA >= 0 else { return false }
+        defer { _ = Darwin.close(fdA) }
+
+        let fdB = Darwin.open(pathB, O_RDONLY | O_CLOEXEC)
+        guard fdB >= 0 else { return false }
+        defer { _ = Darwin.close(fdB) }
+
+        var bufA = [UInt8](repeating: 0, count: chunkSize)
+        var bufB = [UInt8](repeating: 0, count: chunkSize)
+
+        while true {
+            let nA = readFully(fd: fdA, into: &bufA)
+            let nB = readFully(fd: fdB, into: &bufB)
+            if nA < 0 || nB < 0 || nA != nB { return false }
+            if nA == 0 { return true }
+            if memcmp(bufA, bufB, nA) != 0 { return false }
+        }
+    }
+
+    private static func readFully(fd: Int32, into buffer: inout [UInt8]) -> Int {
+        var total = 0
+        let cap = buffer.count
+        while total < cap {
+            let n = buffer.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.read(fd, base.advanced(by: total), cap - total)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                return -1
+            }
+            if n == 0 { break }
+            total += n
+        }
+        return total
+    }
+
+    private static func cloneOrCopyFile(
+        from srcPath: String,
+        to dstPath: String,
+        mode: UInt16,
+        prevDstMtimeNs: Int64?
+    ) throws(XCLaneError) {
+        let parent = URL(fileURLWithPath: dstPath).deletingLastPathComponent().path
+        do {
+            try FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
+        } catch {
+            throw XCLaneError(
+                .syncFailed,
+                "Could not create directory \(parent): \(error.localizedDescription)",
+                details: ["path": parent]
+            )
+        }
+
+        _ = Darwin.unlink(dstPath)
+
+        if Darwin.clonefile(srcPath, dstPath, 0) != 0 {
+            let cloneErr = errno
+            if cloneErr == EXDEV || cloneErr == ENOTSUP || cloneErr == EINVAL || cloneErr == EACCES {
+                try streamingCopyFile(from: srcPath, to: dstPath)
+            } else {
+                try streamingCopyFile(from: srcPath, to: dstPath)
+            }
+        }
+
+        _ = Darwin.chmod(dstPath, mode_t(mode & 0o7777))
+
+        if let prevDstMtimeNs {
+            let nowNs = Int64(Date().timeIntervalSince1970 * 1_000_000_000)
+            let bumped = max(nowNs, prevDstMtimeNs + 10_000_000)
+            setMtime(at: dstPath, mtimeNs: bumped)
+        }
+    }
+
+    private static func streamingCopyFile(from srcPath: String, to dstPath: String) throws(XCLaneError) {
+        let srcFD = Darwin.open(srcPath, O_RDONLY | O_CLOEXEC)
+        guard srcFD >= 0 else {
+            throw XCLaneError(.syncFailed, "Failed to open source file \(srcPath) (errno \(errno))", details: ["path": srcPath])
+        }
+        defer { _ = Darwin.close(srcFD) }
+
+        let dstFD = Darwin.open(dstPath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0o644)
+        guard dstFD >= 0 else {
+            throw XCLaneError(.syncFailed, "Failed to open destination file \(dstPath) (errno \(errno))", details: ["path": dstPath])
+        }
+        defer { _ = Darwin.close(dstFD) }
+
+        var buffer = [UInt8](repeating: 0, count: chunkSize)
+        while true {
+            let readCount = buffer.withUnsafeMutableBytes { raw -> Int in
+                Darwin.read(srcFD, raw.baseAddress, chunkSize)
+            }
+            if readCount < 0 {
+                if errno == EINTR { continue }
+                throw XCLaneError(.syncFailed, "Read failed for \(srcPath) (errno \(errno))", details: ["path": srcPath])
+            }
+            if readCount == 0 { break }
+
+            var written = 0
+            while written < readCount {
+                let w = buffer.withUnsafeBytes { raw -> Int in
+                    guard let base = raw.baseAddress else { return -1 }
+                    return Darwin.write(dstFD, base.advanced(by: written), readCount - written)
+                }
+                if w < 0 {
+                    if errno == EINTR { continue }
+                    throw XCLaneError(.syncFailed, "Write failed for \(dstPath) (errno \(errno))", details: ["path": dstPath])
+                }
+                written += w
+            }
+        }
+    }
+
+    private static func readSymlinkTarget(at path: String) throws(XCLaneError) -> String {
+        do {
+            return try FileManager.default.destinationOfSymbolicLink(atPath: path)
+        } catch {
+            throw XCLaneError(
+                .syncFailed,
+                "Could not read symlink at \(path): \(error.localizedDescription)",
+                details: ["path": path]
+            )
+        }
+    }
+
+    private static func replaceSymlink(
+        target: String,
+        at dstPath: String,
+        prevDstMtimeNs: Int64?
+    ) throws(XCLaneError) {
+        let parent = URL(fileURLWithPath: dstPath).deletingLastPathComponent().path
+        do {
+            try FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
+        } catch {
+            throw XCLaneError(
+                .syncFailed,
+                "Could not create directory \(parent): \(error.localizedDescription)",
+                details: ["path": parent]
+            )
+        }
+        _ = Darwin.unlink(dstPath)
+        guard Darwin.symlink(target, dstPath) == 0 else {
+            throw XCLaneError(
+                .syncFailed,
+                "Failed to create symlink at \(dstPath) -> \(target) (errno \(errno))",
+                details: ["path": dstPath]
+            )
+        }
+        if let prevDstMtimeNs {
+            let nowNs = Int64(Date().timeIntervalSince1970 * 1_000_000_000)
+            let bumped = max(nowNs, prevDstMtimeNs + 10_000_000)
+            setMtime(at: dstPath, mtimeNs: bumped)
+        }
+    }
+
+    private static func hasSymlinkParent(relativePath: String, under root: String) -> Bool {
+        let components = relativePath.split(separator: "/").map(String.init)
+        guard components.count >= 2 else { return false }
+        var current = root
+        for dir in components.dropLast() {
+            current = joinPath(current, dir)
+            if let st = statFile(at: current), st.isSymlink {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func hasNeverMirroredComponent(_ relPath: String) -> Bool {
+        for component in relPath.split(separator: "/") {
+            if neverMirrored.contains(String(component)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func hasEphemeralXcodeComponent(_ relPath: String) -> Bool {
+        for component in relPath.split(separator: "/") {
+            if component == "xcuserdata" || component == ".DS_Store" {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isInsideProductsDir(_ relPath: String, root: String) -> Bool {
+        let components = relPath.split(separator: "/").map(String.init)
+        if components.contains(productsMarker) {
+            return true
+        }
+        guard components.count >= 2 else { return false }
+        let fm = FileManager.default
+        var current = root
+        for dir in components.dropLast() {
+            current = joinPath(current, dir)
+            let marker = joinPath(current, productsMarker)
+            if fm.fileExists(atPath: marker) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Returns the actual relative path casing on disk (using F_GETPATH) if `dstPath` exists.
+    private static func actualCasePath(at dstPath: String, canonicalRoot: String) -> String? {
+        let fd = Darwin.open(dstPath, O_RDONLY | O_SYMLINK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { _ = Darwin.close(fd) }
+
+        var buf = [UInt8](repeating: 0, count: Int(MAXPATHLEN))
+        let fcntlRet = buf.withUnsafeMutableBytes { raw -> Int32 in
+            guard let base = raw.baseAddress else { return -1 }
+            return Darwin.fcntl(fd, F_GETPATH, base)
+        }
+        guard fcntlRet != -1 else { return nil }
+        let length = buf.firstIndex(of: 0) ?? buf.count
+        let actualFull = String(decoding: buf.prefix(length), as: UTF8.self)
+        let prefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
+        guard actualFull.hasPrefix(prefix) else { return nil }
+        return String(actualFull.dropFirst(prefix.count))
+    }
+
+    private static func pruneEmptyParents(of filePath: String, stopAt root: String) {
+        let fm = FileManager.default
+        let canonicalStop = URL(fileURLWithPath: root).standardizedFileURL.path
+        var dir = URL(fileURLWithPath: filePath).deletingLastPathComponent().standardizedFileURL.path
+        while dir.count > canonicalStop.count && dir.hasPrefix(canonicalStop + "/") {
+            if let contents = try? fm.contentsOfDirectory(atPath: dir), contents.isEmpty {
+                try? fm.removeItem(atPath: dir)
+                dir = URL(fileURLWithPath: dir).deletingLastPathComponent().standardizedFileURL.path
+            } else {
+                break
+            }
+        }
+    }
+
+    private static func joinPath(_ base: String, _ rel: String) -> String {
+        if base.hasSuffix("/") {
+            return base + rel
+        }
+        return base + "/" + rel
+    }
+}

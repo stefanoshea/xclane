@@ -1,0 +1,279 @@
+import Darwin
+import Foundation
+
+public struct RepoRecord: Codable, Sendable, Equatable {
+    public let main: String
+    public let updatedAtEpochMs: Int64
+
+    public init(main: String, updatedAtEpochMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) {
+        self.main = main
+        self.updatedAtEpochMs = updatedAtEpochMs
+    }
+}
+
+public struct HousekeepingReport: Codable, Sendable, Equatable {
+    public let removedOrphanRepos: [String]
+    public let expiredSlots: [String]
+    public let rotatedLogs: Int
+    public let prunedSimulators: [String]
+    public let prunedCacheItems: Int
+
+    public init(
+        removedOrphanRepos: [String] = [],
+        expiredSlots: [String] = [],
+        rotatedLogs: Int = 0,
+        prunedSimulators: [String] = [],
+        prunedCacheItems: Int = 0
+    ) {
+        self.removedOrphanRepos = removedOrphanRepos
+        self.expiredSlots = expiredSlots
+        self.rotatedLogs = rotatedLogs
+        self.prunedSimulators = prunedSimulators
+        self.prunedCacheItems = prunedCacheItems
+    }
+}
+
+public enum Housekeeping {
+    public static let sweepIntervalSeconds: TimeInterval = 86_400
+    public static let excessSlotIdleMs: Int64 = 86_400_000
+    public static let maxLogsPerRepo = 20
+
+    private static let reservedRootEntries: Set<String> = [
+        "permits",
+        "gui-leases",
+        "simulators",
+        ".swept",
+        ".last-env.json",
+    ]
+
+    public static func recordRepo(_ repo: RepoIdentity) {
+        let record = RepoRecord(main: repo.main)
+        let url = URL(fileURLWithPath: repo.repoRecordPath)
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(record) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    @discardableResult
+    public static func sweepIfDue(
+        root: String,
+        config: UserConfig,
+        force: Bool = false,
+        now: Date = Date()
+    ) -> HousekeepingReport? {
+        let fm = FileManager.default
+        let stampPath = XCLaneLayout.sweptStampPath(root: root)
+
+        if !force,
+           let attrs = try? fm.attributesOfItem(atPath: stampPath),
+           let mtime = attrs[.modificationDate] as? Date,
+           now.timeIntervalSince(mtime) < sweepIntervalSeconds
+        {
+            return nil
+        }
+
+        try? fm.createDirectory(atPath: root, withIntermediateDirectories: true)
+        try? Data("\(Int64(now.timeIntervalSince1970))\n".utf8)
+            .write(to: URL(fileURLWithPath: stampPath), options: .atomic)
+
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+        var removedOrphans: [String] = []
+        var expiredSlots: [String] = []
+        var rotatedLogs = 0
+        var prunedCacheItems = 0
+
+        let entries = (try? fm.contentsOfDirectory(atPath: root)) ?? []
+        for entry in entries.sorted() {
+            if reservedRootEntries.contains(entry) || entry.hasPrefix(".") {
+                continue
+            }
+            let repoDir = URL(fileURLWithPath: root).appendingPathComponent(entry).path
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: repoDir, isDirectory: &isDir), isDir.boolValue else {
+                continue
+            }
+
+            let recordPath = URL(fileURLWithPath: repoDir).appendingPathComponent("repo.json").path
+            let record = (try? Data(contentsOf: URL(fileURLWithPath: recordPath)))
+                .flatMap { try? JSONDecoder().decode(RepoRecord.self, from: $0) }
+
+            if let record, !fm.fileExists(atPath: record.main) {
+                if !hasAnyHeldSlot(in: repoDir) {
+                    try? fm.removeItem(atPath: repoDir)
+                    removedOrphans.append(entry)
+                    continue
+                }
+            }
+
+            // Expire excess slots (n > config.slots, idle > 24h) and dormant active slots (idle > slotIdleDays)
+            let repoIdentity = RepoIdentity(
+                worktree: record?.main ?? "",
+                main: record?.main ?? "",
+                dir: repoDir
+            )
+            let slotNumbers = existingSlotNumbers(in: repoIdentity)
+            let dormantMs: Int64? = config.slotIdleDays > 0 ? Int64(config.slotIdleDays) * 86_400_000 : nil
+            for n in slotNumbers {
+                let paths = repoIdentity.slotPaths(n)
+                let state = SlotState.load(from: paths.state)
+                if n > config.slots {
+                    let lastUsed = state.usedAtEpochMs ?? 0
+                    if nowMs - lastUsed > excessSlotIdleMs {
+                        if (try? removeSlotAtomically(repo: repoIdentity, slotNumber: n)) == true {
+                            expiredSlots.append("\(entry)#\(n)")
+                        }
+                    }
+                } else if let dormantMs, let lastUsed = state.usedAtEpochMs, lastUsed > 0, nowMs - lastUsed > dormantMs {
+                    if (try? removeSlotAtomically(repo: repoIdentity, slotNumber: n)) == true {
+                        expiredSlots.append("\(entry)#\(n)")
+                    }
+                }
+            }
+
+            // Prune stale cached dSYMs when no slot in this repo is actively held
+            if !hasAnyHeldSlot(in: repoDir) {
+                let maxDsymAgeDays = max(config.slotIdleDays, 14)
+                prunedCacheItems += pruneStaleDSYMs(in: repoIdentity.dsymCacheDir, maxAgeDays: maxDsymAgeDays, now: now)
+            }
+
+            // Rotate logs (keep newest 20)
+            rotatedLogs += rotateLogs(in: repoIdentity.logsDir, keep: maxLogsPerRepo)
+        }
+
+        // Prune idle simulator clones when simctl is available
+        var prunedSims: [String] = []
+        if ProcessRunner.resolveExecutable("xcrun", env: ProcessInfo.processInfo.environment) != nil {
+            let pool = SimulatorPool(root: root, config: config.simPool)
+            if let removed = try? pool.prune(idleDays: config.simPool.idleDays, nowEpochMs: nowMs) {
+                prunedSims = removed
+            }
+        }
+
+        return HousekeepingReport(
+            removedOrphanRepos: removedOrphans,
+            expiredSlots: expiredSlots,
+            rotatedLogs: rotatedLogs,
+            prunedSimulators: prunedSims,
+            prunedCacheItems: prunedCacheItems
+        )
+    }
+
+    @discardableResult
+    public static func removeSlotAtomically(
+        repo: RepoIdentity,
+        slotNumber: Int
+    ) throws(XCLaneError) -> Bool {
+        let paths = repo.slotPaths(slotNumber)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: paths.dir) else {
+            return false
+        }
+
+        guard let held = KernelLock.tryAcquire(
+            lockPath: paths.lock,
+            ownerPath: paths.owner,
+            label: "xclane-remove-slot"
+        ) else {
+            throw XCLaneError(
+                .slotsBusy,
+                "Slot \(slotNumber) is currently locked by an active process",
+                details: ["slot": "\(slotNumber)"]
+            )
+        }
+        defer { held.release() }
+
+        let parent = URL(fileURLWithPath: paths.dir).deletingLastPathComponent()
+        let graveyard = parent.appendingPathComponent(".removed-\(slotNumber)-\(UUID().uuidString)").path
+
+        if Darwin.rename(paths.dir, graveyard) != 0 {
+            let err = errno
+            throw XCLaneError(
+                .internalError,
+                "Failed to atomically move slot \(slotNumber) for removal: \(String(cString: strerror(err)))",
+                details: ["slot": "\(slotNumber)", "path": paths.dir]
+            )
+        }
+
+        try? fm.removeItem(atPath: graveyard)
+
+        if !repo.main.isEmpty, fm.fileExists(atPath: repo.main) {
+            try? GitClient.pruneWorktrees(in: repo.main)
+        }
+
+        return true
+    }
+
+    public static func existingSlotNumbers(in repo: RepoIdentity) -> [Int] {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(atPath: repo.slotsDir) else {
+            return []
+        }
+        return entries.compactMap { Int($0) }.filter { $0 >= 1 }.sorted()
+    }
+
+    public static func rotateLogs(in logsDir: String, keep: Int = maxLogsPerRepo) -> Int {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(atPath: logsDir) else {
+            return 0
+        }
+        let logFiles: [(path: String, mtime: Date)] = entries.compactMap { name in
+            guard name.hasSuffix(".log") else { return nil }
+            let full = URL(fileURLWithPath: logsDir).appendingPathComponent(name).path
+            let mtime = (try? fm.attributesOfItem(atPath: full)[.modificationDate] as? Date) ?? .distantPast
+            return (full, mtime)
+        }
+        guard logFiles.count > keep else { return 0 }
+        let sorted = logFiles.sorted { $0.mtime > $1.mtime }
+        var deleted = 0
+        for item in sorted.dropFirst(keep) {
+            if (try? fm.removeItem(atPath: item.path)) != nil {
+                deleted += 1
+            }
+        }
+        return deleted
+    }
+
+    public static func pruneStaleDSYMs(
+        in dsymCacheDir: String,
+        maxAgeDays: Int,
+        now: Date = Date()
+    ) -> Int {
+        guard maxAgeDays > 0 else { return 0 }
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(atPath: dsymCacheDir) else {
+            return 0
+        }
+        let maxAgeSeconds = TimeInterval(maxAgeDays) * 86_400
+        var removed = 0
+        for entry in entries where entry.hasSuffix(".dSYM") {
+            let full = URL(fileURLWithPath: dsymCacheDir).appendingPathComponent(entry).path
+            if let attrs = try? fm.attributesOfItem(atPath: full),
+               let mtime = attrs[.modificationDate] as? Date,
+               now.timeIntervalSince(mtime) > maxAgeSeconds
+            {
+                if (try? fm.removeItem(atPath: full)) != nil {
+                    removed += 1
+                }
+            }
+        }
+        return removed
+    }
+
+    private static func hasAnyHeldSlot(in repoDir: String) -> Bool {
+        let slotsDir = URL(fileURLWithPath: repoDir).appendingPathComponent("slots").path
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: slotsDir) else {
+            return false
+        }
+        for entry in entries {
+            let lockPath = URL(fileURLWithPath: slotsDir)
+                .appendingPathComponent(entry)
+                .appendingPathComponent("slot.lock")
+                .path
+            if KernelLock.isHeld(lockPath: lockPath) {
+                return true
+            }
+        }
+        return false
+    }
+}

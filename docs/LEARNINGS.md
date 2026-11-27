@@ -1,0 +1,96 @@
+# xclane Learnings Log
+
+Verified findings, root causes, and fixes discovered while building and dogfooding `xclane` against real macOS / Xcode 27 / Antigravity workflows.
+
+---
+
+## 2026-11-26 — Antigravity `PreToolUse` vs `PostToolUse` stdout contract
+
+- **Symptom:** Every `run_command` and `call_mcp_tool` invocation was denied (`tool call denied by pre-tool hook:`) after installing the `xclane` plugin.
+- **Root cause:** `plugin/hooks/xclane-hook.sh` emitted `{}` on `PreToolUse` pass-through. Antigravity parses non-empty JSON on `PreToolUse` as a hook response requiring a valid `decision` field (`"allow"`, `"deny"`, `"ask"`, `"force_ask"`), so `{}` fails validation and denies the tool call. Meanwhile, `"allow"` auto-approves arbitrary shell commands and bypasses user permission prompts.
+- **Fix:** Emit **0 bytes on stdout** (and exit `0`) for `PreToolUse` pass-through so normal permission rules apply unchanged; keep emitting `{}` on `PostToolUse`.
+- **Prevention:** Keep the `PreToolUse` vs `PostToolUse` split in `plugin/hooks/xclane-hook.sh` and test both paths in smoke checks.
+
+## 2026-11-26 — Xcode 27 uses `SWBBuildService` alongside `XCBBuildService`
+
+- **Symptom:** Live Xcode 27 GUI builds run via `SWBBuildService` (Swift Build), not only `XCBBuildService`.
+- **Root cause:** `XcodeGUIWatcher` originally checked only `XCBBuildService` when sampling Xcode-owned build-service CPU usage.
+- **Fix:** Updated `XcodeGUIWatcher.xcodeOwnedBuildServices` to match both `XCBBuildService` and `SWBBuildService` processes whose ancestor chain includes `Xcode` (`Xcode.app`).
+- **Prevention:** `XcodeGUIWatcherTests` covers both process names and verifies idle Xcode / idle build services do not false-positive.
+
+## 2026-11-26 — `XCLANE_WORKTREE` env leak & false `env_stability` drift
+
+- **Symptom:** Passing `XCLANE_WORKTREE` to `xcodebuild` causes Xcode to re-hash its build description across worktrees (triggering multi-second build-plan recomputation), and recording `PWD` / `XCLANE_SLOT` / `XCLANE_DERIVED_DATA` in `.last-env.json` triggers false `env_stability` drift in `xclane doctor --env`.
+- **Root cause:** Xcode hashes the entire environment into its build plan, and `SlotCoordinator` injected `XCLANE_WORKTREE`, `XCLANE_SLOT`, and `XCLANE_DERIVED_DATA` before calling `EnvSanitizer.diffFromLast`.
+- **Fix:** Strip `XCLANE_WORKTREE` before `xcodebuild` (keep it for `xclane run` only), and call `EnvSanitizer.diffFromLast` on the sanitized env with `PWD` and slot-specific `XCLANE_*` keys removed.
+- **Prevention:** Regression tests in `MCPServerTests` / `EnvSanitizerTests` verify env sanitization and drift stability across slot switches.
+
+## 2026-11-26 — Synchronous MCP stdio loop blocks `xclane_status` and ignores cancellation
+
+- **Symptom:** Calling `xclane_build` on a large project's cold build blocks the stdio read loop until completion, preventing concurrent `xclane_status` inspection and ignoring `notifications/cancelled`.
+- **Root cause:** `XCLaneMCPServer.runStdioLoop` awaited each `handleLine` sequentially on the main read loop and discarded `notifications/cancelled`.
+- **Fix:** Read stdin lines via an `AsyncStream`, dispatch `tools/call` concurrently in tracked `Task`s protected by `stdoutLock`, wire `notifications/cancelled` to cancel the matching `Task` (which triggers `ProcessRunner.runStreaming`'s cancellation handler to kill the `xcodebuild` tree and release locks), and emit `notifications/progress` milestones when `_meta.progressToken` is supplied. Also exposed `onlyTesting`, `skipTesting`, `testPlan`, `waitSeconds`, and `stallTimeoutSeconds` on the MCP schemas.
+- **Prevention:** `MCPServerTests` covers `notifications/cancelled`, `notifications/progress` encoding, and full tool schema fields.
+
+## 2026-11-26 — Zero-boilerplate `xclane_test` simulator leasing when `-destination` is omitted
+
+- **Symptom:** Calling `xclane_test` (or `xclane xcodebuild test`) without an explicit `-destination` skipped `SimulatorPool` auto-leasing.
+- **Root cause:** `SlotCoordinator` only leased a simulator clone when `rewritten.simulatorRequest != nil` (parsed from an existing `-destination '...,name=...'`).
+- **Fix:** When `simPool.autoLease` is enabled and `isTestAction` is true with no `-destination` flag (or `--sim-slot` / `--sim-device` is passed), lease a simulator using `--sim-device` → `.xclane.json` `sim.deviceName` → `config.simPool.defaultDeviceName` → `"iPhone 18 Pro"` and inject `-destination platform=iOS Simulator,id=<udid>`.
+
+## 2026-11-26 — macOS GUI app `PATH` vs `~/.local/bin`
+
+- **Symptom:** Antigravity GUI spawns MCP servers and hooks without interactive `.zshrc` `PATH` additions (`~/.local/bin`).
+- **Root cause:** `launchd`-launched macOS apps only inherit system `PATH` unless configured otherwise.
+- **Fix:** `xclane-hook.sh` falls back to `~/.local/bin/xclane`, `/opt/homebrew/bin/xclane`, and `/usr/local/bin/xclane`, and `xclane plugin install` stamps the installed absolute binary path into `~/.gemini/config/plugins/xclane/mcp_config.json` (and ensures `chmod 0755` on `xclane-hook.sh`).
+
+## 2026-11-26 — Swift 6 `Darwin.flock` struct vs function shadowing
+
+- **Symptom:** Unqualified `flock(...)` in Swift 6 resolves to `struct Darwin.flock` rather than the `flock(2)` C function, failing compilation.
+- **Root cause:** Darwin exports both `struct flock` (for `fcntl`) and `func flock(_: Int32, _: Int32) -> Int32`.
+- **Fix:** Import `Darwin` and either call `Darwin.flock` via a tiny wrapper or qualify/disambiguate cleanly (as in `KernelLock.swift`).
+
+---
+
+## 2026-11-27 — Xcode 27 CAS key (`COMPILATION_CACHE_CAS_PATH`) + prefix mapping
+
+- **Symptom:** Injecting `COMPILATION_CACHE_PATH=...` alone did not enable cross-slot LLVM CAS cache reuse in `SWBCore`, because slots live at distinct paths (`slots/1/src` vs `slots/2/src`) and Xcode 27's `SWBCore` reads `COMPILATION_CACHE_CAS_PATH`.
+- **Root cause:** Inspected `SWBCore` and `Swift.xcspec` / `Clang.xcspec` in Xcode 27.2: the CAS directory setting is `COMPILATION_CACHE_CAS_PATH`, and `SWIFT_ENABLE_PREFIX_MAPPING`, `SWIFT_ENABLE_PROJECT_PREFIX_MAPPING`, `CLANG_ENABLE_PREFIX_MAPPING`, and `CLANG_ENABLE_PROJECT_PREFIX_MAPPING` normalize per-slot paths into `/^src`, `/^derived`, and `/^built`.
+- **Fix:** Updated `SharedCacheManager.injectCacheArgs` to inject `COMPILATION_CACHE_CAS_PATH` and enable Swift/Clang prefix mapping settings unless `noCache` or caller overrides are set.
+
+## 2026-11-27 — Headless `xcrun mcp-server` runs as `Xcode Service.app`
+
+- **Symptom:** `XcodeGUIWatcher` only treated processes descending from `Xcode.app` as Xcode-managed builds, missing headless builds started via Xcode 27's standalone `xcrun mcp-server`.
+- **Root cause:** `xcrun mcp-server` launches `/Applications/Xcode.app/Contents/Developer/Library/Xcode/Agents/Xcode Service.app/Contents/MacOS/Xcode Service`, which parents its own `SWBBuildService`.
+- **Fix:** Matched both `Xcode` and `Xcode Service` in `XcodeGUIWatcher.status` (`isXcodeProcess`), keeping idle `<15%` CPU non-blocking while yielding when compilers or `SWBBuildService` are active.
+
+## 2026-11-27 — Stall watchdog false positive, concurrent `-jobs` cap, and `Booted` simulator cloning
+
+- **Symptom:** Two concurrent parallel builds triggered `SWBBuildService` to spawn ~10+ `swift-frontend` workers each (load average >300). Short-lived `swift-frontend` processes exiting between the watchdog's two `listProcesses()` snapshots made `cpu2 < cpu1` (`deltaNs == 0`), tripping false `exit 116` (`build_stalled`) kills. Separately, `SimulatorPool` picked a `Booted` baseline device at the same runtime and failed `simctl clone` (CoreSimulator 405 / `exit 149`), `xclane_build` leased simulators for build-only actions, explicit `-destination id=<UDID>` runs had no lock isolation, `SlotSelector` evicted another active worktree's warm slot ahead of a cold slot, and subcommand `--help` flags (`xclane xcodebuild --help`, `xclane sim --help`, etc.) failed or touched slots.
+- **Root cause:** Watchdog summed raw aggregate CPU across before/after sets instead of per-PID deltas; `SlotCoordinator` launched unthrottled concurrent builds and auto-leased on any `simulatorRequest`; `SimulatorPool.resolveBaselineDevice` ignored `dev.state`; `SlotSelector` ranked cross-worktree flavor above same-worktree reuse and cold slots; `CLIParser` passed `--help` through before checking xclane subcommands.
+- **Fix:**
+  - `ProcessRunner.analyzeProcessTreeActivity` computes per-PID CPU deltas across surviving children, treats process tree churn as activity, and requires two consecutive stalled samples when `stallTimeoutSeconds >= 10`.
+  - `SlotCoordinator.injectConcurrencyJobCapIfNeeded` injects `-jobs max(2, processorCount / activePermitCount)` when >1 permit is active.
+  - `SlotCoordinator.shouldLeaseSimulator` restricts auto-leasing to test actions unless explicitly requested, lets explicit `-destination` override `.xclane.json` `sim`, and acquires `SimulatorPool.leaseExplicit(udid:)` for explicit `id=<UDID>` test runs.
+  - `SimulatorPool` sorts `Shutdown` baselines before `Booted` and falls back to `simctl.create` when baselines are `Booted` or `clone` fails.
+  - `SlotSelector` ranks same-worktree slots and cold slots ahead of cross-worktree warm slot eviction.
+  - Added `--help`/`-h` interception across `xcodebuild`, `run`, `slots`, `sim`, `gui-lock`, `plugin` and unescaped `\ ` in `OutputPathMapper`.
+  - Added `background: true` + `xclane_job` (`list`, `status`, `wait`, `cancel`), progress heartbeats, and EOF child cancellation in `XCLaneMCPServer`.
+
+## 2026-11-27 — `NSConcreteTask.waitUntilExit()` concurrent deadlock in `ProcessRunner.runStreaming`
+
+- **Symptom:** Running two concurrent `ProcessRunner.runStreaming` invocations in the same process (triggered by `concurrentWorktreesUseDistinctSlots` and concurrent `xclane mcp` tool calls) intermittently deadlocked inside Foundation's `-[NSConcreteTask waitUntilExit]` even after child processes exited, while `SignalForwarder` overwrote process-wide `Darwin.signal` handlers across concurrent callers.
+- **Root cause:** `Foundation.Process.waitUntilExit()` blocks inside an internal `RunLoop`/condition lock when multiple `Process` instances finish concurrently in the same process, and per-instance `DispatchSourceSignal` setup/teardown stomped sibling handlers.
+- **Fix:** Replaced `process.waitUntilExit()` in `ProcessRunner.runStreaming` with `process.terminationHandler` signaling a lock-guarded `ProcessExitGate` plus `ioGroup.notify(...)`, and moved signal forwarding to a shared `SignalRegistry` keyed by registration token so handlers install once and restore only when the last active runner stops.
+
+## 2026-11-27 — Live Xcode 27.2 verification findings (`SwiftCompile` dedup, registry lock contention, Swift Testing formatting, and named-destination builds)
+
+- **Symptom:** Running the live real-Xcode eval harness against Xcode 27.2 uncovered three real issues: (1) `DiagnosticParser` over-counted `SwiftCompile` lines (`10` instead of `2` on an incremental `generic/platform=iOS Simulator` build because Xcode 27 emits a driver batch header plus dual status lines across architectures); (2) parallel `xclane test` runs failed with exit `118` (`Timed out waiting for simulator registry lock`) because `SimulatorPool.withRegistryLock` waited only `2.0s` while holding `registry.lock` across `simctl clone`; (3) Swift Testing functions without custom display names (`✔ Test foo() passed ...`) are unquoted and were skipped by `parseSwiftTestingResult`; and (4) non-test `build` commands passing `-destination 'platform=iOS Simulator,name=iPhone 18 Pro'` failed with `xcodebuild` exit `70` when multiple matching `iPhone 18 Pro` baselines existed on the host.
+- **Root cause:** `DiagnosticParser` counted raw line prefixes and required quotes around Swift Testing names; `SimulatorPool.withRegistryLock` hardcoded 200 × 10ms retries; and `SlotCoordinator` passed ambiguous named simulator destinations straight to `xcodebuild` on build-only actions.
+- **Fix:** Deduplicated compiled Swift source paths in `DiagnosticParser` and added unquoted Swift Testing result/issue parsing; added cooperative async deadline waiting (`withRegistryLockAsync`) in `SimulatorPool`; resolved unambiguous baseline simulator UDIDs for non-test builds without cloning/booting/locking in `SlotCoordinator`; and added `ok` parity on `SuccessEnvelope` for failed builds/commands.
+
+## 2026-11-27 — Multi-package `.xcworkspace`, `-testPlan`, and `SourcePackages` bootstrapping findings
+
+- **Symptom:** Preparing `xclane` for large multi-package `.xcworkspace` repos exposed three issues: (1) `XcodeBuildArgs` treated `-testPlan <Name>` as a filesystem path in `treeInputs` and ignored `-workspace`/`-project` container identity in `BuildFlavor`; (2) `SharedCacheManager.bootstrapSourcePackagesIfNeeded` only cloned `SourcePackages/repositories` without cloning `checkouts`/`artifacts`, could read from an actively locked donor slot, and naive text replacement on `workspace-state.json` missed Foundation's escaped `\/` slashes; and (3) `WorktreeMirror.syncInto` performed `F_GETPATH` case-clash checks on warm Tier 1/2 hits while `writeBack` allowed ephemeral `xcuserdata` to pollute live worktrees (distinct from genuine generated `swiftpm/Package.resolved`, which should still write back).
+- **Root cause:** `-testPlan` accepts a scheme test plan name (with UUID-formatted configuration IDs in `.xctestplan`), `JSONSerialization` writes `\/` escaped paths in `workspace-state.json`, and `WorktreeMirror` ran per-file canonicalization and case checks before stat/OID short-circuits.
+- **Fix:** Moved `-testPlan` out of `treeInputs` and tracked normalized workspace/project container identity in `keySettingsHash`; upgraded `bootstrapSourcePackagesIfNeeded` to APFS-clone `repositories`/`checkouts`/`artifacts`, skip locked donor slots, and recursively transform parsed JSON strings (`rewriteWorkspaceStateData`) before re-encoding without escaped slashes; hoisted `canonicalSlotRoot` and skipped `actualCasePath` on warm hits while filtering `xcuserdata`/`.DS_Store` from untracked sync and write-back.

@@ -1,0 +1,560 @@
+import Foundation
+
+public enum DiagnosticSeverity: String, Codable, Sendable, Equatable {
+    case error
+    case warning
+    case note
+}
+
+public struct BuildDiagnostic: Codable, Sendable, Equatable, Hashable {
+    public let severity: DiagnosticSeverity
+    public let file: String?
+    public let line: Int?
+    public let column: Int?
+    public let message: String
+
+    public init(
+        severity: DiagnosticSeverity,
+        file: String? = nil,
+        line: Int? = nil,
+        column: Int? = nil,
+        message: String
+    ) {
+        self.severity = severity
+        self.file = file
+        self.line = line
+        self.column = column
+        self.message = message
+    }
+}
+
+public struct TestFailure: Codable, Sendable, Equatable {
+    public let testName: String
+    public let file: String?
+    public let line: Int?
+    public let message: String
+
+    public init(testName: String, file: String? = nil, line: Int? = nil, message: String) {
+        self.testName = testName
+        self.file = file
+        self.line = line
+        self.message = message
+    }
+}
+
+public struct TestSummary: Codable, Sendable, Equatable {
+    public let passed: Int
+    public let failed: Int
+    public let skipped: Int
+    public let failures: [TestFailure]
+
+    public init(passed: Int, failed: Int, skipped: Int, failures: [TestFailure]) {
+        self.passed = passed
+        self.failed = failed
+        self.skipped = skipped
+        self.failures = failures
+    }
+}
+
+public struct BuildSummary: Codable, Sendable, Equatable {
+    public let ok: Bool
+    public let exitCode: Int32
+    public let slot: Int
+    public let durationSeconds: Double
+    public let syncedFiles: Int
+    public let compiledSwiftFiles: Int
+    public let simulator: String?
+    public let errors: [BuildDiagnostic]
+    public let warnings: [BuildDiagnostic]
+    public let warningCount: Int
+    public let tests: TestSummary?
+    public let products: [String]
+    public let logPath: String?
+
+    public init(
+        ok: Bool,
+        exitCode: Int32,
+        slot: Int,
+        durationSeconds: Double,
+        syncedFiles: Int,
+        compiledSwiftFiles: Int,
+        simulator: String? = nil,
+        errors: [BuildDiagnostic] = [],
+        warnings: [BuildDiagnostic] = [],
+        warningCount: Int? = nil,
+        tests: TestSummary? = nil,
+        products: [String] = [],
+        logPath: String? = nil
+    ) {
+        self.ok = ok
+        self.exitCode = exitCode
+        self.slot = slot
+        self.durationSeconds = durationSeconds
+        self.syncedFiles = syncedFiles
+        self.compiledSwiftFiles = compiledSwiftFiles
+        self.simulator = simulator
+        self.errors = errors
+        self.warnings = warnings
+        self.warningCount = warningCount ?? warnings.count
+        self.tests = tests
+        self.products = products
+        self.logPath = logPath
+    }
+}
+
+public struct ParsedDiagnostics: Sendable, Equatable {
+    public let errors: [BuildDiagnostic]
+    public let warnings: [BuildDiagnostic]
+    public let compiledSwiftFiles: Int
+    public let tests: TestSummary?
+
+    public init(
+        errors: [BuildDiagnostic],
+        warnings: [BuildDiagnostic],
+        compiledSwiftFiles: Int,
+        tests: TestSummary?
+    ) {
+        self.errors = errors
+        self.warnings = warnings
+        self.compiledSwiftFiles = compiledSwiftFiles
+        self.tests = tests
+    }
+}
+
+public enum DiagnosticParser {
+    public static func parse(output: String) -> ParsedDiagnostics {
+        let lines = output.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+
+        var errors: [BuildDiagnostic] = []
+        var warnings: [BuildDiagnostic] = []
+        var seenDiagnostics = Set<BuildDiagnostic>()
+
+        var seenCompiledSwiftFiles = Set<String>()
+        var passed = 0
+        var failed = 0
+        var skipped = 0
+        var failures: [TestFailure] = []
+
+        // Track XCTest failure details (often printed right before `Test Case '...' failed`)
+        var xcTestFailureDetails: [String: (file: String?, line: Int?, message: String)] = [:]
+        // Track Swift Testing recorded issues by test name
+        var swiftTestingIssues: [String: [(file: String?, line: Int?, message: String)]] = [:]
+
+        func appendDiagnostic(_ diag: BuildDiagnostic) {
+            guard seenDiagnostics.insert(diag).inserted else { return }
+            switch diag.severity {
+            case .error:
+                errors.append(diag)
+            case .warning:
+                warnings.append(diag)
+            case .note:
+                break
+            }
+        }
+
+        var idx = 0
+        while idx < lines.count {
+            let line = lines[idx]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+
+            // 1. SwiftCompile count (deduplicated across dual Xcode 27 status lines and architectures; skips batch headers)
+            if let compiledFile = extractCompiledSwiftFile(from: trimmed) {
+                seenCompiledSwiftFiles.insert(compiledFile)
+            }
+
+            // 2. Swift Testing: recorded an issue
+            if let issue = parseSwiftTestingIssue(trimmed) {
+                swiftTestingIssues[issue.testName, default: []].append((issue.file, issue.line, issue.message))
+                idx += 1
+                continue
+            }
+
+            // 3. Swift Testing: passed / failed / skipped
+            if let stResult = parseSwiftTestingResult(trimmed) {
+                switch stResult.outcome {
+                case .passed:
+                    passed += 1
+                case .skipped:
+                    skipped += 1
+                case .failed:
+                    failed += 1
+                    if let recorded = swiftTestingIssues.removeValue(forKey: stResult.testName), !recorded.isEmpty {
+                        for item in recorded {
+                            failures.append(
+                                TestFailure(
+                                    testName: stResult.testName,
+                                    file: item.file,
+                                    line: item.line,
+                                    message: item.message
+                                )
+                            )
+                        }
+                    } else {
+                        failures.append(
+                            TestFailure(
+                                testName: stResult.testName,
+                                file: nil,
+                                line: nil,
+                                message: stResult.detail ?? "Test failed"
+                            )
+                        )
+                    }
+                }
+                idx += 1
+                continue
+            }
+
+            // 4. XCTest: Test Case '...' passed/failed/skipped
+            if let xcResult = parseXCTestResult(trimmed) {
+                switch xcResult.outcome {
+                case .passed:
+                    passed += 1
+                case .skipped:
+                    skipped += 1
+                case .failed:
+                    failed += 1
+                    if let detail = xcTestFailureDetails.removeValue(forKey: xcResult.testName) {
+                        failures.append(
+                            TestFailure(
+                                testName: xcResult.testName,
+                                file: detail.file,
+                                line: detail.line,
+                                message: detail.message
+                            )
+                        )
+                    } else {
+                        failures.append(
+                            TestFailure(
+                                testName: xcResult.testName,
+                                file: nil,
+                                line: nil,
+                                message: "Test failed"
+                            )
+                        )
+                    }
+                }
+                idx += 1
+                continue
+            }
+
+            // 5. xcodebuild: error: ... or test runner launch crash ("encountered an error (...")
+            if trimmed.hasPrefix("xcodebuild: error:") {
+                let msg = String(trimmed.dropFirst("xcodebuild: error:".count))
+                    .trimmingCharacters(in: .whitespaces)
+                appendDiagnostic(BuildDiagnostic(severity: .error, message: msg))
+                idx += 1
+                continue
+            }
+
+            if trimmed.contains(" encountered an error (") {
+                appendDiagnostic(BuildDiagnostic(severity: .error, message: trimmed))
+                idx += 1
+                continue
+            }
+
+            // 6. Linker errors: ld: error: ... or Undefined symbols ...
+            if trimmed.hasPrefix("ld: error:") {
+                let msg = String(trimmed.dropFirst("ld: error:".count))
+                    .trimmingCharacters(in: .whitespaces)
+                appendDiagnostic(BuildDiagnostic(severity: .error, message: "ld: \(msg)"))
+                idx += 1
+                continue
+            }
+
+            if trimmed.hasPrefix("Undefined symbols for architecture") || trimmed.hasPrefix("Undefined symbols:") {
+                var fullMsg = trimmed
+                if idx + 1 < lines.count {
+                    let nextTrimmed = lines[idx + 1].trimmingCharacters(in: .whitespaces)
+                    if nextTrimmed.hasPrefix("\"") {
+                        fullMsg += " \(nextTrimmed)"
+                    }
+                }
+                appendDiagnostic(BuildDiagnostic(severity: .error, message: fullMsg))
+                idx += 1
+                continue
+            }
+
+            // 7. Swift / Clang file:line[:col]: error|warning: message
+            if let diag = parseCompilerDiagnostic(line) {
+                // Check if this is actually an XCTest assertion failure line:
+                // /path/File.swift:42: error: -[Module.Tests testFoo] : XCTAssertEqual failed...
+                if diag.severity == .error,
+                   let xcAssertion = parseXCTestAssertionMessage(diag.message)
+                {
+                    xcTestFailureDetails[xcAssertion.testName] = (diag.file, diag.line, xcAssertion.message)
+                } else {
+                    appendDiagnostic(diag)
+                }
+                idx += 1
+                continue
+            }
+
+            idx += 1
+        }
+
+        // Flush any Swift Testing recorded issues that did not have a trailing failed line
+        for (testName, issues) in swiftTestingIssues.sorted(by: { $0.key < $1.key }) {
+            for item in issues {
+                failures.append(
+                    TestFailure(
+                        testName: testName,
+                        file: item.file,
+                        line: item.line,
+                        message: item.message
+                    )
+                )
+            }
+        }
+
+        let tests: TestSummary?
+        if passed > 0 || failed > 0 || skipped > 0 || !failures.isEmpty {
+            tests = TestSummary(passed: passed, failed: failed, skipped: skipped, failures: failures)
+        } else {
+            tests = nil
+        }
+
+        return ParsedDiagnostics(
+            errors: errors,
+            warnings: warnings,
+            compiledSwiftFiles: seenCompiledSwiftFiles.count,
+            tests: tests
+        )
+    }
+
+    // MARK: - Line Parsers
+
+    private static func extractCompiledSwiftFile(from trimmed: String) -> String? {
+        guard trimmed.hasPrefix("SwiftCompile ") || trimmed.hasPrefix("CompileSwift ") else {
+            return nil
+        }
+
+        let cleanLine: String
+        if let targetRange = trimmed.range(of: " (in target ") {
+            cleanLine = String(trimmed[..<targetRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+        } else {
+            cleanLine = trimmed
+        }
+
+        // Expect `<verb> <config> <arch> <rest...>` (drop batch headers like `SwiftCompile normal arm64`)
+        let prefixTokens = cleanLine.split(separator: " ", maxSplits: 3, omittingEmptySubsequences: true)
+        guard prefixTokens.count == 4 else {
+            return nil
+        }
+
+        var rest = String(prefixTokens[3]).trimmingCharacters(in: .whitespaces)
+        guard !rest.isEmpty else { return nil }
+
+        if rest.hasPrefix("Compiling\\ ") {
+            rest = String(rest.dropFirst("Compiling\\ ".count))
+            if let sep = rest.range(of: ".swift /") {
+                rest = String(rest[rest.index(sep.lowerBound, offsetBy: ".swift ".count)...])
+            }
+        }
+
+        return rest.replacingOccurrences(of: "\\ ", with: " ")
+    }
+
+    private enum TestOutcome {
+        case passed
+        case failed
+        case skipped
+    }
+
+    private static func parseCompilerDiagnostic(_ line: String) -> BuildDiagnostic? {
+        let errorToken = ": error: "
+        let warningToken = ": warning: "
+
+        let severity: DiagnosticSeverity
+        let tokenRange: Range<String.Index>
+        if let r = line.range(of: errorToken) {
+            severity = .error
+            tokenRange = r
+        } else if let r = line.range(of: warningToken) {
+            severity = .warning
+            tokenRange = r
+        } else {
+            return nil
+        }
+
+        let locationPart = String(line[..<tokenRange.lowerBound])
+        let messagePart = String(line[tokenRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+        guard !messagePart.isEmpty else { return nil }
+
+        // Parse trailing :line or :line:column from locationPart
+        let parts = locationPart.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count >= 2 else { return nil }
+
+        var file: String
+        var lineNum: Int?
+        var colNum: Int?
+
+        if parts.count >= 3,
+           let lastInt = Int(parts[parts.count - 1]),
+           let prevInt = Int(parts[parts.count - 2])
+        {
+            colNum = lastInt
+            lineNum = prevInt
+            file = parts.dropLast(2).joined(separator: ":")
+        } else if let lastInt = Int(parts[parts.count - 1]) {
+            lineNum = lastInt
+            file = parts.dropLast(1).joined(separator: ":")
+        } else {
+            return nil
+        }
+
+        file = file.trimmingCharacters(in: .whitespaces)
+        guard !file.isEmpty else { return nil }
+
+        return BuildDiagnostic(
+            severity: severity,
+            file: file,
+            line: lineNum,
+            column: colNum,
+            message: messagePart
+        )
+    }
+
+    private static func parseXCTestAssertionMessage(_ message: String) -> (testName: String, message: String)? {
+        guard message.hasPrefix("-["), let sep = message.range(of: "] : ") else {
+            return nil
+        }
+        let testName = String(message[..<sep.lowerBound]) + "]"
+        let detail = String(message[sep.upperBound...]).trimmingCharacters(in: .whitespaces)
+        return (testName, detail)
+    }
+
+    private static func parseXCTestResult(_ line: String) -> (testName: String, outcome: TestOutcome)? {
+        guard line.hasPrefix("Test Case '") else { return nil }
+        let afterPrefix = line.dropFirst("Test Case '".count)
+        guard let endQuote = afterPrefix.firstIndex(of: "'") else { return nil }
+        let testName = String(afterPrefix[..<endQuote])
+        let rest = String(afterPrefix[afterPrefix.index(after: endQuote)...]).trimmingCharacters(in: .whitespaces)
+
+        if rest.hasPrefix("passed") {
+            return (testName, .passed)
+        }
+        if rest.hasPrefix("failed") {
+            return (testName, .failed)
+        }
+        if rest.hasPrefix("skipped") {
+            return (testName, .skipped)
+        }
+        return nil
+    }
+
+    private static func parseSwiftTestingResult(
+        _ line: String
+    ) -> (testName: String, outcome: TestOutcome, detail: String?)? {
+        let outcome: TestOutcome
+        let rest: Substring
+        if line.hasPrefix("✔ Test ") {
+            outcome = .passed
+            rest = line.dropFirst("✔ Test ".count)
+        } else if line.hasPrefix("✘ Test ") {
+            outcome = .failed
+            rest = line.dropFirst("✘ Test ".count)
+        } else if line.hasPrefix("◇ Test ") {
+            outcome = .skipped
+            rest = line.dropFirst("◇ Test ".count)
+        } else {
+            return nil
+        }
+
+        let testName: String
+        let trailing: String
+        if rest.first == "\"" {
+            let afterOpenQuote = rest.dropFirst()
+            guard let closeQuote = afterOpenQuote.firstIndex(of: "\"") else { return nil }
+            testName = String(afterOpenQuote[..<closeQuote])
+            trailing = String(afterOpenQuote[afterOpenQuote.index(after: closeQuote)...])
+                .trimmingCharacters(in: .whitespaces)
+        } else {
+            if rest.hasPrefix("run with ") {
+                return nil
+            }
+            let suffixMarker: String
+            switch outcome {
+            case .passed: suffixMarker = " passed"
+            case .failed: suffixMarker = " failed"
+            case .skipped: suffixMarker = " skipped"
+            }
+            guard let markerRange = rest.range(of: suffixMarker) else { return nil }
+            testName = String(rest[..<markerRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+            guard !testName.isEmpty else { return nil }
+            trailing = String(rest[rest.index(after: markerRange.lowerBound)...])
+                .trimmingCharacters(in: .whitespaces)
+        }
+
+        switch outcome {
+        case .passed:
+            guard trailing.hasPrefix("passed") else { return nil }
+            return (testName, .passed, nil)
+        case .failed:
+            guard trailing.hasPrefix("failed") else { return nil }
+            return (testName, .failed, trailing)
+        case .skipped:
+            guard trailing.hasPrefix("skipped") else { return nil }
+            return (testName, .skipped, trailing)
+        }
+    }
+
+    private static func parseSwiftTestingIssue(
+        _ line: String
+    ) -> (testName: String, file: String?, line: Int?, message: String)? {
+        guard let markerRange = line.range(of: "recorded an issue at ") else {
+            return nil
+        }
+
+        // Extract test name if present before `recorded an issue at ` (quoted or unquoted function name)
+        var testName = "Swift Testing"
+        if let firstQuote = line.firstIndex(of: "\""),
+           firstQuote < markerRange.lowerBound
+        {
+            let afterFirst = line.index(after: firstQuote)
+            if let secondQuote = line[afterFirst..<markerRange.lowerBound].firstIndex(of: "\"") {
+                testName = String(line[afterFirst..<secondQuote])
+            }
+        } else if let testPrefixRange = line.range(of: "Test "),
+                  testPrefixRange.upperBound < markerRange.lowerBound
+        {
+            let rawName = String(line[testPrefixRange.upperBound..<markerRange.lowerBound])
+                .trimmingCharacters(in: .whitespaces)
+            if !rawName.isEmpty {
+                testName = rawName
+            }
+        }
+
+        let afterAt = String(line[markerRange.upperBound...])
+        // Format: <file>:<line>:<col>: <message> OR <file>:<line>: <message>
+        let (file, lineNum, message) = parseLocationAndMessage(afterAt)
+        return (testName, file, lineNum, message)
+    }
+
+    private static func parseLocationAndMessage(_ text: String) -> (String?, Int?, String) {
+        // Split on ": " to separate location from message
+        if let sep = text.range(of: ": ") {
+            let loc = String(text[..<sep.lowerBound])
+            let msg = String(text[sep.upperBound...]).trimmingCharacters(in: .whitespaces)
+            let parts = loc.split(separator: ":", omittingEmptySubsequences: false)
+            if parts.count >= 3,
+               Int(parts[parts.count - 1]) != nil,
+               let lineNum = Int(parts[parts.count - 2])
+            {
+                let file = parts.dropLast(2).joined(separator: ":")
+                return (file, lineNum, msg)
+            } else if parts.count >= 2, let lineNum = Int(parts[parts.count - 1]) {
+                let file = parts.dropLast(1).joined(separator: ":")
+                return (file, lineNum, msg)
+            }
+            return (loc, nil, msg)
+        }
+
+        // No ": " separator — e.g., "recorded an issue at Foo.swift:42"
+        let parts = text.split(separator: ":", omittingEmptySubsequences: false)
+        if parts.count >= 2, let lineNum = Int(parts[parts.count - 1]) {
+            let file = parts.dropLast(1).joined(separator: ":")
+            return (file, lineNum, "Recorded an issue")
+        }
+        return (nil, nil, text)
+    }
+}

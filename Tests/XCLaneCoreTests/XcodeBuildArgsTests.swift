@@ -1,0 +1,490 @@
+import Foundation
+import Testing
+@testable import XCLaneCore
+
+@Suite("XcodeBuildArgs")
+struct XcodeBuildArgsTests {
+    @Test("needsNoProject detects projectless flags")
+    func needsNoProject() {
+        #expect(XcodeBuildArgs.needsNoProject(["-version"]))
+        #expect(XcodeBuildArgs.needsNoProject(["-showsdks"]))
+        #expect(XcodeBuildArgs.needsNoProject(["-help"]))
+        #expect(XcodeBuildArgs.needsNoProject(["--help"]))
+        #expect(XcodeBuildArgs.needsNoProject(["-exportArchive", "-archivePath", "a.xcarchive"]))
+        #expect(!XcodeBuildArgs.needsNoProject(["-scheme", "App", "build"]))
+        #expect(!XcodeBuildArgs.needsNoProject(["-project", "App.xcodeproj", "test"]))
+    }
+
+    @Test("rewrites TREE_INPUTS inside worktree to slotSrc, keeps -testPlan verbatim, and resolves cache dirs against cwd")
+    func treeInputsAndEscapingPaths() {
+        let result = XcodeBuildArgs.rewrite(
+            args: [
+                "-project", "Sub/App.xcodeproj",
+                "-xcconfig", "../shared.xcconfig",
+                "-testPlan", "UnitSmoke",
+                "-clonedSourcePackagesDirPath", "cache/sp",
+                "-packageCachePath", "../shared-pkg-cache",
+                "-exportOptionsPlist", "/etc/export.plist",
+                "build",
+            ],
+            cwd: "/repo/wt/SubDir",
+            worktree: "/repo/wt",
+            slotSrc: "/slots/1/src",
+            slotDerivedData: "/slots/1/DerivedData"
+        )
+
+        #expect(result.cwd == "/slots/1/src/SubDir")
+        #expect(result.args.contains("/slots/1/src/SubDir/Sub/App.xcodeproj"))
+        #expect(result.args.contains("/slots/1/src/shared.xcconfig"))
+        #expect(result.args.contains("-testPlan"))
+        #expect(result.args.contains("UnitSmoke"))
+        #expect(!result.args.contains("/slots/1/src/SubDir/UnitSmoke"))
+        #expect(result.args.contains("/repo/wt/SubDir/cache/sp"))
+        #expect(result.args.contains("/repo/wt/shared-pkg-cache"))
+        #expect(result.args.contains("/etc/export.plist"))
+
+        // Escaping completely outside worktree (../../outside.xcconfig from /repo/wt/SubDir -> /repo/outside.xcconfig)
+        let escaping = XcodeBuildArgs.rewrite(
+            args: ["-xcconfig", "../../outside.xcconfig", "build"],
+            cwd: "/repo/wt/SubDir",
+            worktree: "/repo/wt",
+            slotSrc: "/slots/1/src",
+            slotDerivedData: "/slots/1/DerivedData"
+        )
+        #expect(escaping.args.contains("/repo/outside.xcconfig"))
+    }
+
+    @Test("tracks workspace vs project container identity stably across worktrees")
+    func workspaceAndProjectContainerFlavor() {
+        let wt1Workspace = XcodeBuildArgs.rewrite(
+            args: ["-workspace", "WorkApp.xcworkspace", "-scheme", "WorkApp", "build"],
+            cwd: "/repos/wt-1",
+            worktree: "/repos/wt-1",
+            slotSrc: "/slots/1/src",
+            slotDerivedData: "/slots/1/DerivedData"
+        )
+        let wt2Workspace = XcodeBuildArgs.rewrite(
+            args: ["-workspace", "WorkApp.xcworkspace", "-scheme", "WorkApp", "build"],
+            cwd: "/repos/wt-2",
+            worktree: "/repos/wt-2",
+            slotSrc: "/slots/2/src",
+            slotDerivedData: "/slots/2/DerivedData"
+        )
+        let standaloneProject = XcodeBuildArgs.rewrite(
+            args: ["-project", "SubPkg.xcodeproj", "-scheme", "WorkApp", "build"],
+            cwd: "/repos/wt-1",
+            worktree: "/repos/wt-1",
+            slotSrc: "/slots/1/src",
+            slotDerivedData: "/slots/1/DerivedData"
+        )
+
+        #expect(wt1Workspace.flavor.keySettingsHash == wt2Workspace.flavor.keySettingsHash)
+        #expect(wt1Workspace.flavor.keySettingsHash != standaloneProject.flavor.keySettingsHash)
+        #expect(!wt1Workspace.flavor.keySettingsHash.isEmpty)
+    }
+
+    @Test("rewrites OUTSIDE_PATHS relative to caller cwd and replaces -derivedDataPath")
+    func outsidePathsAndDerivedData() {
+        let result = XcodeBuildArgs.rewrite(
+            args: [
+                "-scheme", "MyApp",
+                "-resultBundlePath", "out/Test.xcresult",
+                "-archivePath", "../archives/MyApp.xcarchive",
+                "-derivedDataPath", "build/dd",
+                "test",
+            ],
+            cwd: "/repo/wt/App",
+            worktree: "/repo/wt",
+            slotSrc: "/slots/2/src",
+            slotDerivedData: "/slots/2/DerivedData"
+        )
+
+        #expect(result.derivedDataAsked == "/repo/wt/App/build/dd")
+        #expect(result.args.contains("/repo/wt/App/out/Test.xcresult"))
+        #expect(result.args.contains("/repo/wt/archives/MyApp.xcarchive"))
+        #expect(result.args.contains("-derivedDataPath"))
+        #expect(result.args.contains("/slots/2/DerivedData"))
+        #expect(!result.args.contains("build/dd"))
+        #expect(result.isTestAction)
+        #expect(result.flavor.actionClass == "test")
+        #expect(result.flavor.scheme == "MyApp")
+    }
+
+    @Test("maps PRODUCT_SETTINGS without $(...) to handout and skips $(...) expansions")
+    func productSettingsHandout() {
+        let result = XcodeBuildArgs.rewrite(
+            args: [
+                "SYMROOT=build/sym",
+                "CONFIGURATION_BUILD_DIR=$(BUILD_DIR)/Debug",
+                "DSTROOT=/tmp/install-out",
+                "SWIFT_ACTIVE_COMPILATION_CONDITIONS=DEBUG",
+                "build",
+            ],
+            cwd: "/repo/wt",
+            worktree: "/repo/wt",
+            slotSrc: "/slots/1/src",
+            slotDerivedData: "/slots/1/DerivedData"
+        )
+
+        #expect(result.handOut.count == 2)
+        #expect(result.handOut[0] == ProductHandoutMapping(
+            from: "/slots/1/DerivedData/xclane-handout/SYMROOT",
+            to: "/repo/wt/build/sym"
+        ))
+        #expect(result.handOut[1] == ProductHandoutMapping(
+            from: "/slots/1/DerivedData/xclane-handout/DSTROOT",
+            to: "/tmp/install-out"
+        ))
+        #expect(result.args.contains("SYMROOT=/slots/1/DerivedData/xclane-handout/SYMROOT"))
+        #expect(result.args.contains("CONFIGURATION_BUILD_DIR=$(BUILD_DIR)/Debug"))
+        #expect(!result.flavor.keySettingsHash.isEmpty)
+    }
+
+    @Test("rewrites -only-testing:@ and -skip-testing:@ paths")
+    func testingFilterPaths() {
+        let result = XcodeBuildArgs.rewrite(
+            args: [
+                "-only-testing:@Tests/smoke.txt",
+                "-skip-testing:@../global-skip.txt",
+                "test",
+            ],
+            cwd: "/repo/wt",
+            worktree: "/repo/wt",
+            slotSrc: "/slots/1/src",
+            slotDerivedData: "/slots/1/DerivedData"
+        )
+
+        #expect(result.args.contains("-only-testing:@/slots/1/src/Tests/smoke.txt"))
+        #expect(result.args.contains("-skip-testing:@/repo/global-skip.txt"))
+    }
+
+    @Test("detects simulator destination request and replaces with UDID")
+    func simulatorDestinationDetection() throws {
+        let result = XcodeBuildArgs.rewrite(
+            args: [
+                "-scheme", "MyApp",
+                "-configuration", "Debug",
+                "-destination", "platform=iOS Simulator,name=iPhone 18 Pro,OS=27.0",
+                "test",
+            ],
+            cwd: "/repo/wt",
+            worktree: "/repo/wt",
+            slotSrc: "/slots/1/src",
+            slotDerivedData: "/slots/1/DerivedData"
+        )
+
+        let req = try #require(result.simulatorRequest)
+        #expect(req.platform == "iOS Simulator")
+        #expect(req.deviceName == "iPhone 18 Pro")
+        #expect(req.osVersion == "27.0")
+        #expect(result.flavor.destinationFamily == "iOS Simulator")
+
+        let replaced = XcodeBuildArgs.replacingDestination(
+            in: result.args,
+            at: req.argIndex,
+            platform: req.platform,
+            udid: "11111111-2222-3333-4444-555555555555"
+        )
+        #expect(replaced[req.argIndex] == "platform=iOS Simulator,id=11111111-2222-3333-4444-555555555555")
+
+        // Destination with explicit id should NOT produce a simulatorRequest, but captures explicitSimulatorUDID
+        let explicitID = XcodeBuildArgs.rewrite(
+            args: [
+                "-destination", "platform=iOS Simulator,id=AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+                "test",
+            ],
+            cwd: "/repo/wt",
+            worktree: "/repo/wt",
+            slotSrc: "/slots/1/src",
+            slotDerivedData: "/slots/1/DerivedData"
+        )
+        #expect(explicitID.simulatorRequest == nil)
+        #expect(explicitID.explicitSimulatorUDID == "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE")
+    }
+
+    @Test("does not misclassify -scheme test as a test action")
+    func schemeNamedTestIsNotTestAction() {
+        let result = XcodeBuildArgs.rewrite(
+            args: ["-scheme", "test", "build"],
+            cwd: "/repo/wt",
+            worktree: "/repo/wt",
+            slotSrc: "/slots/1/src",
+            slotDerivedData: "/slots/1/DerivedData"
+        )
+        #expect(!result.isTestAction)
+        #expect(result.flavor.scheme == "test")
+        #expect(result.flavor.actionClass == "build")
+    }
+
+    @Test("SharedCacheManager injects cache args and respects disableCache")
+    func sharedCacheInjection() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xclane-cache-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let repo = RepoIdentity(worktree: "/repo/wt", main: "/repo/main", dir: tmp.path)
+        let config = UserConfig(enableCompilationCache: true, sharePackageCache: true)
+
+        let injected = SharedCacheManager.injectCacheArgs(
+            into: ["-scheme", "App", "build"],
+            repo: repo,
+            config: config,
+            disableCache: false
+        )
+        #expect(injected.contains("-packageCachePath"))
+        #expect(injected.contains(repo.packageCacheDir))
+        #expect(injected.contains("COMPILATION_CACHE_ENABLE_CACHING=YES"))
+        #expect(injected.contains("COMPILATION_CACHE_CAS_PATH=\(repo.compilationCacheDir)"))
+        #expect(injected.contains("COMPILATION_CACHE_LIMIT_SIZE=10G"))
+        #expect(injected.contains("SWIFT_ENABLE_PREFIX_MAPPING=YES"))
+        #expect(injected.contains("SWIFT_ENABLE_PROJECT_PREFIX_MAPPING=YES"))
+        #expect(injected.contains("CLANG_ENABLE_PREFIX_MAPPING=YES"))
+        #expect(injected.contains("CLANG_ENABLE_PROJECT_PREFIX_MAPPING=YES"))
+
+        let megabyteConfig = UserConfig(enableCompilationCache: true, compilationCacheLimitMB: 500, sharePackageCache: true)
+        let mbInjected = SharedCacheManager.injectCacheArgs(
+            into: ["-scheme", "App", "build"],
+            repo: repo,
+            config: megabyteConfig,
+            disableCache: false
+        )
+        #expect(mbInjected.contains("COMPILATION_CACHE_LIMIT_SIZE=500M"))
+
+        let unlimConfig = UserConfig(enableCompilationCache: true, compilationCacheLimitMB: 0, sharePackageCache: true)
+        let unlimInjected = SharedCacheManager.injectCacheArgs(
+            into: ["-scheme", "App", "build"],
+            repo: repo,
+            config: unlimConfig,
+            disableCache: false
+        )
+        #expect(!unlimInjected.contains(where: { $0.hasPrefix("COMPILATION_CACHE_LIMIT_SIZE=") }))
+
+        let customLimit = SharedCacheManager.injectCacheArgs(
+            into: ["-scheme", "App", "COMPILATION_CACHE_LIMIT_PERCENT=5", "build"],
+            repo: repo,
+            config: config,
+            disableCache: false
+        )
+        #expect(!customLimit.contains(where: { $0.hasPrefix("COMPILATION_CACHE_LIMIT_SIZE=") }))
+
+        let disabled = SharedCacheManager.injectCacheArgs(
+            into: ["-scheme", "App", "build"],
+            repo: repo,
+            config: config,
+            disableCache: true
+        )
+        #expect(disabled.contains("-packageCachePath"))
+        #expect(!disabled.contains("COMPILATION_CACHE_ENABLE_CACHING=YES"))
+        #expect(!disabled.contains("COMPILATION_CACHE_CAS_PATH=\(repo.compilationCacheDir)"))
+        #expect(!disabled.contains(where: { $0.hasPrefix("COMPILATION_CACHE_LIMIT_SIZE=") }))
+        #expect(!disabled.contains("SWIFT_ENABLE_PREFIX_MAPPING=YES"))
+        #expect(!disabled.contains("CLANG_ENABLE_PREFIX_MAPPING=YES"))
+    }
+
+    @Test("ProductHandout validates destination directory safety")
+    func productHandoutDestinationCheck() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xclane-handout-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        // Non-existent dir is allowed
+        let newDir = tmp.appendingPathComponent("new-dir").path
+        try ProductHandout.checkProductsDestination(newDir)
+
+        // Empty dir is allowed
+        let emptyDir = tmp.appendingPathComponent("empty-dir").path
+        try FileManager.default.createDirectory(atPath: emptyDir, withIntermediateDirectories: true)
+        try ProductHandout.checkProductsDestination(emptyDir)
+
+        // Non-empty dir without marker throws confirmationRequired
+        let dirtyDir = tmp.appendingPathComponent("dirty-dir").path
+        try FileManager.default.createDirectory(atPath: dirtyDir, withIntermediateDirectories: true)
+        try Data("user file".utf8).write(to: URL(fileURLWithPath: dirtyDir).appendingPathComponent("notes.txt"))
+        #expect(throws: XCLaneError.self) {
+            try ProductHandout.checkProductsDestination(dirtyDir)
+        }
+
+        // Dir with marker is allowed
+        try Data("xclane".utf8).write(
+            to: URL(fileURLWithPath: dirtyDir).appendingPathComponent(WorktreeMirror.productsMarker)
+        )
+        try ProductHandout.checkProductsDestination(dirtyDir)
+    }
+
+    @Test("SlotCoordinator only auto-leases simulators for test actions unless overridden")
+    func slotCoordinatorShouldLeaseSimulator() {
+        // build action with simulator destination -> no automatic simulator lease
+        #expect(!SlotCoordinator.shouldLeaseSimulator(
+            simSlot: nil,
+            simDevice: nil,
+            hasSimulatorRequest: true,
+            isTestAction: false,
+            hasAnyDestination: true,
+            autoLease: true
+        ))
+
+        // test action with simulator destination -> leases isolated clone
+        #expect(SlotCoordinator.shouldLeaseSimulator(
+            simSlot: nil,
+            simDevice: nil,
+            hasSimulatorRequest: true,
+            isTestAction: true,
+            hasAnyDestination: true,
+            autoLease: true
+        ))
+
+        // test action without destination -> leases default simulator clone
+        #expect(SlotCoordinator.shouldLeaseSimulator(
+            simSlot: nil,
+            simDevice: nil,
+            hasSimulatorRequest: false,
+            isTestAction: true,
+            hasAnyDestination: false,
+            autoLease: true
+        ))
+
+        // Explicit overrides win
+        #expect(SlotCoordinator.shouldLeaseSimulator(
+            simSlot: true,
+            simDevice: nil,
+            hasSimulatorRequest: false,
+            isTestAction: false,
+            hasAnyDestination: false,
+            autoLease: false
+        ))
+        #expect(!SlotCoordinator.shouldLeaseSimulator(
+            simSlot: false,
+            simDevice: "iPhone 18 Pro",
+            hasSimulatorRequest: true,
+            isTestAction: true,
+            hasAnyDestination: true,
+            autoLease: true
+        ))
+        #expect(SlotCoordinator.shouldLeaseSimulator(
+            simSlot: nil,
+            simDevice: "iPhone 18 Pro",
+            hasSimulatorRequest: false,
+            isTestAction: false,
+            hasAnyDestination: false,
+            autoLease: true
+        ))
+    }
+
+    @Test("SlotCoordinator injects -jobs cap only when multiple concurrent permits are active and caller did not specify one")
+    func slotCoordinatorInjectsConcurrencyJobCap() {
+        let single = SlotCoordinator.injectConcurrencyJobCapIfNeeded(
+            into: ["-scheme", "MyApp", "build"],
+            activePermitCount: 1,
+            processorCount: 12
+        )
+        #expect(single.cappedJobs == nil)
+        #expect(single.args == ["-scheme", "MyApp", "build"])
+
+        let dual = SlotCoordinator.injectConcurrencyJobCapIfNeeded(
+            into: ["-scheme", "MyApp", "build"],
+            activePermitCount: 2,
+            processorCount: 12
+        )
+        #expect(dual.cappedJobs == 6)
+        #expect(dual.args == ["-scheme", "MyApp", "build", "-jobs", "6"])
+
+        let floorClamp = SlotCoordinator.injectConcurrencyJobCapIfNeeded(
+            into: ["-scheme", "MyApp", "build"],
+            activePermitCount: 8,
+            processorCount: 10
+        )
+        #expect(floorClamp.cappedJobs == 2)
+        #expect(floorClamp.args.suffix(2) == ["-jobs", "2"])
+
+        let callerJobs = SlotCoordinator.injectConcurrencyJobCapIfNeeded(
+            into: ["-scheme", "MyApp", "-jobs", "4", "build"],
+            activePermitCount: 2,
+            processorCount: 12
+        )
+        #expect(callerJobs.cappedJobs == nil)
+        #expect(callerJobs.args == ["-scheme", "MyApp", "-jobs", "4", "build"])
+
+        let callerSetting = SlotCoordinator.injectConcurrencyJobCapIfNeeded(
+            into: ["-scheme", "MyApp", "IDEBuildOperationMaxNumberOfConcurrentCompileTasks=4", "build"],
+            activePermitCount: 2,
+            processorCount: 12
+        )
+        #expect(callerSetting.cappedJobs == nil)
+    }
+
+    @Test("bootstrapSourcePackagesIfNeeded clones repos/checkouts/artifacts, rewrites workspace-state.json, and skips busy donor")
+    func sourcePackagesFullBootstrapAndLockedSkip() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xclane-sp-bootstrap-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let repo = RepoIdentity(worktree: "/repo/wt", main: "/repo/main", dir: tmp.path)
+        let slot1 = repo.slotPaths(1)
+        let slot2 = repo.slotPaths(2)
+        let slot3 = repo.slotPaths(3)
+
+        let sp1 = URL(fileURLWithPath: slot1.derivedData).appendingPathComponent("SourcePackages")
+        let fm = FileManager.default
+        for sub in ["repositories", "checkouts", "artifacts"] {
+            try fm.createDirectory(at: sp1.appendingPathComponent(sub), withIntermediateDirectories: true)
+            try Data("\(sub)-data\n".utf8).write(to: sp1.appendingPathComponent("\(sub)/marker.txt"))
+        }
+
+        let stateObj: [String: Any] = [
+            "object": [
+                "dependencies": [
+                    [
+                        "packageRef": [
+                            "location": "\(slot1.src)/Packages/CoreKit",
+                            "name": "CoreKit",
+                        ],
+                        "state": [
+                            "name": "fileSystem",
+                            "path": "\(slot1.src)/Packages/CoreKit",
+                        ],
+                    ],
+                ],
+                "artifacts": [
+                    ["path": "\(slot1.derivedData)/SourcePackages/artifacts/Foo.xcframework"],
+                ],
+            ],
+        ]
+        let stateData = try JSONSerialization.data(withJSONObject: stateObj, options: [.prettyPrinted])
+        try stateData.write(to: sp1.appendingPathComponent("workspace-state.json"))
+
+        // While slot1 is locked, bootstrapping into slot2 MUST skip locked donor slot1
+        try fm.createDirectory(atPath: slot1.dir, withIntermediateDirectories: true)
+        let donorLock = try #require(KernelLock.tryAcquire(lockPath: slot1.lock, ownerPath: slot1.owner, label: "busy-donor"))
+        let skippedWhileLocked = SharedCacheManager.bootstrapSourcePackagesIfNeeded(
+            repo: repo,
+            targetSlot: slot2,
+            slotCount: 3
+        )
+        #expect(!skippedWhileLocked)
+        donorLock.release()
+
+        // Once unlocked, bootstrapping clones checkouts, artifacts, repositories, and rewrites workspace-state.json for slot2
+        let didBootstrap = SharedCacheManager.bootstrapSourcePackagesIfNeeded(
+            repo: repo,
+            targetSlot: slot2,
+            slotCount: 3
+        )
+        #expect(didBootstrap)
+
+        let sp2 = URL(fileURLWithPath: slot2.derivedData).appendingPathComponent("SourcePackages")
+        for sub in ["repositories", "checkouts", "artifacts"] {
+            #expect(fm.fileExists(atPath: sp2.appendingPathComponent("\(sub)/marker.txt").path))
+        }
+        let rewrittenText = try String(contentsOf: sp2.appendingPathComponent("workspace-state.json"), encoding: .utf8)
+        #expect(rewrittenText.contains("\(slot2.src)/Packages/CoreKit"))
+        #expect(rewrittenText.contains("\(slot2.derivedData)/SourcePackages/artifacts/Foo.xcframework"))
+        #expect(!rewrittenText.contains(slot1.src))
+        #expect(!rewrittenText.contains(slot1.derivedData))
+        let reparsed = try JSONSerialization.jsonObject(with: Data(rewrittenText.utf8)) as? [String: Any]
+        #expect(reparsed?["object"] != nil)
+
+        // Second call into already-populated slot2 returns false
+        #expect(!SharedCacheManager.bootstrapSourcePackagesIfNeeded(repo: repo, targetSlot: slot2, slotCount: 3))
+        _ = slot3
+    }
+}

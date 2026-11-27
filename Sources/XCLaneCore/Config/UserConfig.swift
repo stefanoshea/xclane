@@ -1,0 +1,207 @@
+import Foundation
+
+public struct SimPoolConfig: Codable, Sendable, Equatable {
+    public var autoLease: Bool
+    public var maxClones: Int
+    public var defaultDeviceName: String?
+    public var idleDays: Int
+
+    public init(
+        autoLease: Bool = true,
+        maxClones: Int = 3,
+        defaultDeviceName: String? = nil,
+        idleDays: Int = 7
+    ) {
+        self.autoLease = autoLease
+        self.maxClones = maxClones
+        self.defaultDeviceName = defaultDeviceName
+        self.idleDays = idleDays
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case autoLease, maxClones, defaultDeviceName, idleDays
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.autoLease = try c.decodeIfPresent(Bool.self, forKey: .autoLease) ?? true
+        self.maxClones = try c.decodeIfPresent(Int.self, forKey: .maxClones) ?? 3
+        self.defaultDeviceName = try c.decodeIfPresent(String.self, forKey: .defaultDeviceName)
+        self.idleDays = try c.decodeIfPresent(Int.self, forKey: .idleDays) ?? 7
+    }
+}
+
+public enum EnvMode: String, Codable, Sendable, Equatable {
+    case strip
+    case allowlist
+}
+
+public struct EnvConfig: Codable, Sendable, Equatable {
+    public var mode: EnvMode
+    public var keep: [String]
+    public var strip: [String]
+
+    public init(mode: EnvMode = .strip, keep: [String] = [], strip: [String] = []) {
+        self.mode = mode
+        self.keep = keep
+        self.strip = strip
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case mode, keep, strip
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.mode = try c.decodeIfPresent(EnvMode.self, forKey: .mode) ?? .strip
+        self.keep = try c.decodeIfPresent([String].self, forKey: .keep) ?? []
+        self.strip = try c.decodeIfPresent([String].self, forKey: .strip) ?? []
+    }
+}
+
+public struct UserConfig: Codable, Sendable, Equatable {
+    public var slots: Int
+    public var maxConcurrent: Int
+    public var waitSeconds: Int
+    public var stallTimeoutSeconds: Int
+    public var yieldToXcodeGUI: Bool
+    public var guiLeaseTimeoutSeconds: Int
+    public var externalGuiLocks: [String]
+    public var enableCompilationCache: Bool
+    public var compilationCacheLimitMB: Int
+    public var sharePackageCache: Bool
+    public var slotIdleDays: Int
+    public var root: String?
+    public var simPool: SimPoolConfig
+    public var env: EnvConfig
+
+    public init(
+        slots: Int = 3,
+        maxConcurrent: Int = 3,
+        waitSeconds: Int = 3600,
+        stallTimeoutSeconds: Int = 300,
+        yieldToXcodeGUI: Bool = true,
+        guiLeaseTimeoutSeconds: Int = 600,
+        externalGuiLocks: [String] = [],
+        enableCompilationCache: Bool = true,
+        compilationCacheLimitMB: Int = 10_240,
+        sharePackageCache: Bool = true,
+        slotIdleDays: Int = 30,
+        root: String? = nil,
+        simPool: SimPoolConfig = SimPoolConfig(),
+        env: EnvConfig = EnvConfig()
+    ) {
+        self.slots = slots
+        self.maxConcurrent = maxConcurrent
+        self.waitSeconds = waitSeconds
+        self.stallTimeoutSeconds = stallTimeoutSeconds
+        self.yieldToXcodeGUI = yieldToXcodeGUI
+        self.guiLeaseTimeoutSeconds = guiLeaseTimeoutSeconds
+        self.externalGuiLocks = externalGuiLocks
+        self.enableCompilationCache = enableCompilationCache
+        self.compilationCacheLimitMB = compilationCacheLimitMB
+        self.sharePackageCache = sharePackageCache
+        self.slotIdleDays = slotIdleDays
+        self.root = root
+        self.simPool = simPool
+        self.env = env
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case slots
+        case maxConcurrent
+        case waitSeconds
+        case stallTimeoutSeconds
+        case yieldToXcodeGUI
+        case guiLeaseTimeoutSeconds
+        case externalGuiLocks
+        case enableCompilationCache
+        case compilationCacheLimitMB
+        case sharePackageCache
+        case slotIdleDays
+        case root
+        case simPool
+        case env
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.slots = try c.decodeIfPresent(Int.self, forKey: .slots) ?? 3
+        self.maxConcurrent = try c.decodeIfPresent(Int.self, forKey: .maxConcurrent) ?? 3
+        self.waitSeconds = try c.decodeIfPresent(Int.self, forKey: .waitSeconds) ?? 3600
+        self.stallTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .stallTimeoutSeconds) ?? 300
+        self.yieldToXcodeGUI = try c.decodeIfPresent(Bool.self, forKey: .yieldToXcodeGUI) ?? true
+        self.guiLeaseTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .guiLeaseTimeoutSeconds) ?? 600
+        self.externalGuiLocks = try c.decodeIfPresent([String].self, forKey: .externalGuiLocks) ?? []
+        self.enableCompilationCache = try c.decodeIfPresent(Bool.self, forKey: .enableCompilationCache) ?? true
+        self.compilationCacheLimitMB = try c.decodeIfPresent(Int.self, forKey: .compilationCacheLimitMB) ?? 10_240
+        self.sharePackageCache = try c.decodeIfPresent(Bool.self, forKey: .sharePackageCache) ?? true
+        self.slotIdleDays = try c.decodeIfPresent(Int.self, forKey: .slotIdleDays) ?? 30
+        self.root = try c.decodeIfPresent(String.self, forKey: .root)
+        self.simPool = try c.decodeIfPresent(SimPoolConfig.self, forKey: .simPool) ?? SimPoolConfig()
+        self.env = try c.decodeIfPresent(EnvConfig.self, forKey: .env) ?? EnvConfig()
+    }
+
+    public static func load(from path: String) throws(XCLaneError) -> UserConfig {
+        guard FileManager.default.fileExists(atPath: path) else {
+            return UserConfig()
+        }
+        let data: Data
+        do {
+            data = try Data(contentsOf: URL(fileURLWithPath: path))
+        } catch {
+            throw XCLaneError(
+                .stateInvalid,
+                "Could not read config at \(path): \(error.localizedDescription)",
+                details: ["path": path],
+                next: [NextAction(command: "xclane doctor", why: "inspect configuration and environment health")]
+            )
+        }
+        let decoded: UserConfig
+        do {
+            decoded = try JSONDecoder().decode(UserConfig.self, from: data)
+        } catch {
+            throw XCLaneError(
+                .stateInvalid,
+                "\(path) is not a valid xclane config: \(error.localizedDescription)",
+                details: ["path": path],
+                next: [NextAction(command: "xclane doctor", why: "inspect configuration errors")]
+            )
+        }
+        try decoded.validate(path: path)
+        return decoded
+    }
+
+    public func validate(path: String) throws(XCLaneError) {
+        if !(1...16).contains(slots) {
+            throw XCLaneError(.stateInvalid, "\(path): slots must be between 1 and 16 (got \(slots))", details: ["path": path])
+        }
+        if !(1...32).contains(maxConcurrent) {
+            throw XCLaneError(.stateInvalid, "\(path): maxConcurrent must be between 1 and 32 (got \(maxConcurrent))", details: ["path": path])
+        }
+        if waitSeconds < 0 {
+            throw XCLaneError(.stateInvalid, "\(path): waitSeconds must be >= 0", details: ["path": path])
+        }
+        if stallTimeoutSeconds < 0 {
+            throw XCLaneError(.stateInvalid, "\(path): stallTimeoutSeconds must be >= 0", details: ["path": path])
+        }
+        if guiLeaseTimeoutSeconds < 1 {
+            throw XCLaneError(.stateInvalid, "\(path): guiLeaseTimeoutSeconds must be >= 1", details: ["path": path])
+        }
+        if !(1...16).contains(simPool.maxClones) {
+            throw XCLaneError(.stateInvalid, "\(path): simPool.maxClones must be between 1 and 16", details: ["path": path])
+        }
+        if simPool.idleDays < 0 {
+            throw XCLaneError(.stateInvalid, "\(path): simPool.idleDays must be >= 0", details: ["path": path])
+        }
+        if compilationCacheLimitMB < 0 {
+            throw XCLaneError(.stateInvalid, "\(path): compilationCacheLimitMB must be >= 0", details: ["path": path])
+        }
+        if slotIdleDays < 0 {
+            throw XCLaneError(.stateInvalid, "\(path): slotIdleDays must be >= 0", details: ["path": path])
+        }
+        if let root, root.isEmpty {
+            throw XCLaneError(.stateInvalid, "\(path): root cannot be empty", details: ["path": path])
+        }
+    }
+}

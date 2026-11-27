@@ -1,0 +1,260 @@
+import Foundation
+import Testing
+@testable import XCLaneCore
+
+@Suite("Housekeeping and PrepareRunner")
+struct HousekeepingAndPrepareTests {
+    private func makeTempDir(_ label: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xclane-hk-\(label)-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    @Test("PrepareRunner executes, caches input hashes, restores unchanged output mtimes, and re-runs on change")
+    func prepareRunnerLifecycle() throws {
+        let root = try makeTempDir("prepare")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let inputURL = root.appendingPathComponent("Project.swift")
+        let outputURL = root.appendingPathComponent("Generated.swift")
+        let countURL = root.appendingPathComponent("count.txt")
+        try Data("v1".utf8).write(to: inputURL)
+        try Data("// generated\n".utf8).write(to: outputURL)
+        let pinnedMtime: Int64 = 1_650_000_000_000_000_000
+        WorktreeMirror.setMtime(at: outputURL.path, mtimeNs: pinnedMtime)
+
+        let projectConfig = ProjectConfig(
+            prepare: [
+                PrepareStepConfig(
+                    name: "gen",
+                    run: ["/bin/sh", "-c", "printf '// generated\\n' > Generated.swift; echo x >> count.txt"],
+                    inputs: ["Project.swift"],
+                    outputs: ["Generated.swift"]
+                )
+            ]
+        )
+
+        var state = SlotState()
+        let first = try PrepareRunner.runIfNeeded(
+            slotSrc: root.path,
+            projectConfig: projectConfig,
+            env: ProcessInfo.processInfo.environment,
+            state: &state
+        )
+        #expect(first.executed == ["gen"])
+        #expect(first.skipped.isEmpty)
+        #expect(WorktreeMirror.statFile(at: outputURL.path)?.mtimeNs == pinnedMtime)
+
+        // Second run with identical inputs & present output -> skipped
+        let second = try PrepareRunner.runIfNeeded(
+            slotSrc: root.path,
+            projectConfig: projectConfig,
+            env: ProcessInfo.processInfo.environment,
+            state: &state
+        )
+        #expect(second.executed.isEmpty)
+        #expect(second.skipped == ["gen"])
+        let runsAfterSkip = try String(contentsOf: countURL, encoding: .utf8)
+            .split(whereSeparator: \.isNewline).count
+        #expect(runsAfterSkip == 1)
+
+        // Remove output -> re-runs even with unchanged input
+        try FileManager.default.removeItem(at: outputURL)
+        let third = try PrepareRunner.runIfNeeded(
+            slotSrc: root.path,
+            projectConfig: projectConfig,
+            env: ProcessInfo.processInfo.environment,
+            state: &state
+        )
+        #expect(third.executed == ["gen"])
+
+        // Input changes -> re-runs
+        try Data("v2".utf8).write(to: inputURL)
+        let fourth = try PrepareRunner.runIfNeeded(
+            slotSrc: root.path,
+            projectConfig: projectConfig,
+            env: ProcessInfo.processInfo.environment,
+            state: &state
+        )
+        #expect(fourth.executed == ["gen"])
+    }
+
+    @Test("PrepareRunner detects Tuist + mise auto-steps and fails loudly on bad exit code")
+    func prepareAutoDetectionAndFailure() throws {
+        let root = try makeTempDir("prepare-tuist")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        try Data("import ProjectDescription".utf8).write(to: root.appendingPathComponent("Tuist.swift"))
+        try Data("tuist = \"4.0\"".utf8).write(to: root.appendingPathComponent("mise.toml"))
+        let steps = PrepareRunner.detectAutoSteps(in: root.path)
+        #expect(steps.count == 1)
+        #expect(steps[0].name == "tuist")
+        #expect(steps[0].run == ["mise", "exec", "--", "tuist", "generate", "--no-open"])
+
+        // Remove Tuist.swift so PrepareRunner does not attempt invoking uninstalled mise/tuist
+        try FileManager.default.removeItem(at: root.appendingPathComponent("Tuist.swift"))
+        try Data("x".utf8).write(to: root.appendingPathComponent("Trigger.swift"))
+
+        let failingConfig = ProjectConfig(
+            prepare: [PrepareStepConfig(name: "fail", run: ["/bin/sh", "-c", "echo boom >&2; exit 2"], inputs: ["Trigger.swift"])]
+        )
+        var state = SlotState()
+        do {
+            _ = try PrepareRunner.runIfNeeded(
+                slotSrc: root.path,
+                projectConfig: failingConfig,
+                env: ProcessInfo.processInfo.environment,
+                state: &state
+            )
+            Issue.record("Expected prepareFailed error")
+        } catch {
+            #expect(error.code == .prepareFailed)
+            #expect(error.message.contains("boom"))
+        }
+    }
+
+    @Test("Housekeeping removes orphan repos, expires idle excess slots, rotates logs, and skips held slots")
+    func housekeepingSweepAndAtomicRemoval() throws {
+        let root = try makeTempDir("sweep")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let now = Date()
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+
+        // 1. Orphan repo (main dir does not exist, unlocked) -> should be removed
+        let orphanRepo = XCLaneLayout.repoDir(root: root.path, main: "/nonexistent/orphan-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(atPath: orphanRepo, withIntermediateDirectories: true)
+        Housekeeping.recordRepo(RepoIdentity(worktree: "/nonexistent/orphan", main: "/nonexistent/orphan", dir: orphanRepo))
+
+        // 2. Active repo with 2 slots when config.slots = 1 (slot 2 idle > 24h) + 25 logs
+        let activeMain = root.appendingPathComponent("real-main")
+        try FileManager.default.createDirectory(at: activeMain, withIntermediateDirectories: true)
+        let activeRepoDir = XCLaneLayout.repoDir(root: root.path, main: activeMain.path)
+        let activeRepo = RepoIdentity(worktree: activeMain.path, main: activeMain.path, dir: activeRepoDir)
+        Housekeeping.recordRepo(activeRepo)
+
+        let slot1 = activeRepo.slotPaths(1)
+        let slot2 = activeRepo.slotPaths(2)
+        try FileManager.default.createDirectory(atPath: slot1.src, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: slot2.src, withIntermediateDirectories: true)
+        try SlotState(source: activeMain.path, usedAtEpochMs: nowMs).save(to: slot1.state)
+        try SlotState(source: activeMain.path, usedAtEpochMs: nowMs - 100_000_000).save(to: slot2.state)
+
+        try FileManager.default.createDirectory(atPath: activeRepo.logsDir, withIntermediateDirectories: true)
+        for i in 1...25 {
+            let logFile = URL(fileURLWithPath: activeRepo.logsDir).appendingPathComponent("run-\(i).log")
+            try Data("log \(i)\n".utf8).write(to: logFile)
+            try FileManager.default.setAttributes(
+                [.modificationDate: now.addingTimeInterval(TimeInterval(-100 + i))],
+                ofItemAtPath: logFile.path
+            )
+        }
+
+        let config = UserConfig(slots: 1)
+        let report = try #require(Housekeeping.sweepIfDue(root: root.path, config: config, force: true, now: now))
+
+        #expect(report.removedOrphanRepos.count == 1)
+        #expect(!FileManager.default.fileExists(atPath: orphanRepo))
+        #expect(report.expiredSlots.count == 1)
+        #expect(!FileManager.default.fileExists(atPath: slot2.dir))
+        #expect(FileManager.default.fileExists(atPath: slot1.dir))
+        #expect(report.rotatedLogs == 5)
+        let remainingLogs = try FileManager.default.contentsOfDirectory(atPath: activeRepo.logsDir)
+        #expect(remainingLogs.count == 20)
+
+        // Subsequent sweep within 24h without force skips cleanly
+        #expect(Housekeeping.sweepIfDue(root: root.path, config: config, force: false, now: now.addingTimeInterval(60)) == nil)
+
+        // Held slot cannot be removed atomically
+        let held = try #require(KernelLock.tryAcquire(lockPath: slot1.lock, ownerPath: slot1.owner, label: "busy"))
+        do {
+            _ = try Housekeeping.removeSlotAtomically(repo: activeRepo, slotNumber: 1)
+            Issue.record("Expected slotsBusy when removing locked slot")
+        } catch {
+            #expect(error.code == .slotsBusy)
+        }
+        held.release()
+        #expect(try Housekeeping.removeSlotAtomically(repo: activeRepo, slotNumber: 1))
+    }
+
+    @Test("Housekeeping expires dormant active slots and prunes stale dSYMs")
+    func housekeepingDormantSlotsAndDSYMs() throws {
+        let root = try makeTempDir("dormant")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let now = Date()
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+
+        let mainDir = root.appendingPathComponent("dormant-main")
+        try FileManager.default.createDirectory(at: mainDir, withIntermediateDirectories: true)
+        let repoDir = XCLaneLayout.repoDir(root: root.path, main: mainDir.path)
+        let repo = RepoIdentity(worktree: mainDir.path, main: mainDir.path, dir: repoDir)
+        Housekeeping.recordRepo(repo)
+
+        let slot1 = repo.slotPaths(1)
+        let slot2 = repo.slotPaths(2)
+        try FileManager.default.createDirectory(atPath: slot1.src, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: slot2.src, withIntermediateDirectories: true)
+
+        let oldMs = nowMs - Int64(40) * 86_400_000
+        try SlotState(source: mainDir.path, usedAtEpochMs: oldMs).save(to: slot1.state)
+        try SlotState(source: mainDir.path, usedAtEpochMs: nowMs - 86_400_000).save(to: slot2.state)
+
+        // Create one stale and one fresh cached dSYM
+        try FileManager.default.createDirectory(atPath: repo.dsymCacheDir, withIntermediateDirectories: true)
+        let oldDsym = URL(fileURLWithPath: repo.dsymCacheDir).appendingPathComponent("OLD.dSYM")
+        let freshDsym = URL(fileURLWithPath: repo.dsymCacheDir).appendingPathComponent("FRESH.dSYM")
+        try FileManager.default.createDirectory(at: oldDsym, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: freshDsym, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes(
+            [.modificationDate: now.addingTimeInterval(-35 * 86_400)],
+            ofItemAtPath: oldDsym.path
+        )
+
+        let config = UserConfig(slots: 2, slotIdleDays: 30)
+        let report = try #require(Housekeeping.sweepIfDue(root: root.path, config: config, force: true, now: now))
+
+        #expect(report.expiredSlots.count == 1)
+        #expect(!FileManager.default.fileExists(atPath: slot1.dir))
+        #expect(FileManager.default.fileExists(atPath: slot2.dir))
+        #expect(report.prunedCacheItems == 1)
+        #expect(!FileManager.default.fileExists(atPath: oldDsym.path))
+        #expect(FileManager.default.fileExists(atPath: freshDsym.path))
+    }
+
+    @Test("PrepareRunner hashes files inside directory inputs and re-runs when a nested file changes")
+    func prepareRunnerDirectoryInputs() throws {
+        let root = try makeTempDir("prepare-dir")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let specsDir = root.appendingPathComponent("Specs")
+        try FileManager.default.createDirectory(at: specsDir, withIntermediateDirectories: true)
+        let specFile = specsDir.appendingPathComponent("App.yml")
+        try Data("version: 1\n".utf8).write(to: specFile)
+
+        let countFile = root.appendingPathComponent("runs.txt")
+        let cfg = ProjectConfig(
+            prepare: [
+                PrepareStepConfig(
+                    name: "gen-dir",
+                    run: ["/bin/sh", "-c", "echo run >> runs.txt"],
+                    inputs: ["Specs"]
+                ),
+            ]
+        )
+
+        var state = SlotState()
+        let first = try PrepareRunner.runIfNeeded(slotSrc: root.path, projectConfig: cfg, env: ProcessInfo.processInfo.environment, state: &state)
+        #expect(first.executed == ["gen-dir"])
+
+        let second = try PrepareRunner.runIfNeeded(slotSrc: root.path, projectConfig: cfg, env: ProcessInfo.processInfo.environment, state: &state)
+        #expect(second.skipped == ["gen-dir"])
+
+        try Data("version: 2\n".utf8).write(to: specFile)
+        let third = try PrepareRunner.runIfNeeded(slotSrc: root.path, projectConfig: cfg, env: ProcessInfo.processInfo.environment, state: &state)
+        #expect(third.executed == ["gen-dir"])
+        let lines = try String(contentsOf: countFile, encoding: .utf8).split(whereSeparator: \.isNewline).count
+        #expect(lines == 2)
+    }
+}

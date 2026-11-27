@@ -1,0 +1,140 @@
+import Foundation
+import Testing
+@testable import XCLaneCore
+
+@Suite("SlotCoordinator Multi-Worktree Integration")
+struct SlotCoordinatorIntegrationTests {
+    private func makeMultiWorktreeFixture() throws -> (
+        tempDir: URL,
+        rootDir: URL,
+        wtA: URL,
+        wtB: URL,
+        coordinator: SlotCoordinator
+    ) {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xclane-coord-int-\(UUID().uuidString)")
+        let rootDir = tempDir.appendingPathComponent("xclane-root")
+        let repoMain = tempDir.appendingPathComponent("repo-main")
+        let wtA = tempDir.appendingPathComponent("wt-a")
+        let wtB = tempDir.appendingPathComponent("wt-b")
+
+        try FileManager.default.createDirectory(at: repoMain.appendingPathComponent("Sources"), withIntermediateDirectories: true)
+        try Data("let a = 1\n".utf8).write(to: repoMain.appendingPathComponent("Sources/A.swift"))
+        try Data("let b = 2\n".utf8).write(to: repoMain.appendingPathComponent("Sources/B.swift"))
+        try Data("Secrets.xcconfig\n".utf8).write(to: repoMain.appendingPathComponent(".gitignore"))
+        try Data("{\"sync\":{\"includeIgnored\":[\"Secrets.xcconfig\"]}}\n".utf8)
+            .write(to: repoMain.appendingPathComponent(".xclane.json"))
+        try Data("SECRET_FLAG = 1\n".utf8).write(to: repoMain.appendingPathComponent("Secrets.xcconfig"))
+
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["init", "-b", "main"], cwd: repoMain.path)
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["config", "user.email", "test@example.com"], cwd: repoMain.path)
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["config", "user.name", "Test"], cwd: repoMain.path)
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["add", ".gitignore", ".xclane.json", "Sources"], cwd: repoMain.path)
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["commit", "-m", "initial"], cwd: repoMain.path)
+
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["worktree", "add", "-b", "branch-a", wtA.path], cwd: repoMain.path)
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["worktree", "add", "-b", "branch-b", wtB.path], cwd: repoMain.path)
+        try Data("SECRET_FLAG = 1\n".utf8).write(to: wtA.appendingPathComponent("Secrets.xcconfig"))
+        try Data("SECRET_FLAG = 1\n".utf8).write(to: wtB.appendingPathComponent("Secrets.xcconfig"))
+        try Data("let a = 99\n".utf8).write(to: wtB.appendingPathComponent("Sources/A.swift"))
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["add", "Sources/A.swift"], cwd: wtB.path)
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["commit", "-m", "edit A in wtB"], cwd: wtB.path)
+
+        let config = UserConfig(slots: 3, maxConcurrent: 2, yieldToXcodeGUI: false)
+        let coordinator = SlotCoordinator(root: rootDir.path, config: config, configPath: tempDir.appendingPathComponent("config.json").path)
+        return (tempDir, rootDir, wtA, wtB, coordinator)
+    }
+
+    @Test("runCommand mirrors ignored files, preserves unchanged mtimes, writes back, and removes slots")
+    func multiWorktreeLifecycle() async throws {
+        let (tempDir, _, wtA, wtB, coordinator) = try makeMultiWorktreeFixture()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // 1. Cold run in wtA mirrors tracked files + gitignored Secrets.xcconfig
+        let r1 = try await coordinator.runCommand(
+            CommandRunRequest(
+                command: ["/bin/sh", "-c", "test -f Secrets.xcconfig && grep -q 'SECRET_FLAG = 1' Secrets.xcconfig"],
+                cwd: wtA.path,
+                noYield: true
+            ),
+            onStdout: { _ in },
+            onStderr: { _ in }
+        )
+        #expect(r1.ok)
+        #expect(r1.syncedFiles >= 1)
+
+        // 2. Repeat run in wtA has 0 synced files (stat hit)
+        let r2 = try await coordinator.runCommand(
+            CommandRunRequest(command: ["/usr/bin/true"], cwd: wtA.path, noYield: true),
+            onStdout: { _ in },
+            onStderr: { _ in }
+        )
+        #expect(r2.ok)
+        #expect(r2.slot == r1.slot)
+        #expect(r2.syncedFiles == 0)
+
+        // 3. Switching to wtB on same slot only copies 1 changed file (A.swift) and writes back Created.txt
+        let r3 = try await coordinator.runCommand(
+            CommandRunRequest(
+                command: ["/bin/sh", "-c", "echo built > Created.txt"],
+                cwd: wtB.path,
+                requestedSlot: r1.slot,
+                noYield: true
+            ),
+            onStdout: { _ in },
+            onStderr: { _ in }
+        )
+        #expect(r3.ok)
+        #expect(r3.syncedFiles == 1)
+        #expect(FileManager.default.fileExists(atPath: wtB.appendingPathComponent("Created.txt").path))
+        #expect(!FileManager.default.fileExists(atPath: wtA.appendingPathComponent("Created.txt").path))
+
+        // 4. Status and doctor checks work cleanly
+        let stNoSizes = await coordinator.status(from: wtB.path, sizes: false)
+        #expect(stNoSizes.storage == nil)
+
+        let st = await coordinator.status(from: wtB.path, sizes: true)
+        #expect(st.activePermits.isEmpty)
+        #expect(st.slots.contains(where: { $0.slot == r1.slot && ($0.sizeBytes ?? 0) > 0 }))
+        let storage = try #require(st.storage)
+        #expect(storage.slotsPhysicalBytes > 0)
+        #expect(storage.totalPhysicalBytes >= storage.slotsPhysicalBytes)
+
+        let doc = await coordinator.doctor(from: wtB.path, checkEnv: true)
+        #expect(doc.ok)
+
+        // 5. Slot removal requires confirmation, then succeeds
+        do {
+            _ = try coordinator.removeSlots(from: wtB.path, slotNumber: nil, all: true, confirmed: false)
+            Issue.record("Expected confirmationRequired")
+        } catch {
+            #expect(error.code == .confirmationRequired)
+        }
+        let removed = try coordinator.removeSlots(from: wtB.path, slotNumber: nil, all: true, confirmed: true)
+        #expect(removed.contains(r1.slot))
+    }
+
+    @Test("concurrent runCommand across two worktrees selects distinct slots and releases all permits")
+    func concurrentWorktreesUseDistinctSlots() async throws {
+        let (tempDir, _, wtA, wtB, coordinator) = try makeMultiWorktreeFixture()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        async let sumA = coordinator.runCommand(
+            CommandRunRequest(command: ["/bin/sleep", "0.6"], cwd: wtA.path, noYield: true),
+            onStdout: { _ in },
+            onStderr: { _ in }
+        )
+        async let sumB = coordinator.runCommand(
+            CommandRunRequest(command: ["/bin/sleep", "0.6"], cwd: wtB.path, noYield: true),
+            onStdout: { _ in },
+            onStderr: { _ in }
+        )
+
+        let (resA, resB) = try await (sumA, sumB)
+        #expect(resA.ok && resB.ok)
+        #expect(resA.slot != resB.slot)
+
+        let st = await coordinator.status(from: wtA.path, sizes: false)
+        #expect(st.activePermits.isEmpty)
+    }
+}

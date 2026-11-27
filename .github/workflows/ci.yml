@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-eval:
+    runs-on: macos-15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Run Swift unit & integration tests
+        run: swift test
+
+      - name: Build release binary
+        run: swift build -c release
+
+      - name: Run end-to-end CLI, MCP, hook & security evals
+        run: python3 scripts/run-evals.py --bin .build/release/xclane

@@ -65,7 +65,7 @@ struct XCLaneCLI {
                 CommandInfo(name: "gui-lock", summary: "Acquire, release, or inspect Xcode GUI yield leases"),
                 CommandInfo(name: "doctor", summary: "Check toolchain, config, and environment stability"),
                 CommandInfo(name: "commands", summary: "List available xclane subcommands"),
-                CommandInfo(name: "plugin", summary: "Install the Antigravity xclane plugin bundle"),
+                CommandInfo(name: "plugin", summary: "Install xclane integrations for Antigravity, Claude Code, and Codex"),
             ]
             if json {
                 writeStdoutLine(SuccessEnvelope(data: list, summary: "\(list.count) commands").jsonString())
@@ -252,7 +252,7 @@ struct XCLaneCLI {
                 }
                 return 0
             case .lease(let device, let osVersion, let waitSeconds, let json):
-                let deviceName = device ?? coordinator.config.simPool.defaultDeviceName ?? "iPhone 16 Pro"
+                let deviceName = device ?? coordinator.config.simPool.defaultDeviceName
                 let lease = try await pool.lease(
                     deviceName: deviceName,
                     osVersion: osVersion,
@@ -385,13 +385,13 @@ struct XCLaneCLI {
         env: [String: String]
     ) throws(XCLaneError) -> Int32 {
         let fm = FileManager.default
-        let resolvedSource = try resolvePluginSourceDir(override: sourceDir, home: home)
+        let resolvedSource = try resolvePluginSourceDir(override: sourceDir, home: home, env: env)
 
         var installedBinaryPath: String?
         if !skipBinary {
             let binDir = binaryDir.map { XCLaneLayout.expandTilde($0, home: home) }
                 ?? URL(fileURLWithPath: home).appendingPathComponent(".local/bin").path
-            let currentExe = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().path
+            let currentExe = resolveCurrentExecutablePath(env: env)
             let destBin = URL(fileURLWithPath: binDir).appendingPathComponent("xclane").path
             do {
                 try fm.createDirectory(atPath: binDir, withIntermediateDirectories: true)
@@ -606,7 +606,7 @@ struct XCLaneCLI {
         mcpMatcher: String,
         wrappedUnderHooksKey: Bool
     ) throws(XCLaneError) {
-        var root = loadJSONObject(at: path) ?? [:]
+        var root = try loadJSONObjectStrict(at: path)
         var hooksDict: [String: Any]
         if wrappedUnderHooksKey {
             hooksDict = (root["hooks"] as? [String: Any]) ?? [:]
@@ -654,7 +654,7 @@ struct XCLaneCLI {
     }
 
     private static func upsertMCPServersJSON(at path: String, mcpCommand: String) throws(XCLaneError) {
-        var root = loadJSONObject(at: path) ?? [:]
+        var root = try loadJSONObjectStrict(at: path)
         var mcpServers = (root["mcpServers"] as? [String: Any]) ?? [:]
         mcpServers["xclane"] = [
             "command": mcpCommand,
@@ -718,11 +718,27 @@ struct XCLaneCLI {
         }
     }
 
-    private static func loadJSONObject(at path: String) -> [String: Any]? {
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else {
-            return nil
+    private static func loadJSONObjectStrict(at path: String) throws(XCLaneError) -> [String: Any] {
+        guard FileManager.default.fileExists(atPath: path) else {
+            return [:]
+        }
+        let data: Data
+        do {
+            data = try Data(contentsOf: URL(fileURLWithPath: path))
+        } catch {
+            throw XCLaneError(
+                .stateInvalid,
+                "Could not read existing config at \(path): \(error.localizedDescription)",
+                details: ["path": path]
+            )
+        }
+        guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            throw XCLaneError(
+                .stateInvalid,
+                "Existing config at \(path) is not valid JSON; refusing to overwrite it",
+                hint: "Fix the JSON syntax in \(path) and re-run `xclane plugin install`.",
+                details: ["path": path]
+            )
         }
         return obj
     }
@@ -747,7 +763,15 @@ struct XCLaneCLI {
         }
     }
 
-    private static func resolvePluginSourceDir(override: String?, home: String) throws(XCLaneError) -> String {
+    private static func resolveCurrentExecutablePath(env: [String: String]) -> String {
+        let arg0 = CommandLine.arguments.first ?? "xclane"
+        let resolved = ProcessRunner.resolveExecutable(arg0, env: env)
+            ?? Bundle.main.executablePath
+            ?? arg0
+        return URL(fileURLWithPath: resolved).resolvingSymlinksInPath().path
+    }
+
+    private static func resolvePluginSourceDir(override: String?, home: String, env: [String: String]) throws(XCLaneError) -> String {
         let fm = FileManager.default
         if let override {
             let expanded = XCLaneLayout.expandTilde(override, home: home)
@@ -758,7 +782,7 @@ struct XCLaneCLI {
             throw XCLaneError(.usageError, "No plugin.json found in --source-dir: \(expanded)")
         }
 
-        let exeURL = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+        let exeURL = URL(fileURLWithPath: resolveCurrentExecutablePath(env: env))
         let exeDir = exeURL.deletingLastPathComponent()
         let cwdURL = URL(fileURLWithPath: fm.currentDirectoryPath)
 

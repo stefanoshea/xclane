@@ -371,8 +371,8 @@ public enum ProcessRunner {
     ) -> (deltaCPUNs: UInt64, treeChanged: Bool) {
         let beforePIDs = inspector.descendantPIDs(of: rootPID, in: before)
         let afterPIDs = inspector.descendantPIDs(of: rootPID, in: after)
-        let beforeByPID = Dictionary(uniqueKeysWithValues: before.map { ($0.pid, $0) })
-        let afterByPID = Dictionary(uniqueKeysWithValues: after.map { ($0.pid, $0) })
+        let beforeByPID = Dictionary(before.map { ($0.pid, $0) }, uniquingKeysWith: { _, latest in latest })
+        let afterByPID = Dictionary(after.map { ($0.pid, $0) }, uniquingKeysWith: { _, latest in latest })
 
         let treeChanged = beforePIDs != afterPIDs
         var deltaCPUNs: UInt64 = 0

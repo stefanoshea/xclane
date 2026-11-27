@@ -208,6 +208,32 @@ struct XcodeGUIWatcherTests {
         #expect(!(await watcher.status(sampleProcessCPU: false)).busy)
     }
 
+    @Test("Duplicate PIDs in ProcessSnapshot do not crash GUI watcher")
+    func duplicatePIDsInProcessSnapshotAreSafe() async throws {
+        let root = try makeTempDir("dup-pids")
+        defer { try? FileManager.default.removeItem(atPath: root) }
+
+        let dupSnap1 = [
+            ProcessSnapshot(pid: 100, ppid: 1, name: "Xcode", path: "/Applications/Xcode.app/Contents/MacOS/Xcode", totalCPUTimeNs: 1_000_000),
+            ProcessSnapshot(pid: 200, ppid: 100, name: "XCBBuildService", path: "/Applications/Xcode.app/XCBBuildService", totalCPUTimeNs: 5_000_000),
+            ProcessSnapshot(pid: 200, ppid: 100, name: "XCBBuildService", path: "/Applications/Xcode.app/XCBBuildService", totalCPUTimeNs: 5_000_000),
+        ]
+        let dupSnap2 = [
+            ProcessSnapshot(pid: 100, ppid: 1, name: "Xcode", path: "/Applications/Xcode.app/Contents/MacOS/Xcode", totalCPUTimeNs: 1_000_000),
+            ProcessSnapshot(pid: 200, ppid: 100, name: "XCBBuildService", path: "/Applications/Xcode.app/XCBBuildService", totalCPUTimeNs: 6_000_000),
+            ProcessSnapshot(pid: 200, ppid: 100, name: "XCBBuildService", path: "/Applications/Xcode.app/XCBBuildService", totalCPUTimeNs: 6_000_000),
+        ]
+
+        let watcher = XcodeGUIWatcher(
+            root: root,
+            config: UserConfig(),
+            processInspector: MockProcessInspector(sequences: [dupSnap1, dupSnap2]),
+            currentPID: 999
+        )
+        let status = await watcher.status(sampleProcessCPU: true)
+        #expect(!status.busy)
+    }
+
     @Test("ProcessRunner.runStreaming maps lines, tees log, and detects stalled child")
     func processRunnerStreamingAndStall() async throws {
         let dir = try makeTempDir("runner")

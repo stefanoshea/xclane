@@ -424,4 +424,49 @@ struct SimulatorPoolTests {
         #expect(lease2.udid == targetUDID)
         lease2.release()
     }
+
+    @Test("prune removes externally deleted simulator clones from registry")
+    func pruneRemovesExternallyDeletedClones() async throws {
+        let (root, mock, pool) = makeFixture(maxClones: 2)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let lease = try await pool.lease(
+            deviceName: "iPhone 18 Pro",
+            platform: "iOS Simulator",
+            waitSeconds: 0
+        )
+        let clonedUDID = lease.udid
+        lease.release()
+
+        // Externally delete the simulator outside xclane
+        try mock.delete(udid: clonedUDID)
+
+        // Even with idleDays: 30, prune should purge dead entries from registry.json
+        let removed = try pool.prune(idleDays: 30)
+        #expect(removed == [clonedUDID])
+        let regData = try Data(contentsOf: URL(fileURLWithPath: pool.registryPath))
+        let regText = String(decoding: regData, as: UTF8.self)
+        #expect(!regText.contains(clonedUDID))
+    }
+
+    @Test("lease with nil deviceName automatically picks newest available iPhone Pro baseline")
+    func leaseNilDevicePicksNewestIPhonePro() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xclane-simpool-auto-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let rt26 = SimctlRuntime(identifier: "com.apple.CoreSimulator.SimRuntime.iOS-26-0", name: "iOS 26.0", version: "26.0", platform: "iOS", isAvailable: true)
+        let rt27 = SimctlRuntime(identifier: "com.apple.CoreSimulator.SimRuntime.iOS-27-0", name: "iOS 27.0", version: "27.0", platform: "iOS", isAvailable: true)
+        let devOldPro = SimctlDevice(udid: "OLD-PRO", name: "iPhone 17 Pro", state: "Shutdown", isAvailable: true, runtimeIdentifier: rt26.identifier)
+        let devNewStd = SimctlDevice(udid: "NEW-STD", name: "iPhone 19", state: "Shutdown", isAvailable: true, runtimeIdentifier: rt27.identifier)
+        let devNewPro = SimctlDevice(udid: "NEW-PRO", name: "iPhone 19 Pro", state: "Shutdown", isAvailable: true, runtimeIdentifier: rt27.identifier)
+
+        let mock = MockSimctlClient(devices: [devOldPro, devNewStd, devNewPro], runtimes: [rt26, rt27])
+        let pool = SimulatorPool(root: root.path, config: SimPoolConfig(autoLease: true, maxClones: 2, idleDays: 7), simctl: mock)
+
+        let lease = try await pool.lease(deviceName: nil, platform: "iOS Simulator", waitSeconds: 0)
+        #expect(mock.clonedCalls.first?.udid == "NEW-PRO")
+        #expect(lease.name == "xclane-iPhone 19 Pro-1")
+        lease.release()
+    }
 }

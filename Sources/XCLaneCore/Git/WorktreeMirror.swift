@@ -214,6 +214,14 @@ public enum WorktreeMirror {
                 files.removeValue(forKey: actualDstName)
             }
 
+            if hasSymlinkParent(relativePath: relPath, under: slotSrc) {
+                throw XCLaneError(
+                    .syncFailed,
+                    "Refusing to write through symlink parent in slot: \(relPath)",
+                    details: ["path": relPath]
+                )
+            }
+
             // Tier 3: dirty / untracked / changed -> compare & clonefile
             if srcStat.isSymlink {
                 let srcTarget = try readSymlinkTarget(at: srcPath)

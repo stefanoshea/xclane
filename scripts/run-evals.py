@@ -363,6 +363,14 @@ def eval_hook_contract(xclane_bin: str, hook_path: Path, sandbox: Path) -> tuple
     if r_wrapped.returncode != 0 or r_wrapped.stdout != "":
         return False, f"Wrapped xclane xcodebuild was blocked: {r_wrapped.stdout!r}"
 
+    # 4b. Chained bypass (`xclane xcodebuild ... && xcodebuild ...`) -> MUST still deny
+    r_chained = invoke({
+        "hookEventName": "PreToolUse", "cwd": str(wt1),
+        "toolCall": {"id": "t4b", "name": "run_command", "args": {"CommandLine": "xclane xcodebuild -scheme Foo build && xcodebuild -scheme Bar build"}},
+    })
+    if r_chained.returncode != 0 or not r_chained.stdout.strip() or json.loads(r_chained.stdout).get("decision") != "deny":
+        return False, f"Chained raw xcodebuild bypass was not denied: {r_chained.stdout!r}"
+
     # 5. Xcode MCP BuildProject PreToolUse + PostToolUse toggles gui-lock safely
     r_pre_mcp = invoke({
         "hookEventName": "PreToolUse", "cwd": str(wt1),
@@ -456,18 +464,21 @@ def eval_multi_client_install(xclane_bin: str, hook_path: Path, sandbox: Path) -
     env["HOME"] = str(fake_home)
     source_dir = hook_path.parent.parent
 
-    # Run install twice to verify idempotency (with --skip-binary so we use xclane_bin / HOME/.local/bin fallback cleanly)
+    # Run install twice to verify idempotency and PATH invocation (bare `xclane`)
     bin_dir = fake_home / ".local" / "bin"
     bin_dir.mkdir(parents=True)
     shutil.copy2(xclane_bin, bin_dir / "xclane")
+    os.chmod(bin_dir / "xclane", 0o755)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
 
-    for _ in range(2):
+    for idx in range(2):
+        cmd_exe = "xclane" if idx == 0 else str(bin_dir / "xclane")
         res = run(
-            [str(bin_dir / "xclane"), "plugin", "install", "--client", "all", "--skip-binary", "--source-dir", str(source_dir), "--json"],
+            [cmd_exe, "plugin", "install", "--client", "all", "--skip-binary", "--source-dir", str(source_dir), "--json"],
             env=env,
         )
         if res.returncode != 0:
-            return False, f"plugin install --client all failed: {res.stderr}\n{res.stdout}"
+            return False, f"plugin install --client all failed ({cmd_exe}): {res.stderr}\n{res.stdout}"
 
     # Verify Antigravity, Claude Code, and Codex files exist
     expected_files = [
@@ -499,6 +510,16 @@ def eval_multi_client_install(xclane_bin: str, hook_path: Path, sandbox: Path) -
     cx_hooks = json.loads((codex_dir / "hooks.json").read_text())
     if len(cx_hooks["hooks"]["PreToolUse"]) != 3:
         return False, f"Expected keep-codex + 2 xclane PreToolUse hooks in Codex hooks.json, got {cx_hooks}"
+
+    # Verify invalid existing JSON fails loudly instead of wiping settings.json
+    malformed = "{ invalid json trailing"
+    (claude_dir / "settings.json").write_text(malformed)
+    bad_res = run(
+        ["xclane", "plugin", "install", "--client", "claude", "--skip-binary", "--source-dir", str(source_dir), "--json"],
+        env=env,
+    )
+    if bad_res.returncode == 0 or (claude_dir / "settings.json").read_text() != malformed:
+        return False, f"Malformed settings.json was overwritten or did not fail: rc={bad_res.returncode}"
 
     return True, "Antigravity, Claude Code, and Codex installed idempotently with existing configs preserved"
 

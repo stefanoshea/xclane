@@ -183,14 +183,32 @@ public enum ProductHandout {
                 ), result.exitCode == 0, fm.fileExists(atPath: targetDsym) {
                     try? fm.createDirectory(atPath: dsymCacheDir, withIntermediateDirectories: true)
                     if !fm.fileExists(atPath: cachedDsym) {
-                        _ = try? cloneItem(from: targetDsym, to: cachedDsym)
+                        let tmpCache = URL(fileURLWithPath: dsymCacheDir)
+                            .appendingPathComponent(".\(primaryUUID).dSYM.tmp.\(getpid()).\(UUID().uuidString.prefix(8))")
+                            .path
+                        if (try? cloneItem(from: targetDsym, to: tmpCache)) != nil {
+                            if Darwin.rename(tmpCache, cachedDsym) != 0 {
+                                try? fm.removeItem(atPath: tmpCache)
+                            }
+                        }
                     }
                 }
             }
 
+            let dsymResourcesDir = URL(fileURLWithPath: targetDsym)
+                .appendingPathComponent("Contents/Resources")
+                .path
+            let plistDir: String
+            if fm.fileExists(atPath: targetDsym) {
+                try? fm.createDirectory(atPath: dsymResourcesDir, withIntermediateDirectories: true)
+                plistDir = dsymResourcesDir
+            } else {
+                plistDir = siblingDir
+            }
+
             var wroteAnyPlist = false
             for uuid in uuids {
-                let plistPath = URL(fileURLWithPath: siblingDir)
+                let plistPath = URL(fileURLWithPath: plistDir)
                     .appendingPathComponent("\(uuid).plist")
                     .path
                 if writeRemappingPlist(

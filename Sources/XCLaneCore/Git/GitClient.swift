@@ -175,7 +175,8 @@ public enum GitClient {
     public static func ensureDetachedWorktree(
         repoWorktree: String,
         slotSrc: String,
-        head: String
+        head: String,
+        cleanUntracked: Bool = false
     ) throws(XCLaneError) {
         let fm = FileManager.default
         let gitMarker = URL(fileURLWithPath: slotSrc).appendingPathComponent(".git").path
@@ -195,9 +196,14 @@ public enum GitClient {
                     cwd: repoWorktree,
                     env: gitEnv()
                 )
-                let currentHead = try? headCommit(in: slotSrc)
-                if currentHead != head {
-                    try resetMixed(in: slotSrc, head: head)
+                if cleanUntracked {
+                    _ = try runGit(["reset", "--hard", "--quiet", head], in: slotSrc)
+                    _ = try runGit(["clean", "-fd", "--quiet"], in: slotSrc)
+                } else {
+                    let currentHead = try? headCommit(in: slotSrc)
+                    if currentHead != head {
+                        try resetMixed(in: slotSrc, head: head)
+                    }
                 }
                 return
             }
@@ -222,6 +228,26 @@ public enum GitClient {
             ["worktree", "lock", "--reason", "xclane warm slot", slotSrc],
             in: repoWorktree
         )
+    }
+
+    public static func unlockWorktree(in repoPath: String, slotSrc: String) {
+        let res = try? ProcessRunner.runSync(
+            executable: "git",
+            arguments: ["worktree", "unlock", slotSrc],
+            cwd: repoPath,
+            env: gitEnv()
+        )
+        if res?.exitCode != 0 {
+            let resolved = URL(fileURLWithPath: slotSrc).resolvingSymlinksInPath().path
+            if resolved != slotSrc {
+                _ = try? ProcessRunner.runSync(
+                    executable: "git",
+                    arguments: ["worktree", "unlock", resolved],
+                    cwd: repoPath,
+                    env: gitEnv()
+                )
+            }
+        }
     }
 
     public static func resetMixed(in repoPath: String, head: String) throws(XCLaneError) {

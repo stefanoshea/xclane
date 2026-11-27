@@ -65,7 +65,7 @@ public final class XCLaneMCPServer: @unchecked Sendable {
 
     public init(
         serverName: String = "xclane",
-        serverVersion: String = "0.1.0",
+        serverVersion: String = "0.1.1",
         env: [String: String] = ProcessInfo.processInfo.environment,
         home: String? = nil,
         defaultCwd: String = FileManager.default.currentDirectoryPath,
@@ -495,8 +495,14 @@ public final class XCLaneMCPServer: @unchecked Sendable {
         }
         if let action = arguments["action"]?.stringValue {
             args.append(action)
-        } else if !args.contains(defaultAction) && !args.contains("test-without-building") && !args.contains("build-for-testing") {
-            args.append(defaultAction)
+        } else {
+            let knownActions: Set<String> = [
+                "build", "test", "test-without-building", "build-for-testing",
+                "archive", "analyze", "install", "clean",
+            ]
+            if !args.contains(where: { knownActions.contains($0) }) {
+                args.append(defaultAction)
+            }
         }
 
         let request = XcodeBuildRunRequest(
@@ -843,6 +849,7 @@ public final class XCLaneMCPServer: @unchecked Sendable {
                     "scheme": prop("string", "Xcode scheme name"),
                     "configuration": prop("string", "Build configuration (e.g. Debug, Release)"),
                     "destination": prop("string", "xcodebuild -destination specifier"),
+                    "action": prop("string", "xcodebuild action (default: build; e.g. archive, analyze, build-for-testing)"),
                     "extraArgs": arrayProp("Additional xcodebuild arguments"),
                     "slot": prop("integer", "Pin to a specific slot number"),
                     "waitSeconds": prop("integer", "Maximum seconds to wait for GUI yield, permit, or slot"),
@@ -874,6 +881,7 @@ public final class XCLaneMCPServer: @unchecked Sendable {
                     "simDevice": prop("string", "Override simulator device name"),
                     "simOS": prop("string", "Override simulator OS version"),
                     "noYield": prop("boolean", "Bypass Xcode GUI yield gate"),
+                    "noCache": prop("boolean", "Disable shared compilation cache"),
                     "background": prop("boolean", "Run asynchronously in the background and return a jobId immediately (poll with xclane_job) to avoid hard MCP tool timeouts"),
                 ]
             ),

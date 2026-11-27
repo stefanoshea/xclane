@@ -247,12 +247,8 @@ def eval_live_product_handout_and_dsym(xclane_bin: str, sandbox: Path) -> tuple[
     marker = out_dir / ".xclane-products"
     apps = list(out_dir.glob("**/BenchApp.app"))
     dsyms = list(out_dir.glob("**/BenchApp.dSYM"))
-    plists = list(out_dir.glob("**/*.plist"))
-    # Filter to UUID-named plists (exclude Info.plist inside .app/.dSYM)
-    uuid_plists = [p for p in plists if ".app" not in p.parts and ".dSYM" not in p.parts]
-
-    if not marker.is_file() or not apps or not dsyms or not uuid_plists:
-        return False, f"Missing handout artifacts: marker={marker.exists()}, apps={apps}, dsyms={dsyms}, uuid_plists={uuid_plists}"
+    if not marker.is_file() or not apps or not dsyms:
+        return False, f"Missing handout artifacts: marker={marker.exists()}, apps={apps}, dsyms={dsyms}"
 
     app_bin = apps[0] / "BenchApp"
     u_app = run_cmd(["xcrun", "dwarfdump", "--uuid", str(app_bin)]).stdout.strip()
@@ -262,10 +258,14 @@ def eval_live_product_handout_and_dsym(xclane_bin: str, sandbox: Path) -> tuple[
     if not app_uuids or set(app_uuids) != set(dsym_uuids):
         return False, f"UUID mismatch between app ({app_uuids}) and dSYM ({dsym_uuids})"
 
-    plist_data = plistlib.loads(uuid_plists[0].read_bytes())
+    resources_plist = dsyms[0] / "Contents" / "Resources" / f"{app_uuids[0]}.plist"
+    if not resources_plist.is_file():
+        return False, f"Expected LLDB remapping plist at {resources_plist}"
+
+    plist_data = plistlib.loads(resources_plist.read_bytes())
     remapping = plist_data.get("DBGSourcePathRemapping", {})
     if not remapping:
-        return False, f"Empty DBGSourcePathRemapping in {uuid_plists[0]}"
+        return False, f"Empty DBGSourcePathRemapping in {resources_plist}"
 
     # Inspect DWARF comp_dir / line table strings for prefix-mapped paths (e.g. /^src)
     dwarf_info = run_cmd(["xcrun", "dwarfdump", "--debug-info", str(dsyms[0])], timeout=60).stdout

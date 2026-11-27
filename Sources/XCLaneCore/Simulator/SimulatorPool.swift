@@ -91,7 +91,7 @@ public struct SimulatorPool: Sendable {
     }
 
     public func lease(
-        deviceName: String,
+        deviceName: String? = nil,
         platform: String = "iOS Simulator",
         osVersion: String? = nil,
         label: String = "xclane",
@@ -263,11 +263,20 @@ public struct SimulatorPool: Sendable {
         let cutoffMs = nowEpochMs - Int64(max(days, 0)) * 86_400_000
 
         return try withRegistryLock { () throws(XCLaneError) -> [String] in
+            let liveUDIDs = try? Set(simctl.listDevices().map(\.udid))
             var registry = loadRegistry()
             var removed: [String] = []
             var kept: [RegistryEntry] = []
 
             for entry in registry.simulators {
+                if let liveUDIDs, !liveUDIDs.contains(entry.udid) {
+                    if !KernelLock.isHeld(lockPath: lockPath(for: entry.udid)) {
+                        try? FileManager.default.removeItem(atPath: ownerPath(for: entry.udid))
+                    }
+                    removed.append(entry.udid)
+                    continue
+                }
+
                 let isIdleEnough = days == 0 || entry.lastUsedEpochMs < cutoffMs
                 guard isIdleEnough else {
                     kept.append(entry)
@@ -428,7 +437,7 @@ public struct SimulatorPool: Sendable {
     }
 
     func resolveBaselineDevice(
-        deviceName: String,
+        deviceName: String?,
         platform: String,
         osVersion: String?
     ) throws(XCLaneError) -> SimctlDevice {
@@ -457,18 +466,43 @@ public struct SimulatorPool: Sendable {
             uniqueKeysWithValues: matchingRuntimes.enumerated().map { ($0.element.identifier, $0.offset) }
         )
 
+        let normalizedRequested = deviceName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let requestedName = (normalizedRequested?.isEmpty == false) ? normalizedRequested : nil
+
         let candidates = devices.filter { dev in
-            !dev.name.hasPrefix("xclane-")
-                && dev.name.localizedCaseInsensitiveCompare(deviceName) == .orderedSame
+            guard !dev.name.hasPrefix("xclane-") else { return false }
+            let matchesName: Bool
+            if let requestedName {
+                matchesName = dev.name.localizedCaseInsensitiveCompare(requestedName) == .orderedSame
+            } else {
+                matchesName = true
+            }
+            return matchesName
                 && (matchingRuntimes.isEmpty
                     ? dev.runtimeIdentifier.localizedCaseInsensitiveContains(targetPlatformPrefix)
                     : runtimeOrder[dev.runtimeIdentifier] != nil)
+        }
+
+        func defaultDeviceTier(_ name: String) -> Int {
+            let lower = name.lowercased()
+            if lower.contains("iphone") && lower.contains("pro") {
+                return 0
+            }
+            if lower.contains("iphone") {
+                return 1
+            }
+            return 2
         }
 
         let sorted = candidates.sorted { lhs, rhs in
             let lRank = runtimeOrder[lhs.runtimeIdentifier] ?? Int.max
             let rRank = runtimeOrder[rhs.runtimeIdentifier] ?? Int.max
             if lRank != rRank { return lRank < rRank }
+            if requestedName == nil {
+                let lTier = defaultDeviceTier(lhs.name)
+                let rTier = defaultDeviceTier(rhs.name)
+                if lTier != rTier { return lTier < rTier }
+            }
             let lShutdown = lhs.state.localizedCaseInsensitiveCompare("Shutdown") == .orderedSame
             let rShutdown = rhs.state.localizedCaseInsensitiveCompare("Shutdown") == .orderedSame
             if lShutdown != rShutdown { return lShutdown }
@@ -479,13 +513,14 @@ public struct SimulatorPool: Sendable {
         }
 
         guard let best = sorted.first else {
+            let label = requestedName.map { "named '\($0)' " } ?? ""
             throw XCLaneError(
                 .simulatorUnavailable,
-                "No available baseline simulator named '\(deviceName)' for \(platform)"
+                "No available baseline simulator \(label)for \(platform)"
                     + (osVersion.map { " (OS \($0))" } ?? ""),
                 hint: "Run `xcrun simctl list devices available` to check installed simulators.",
                 details: [
-                    "deviceName": deviceName,
+                    "deviceName": requestedName ?? "",
                     "platform": platform,
                 ]
             )

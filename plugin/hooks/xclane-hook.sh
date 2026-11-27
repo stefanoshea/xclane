@@ -149,11 +149,18 @@ def main():
         if os.environ.get("XCLANE_DERIVED_DATA"):
             pass_through(protocol, event)
 
-        if re.search(r"(?:^|[;&|(\s])xclane\s+(?:[^\n;&|]*\s+)?xcodebuild\b", cmd):
-            pass_through(protocol, event)
+        # Strip already-wrapped `xclane ... xcodebuild` invocations so chained commands
+        # like `xclane xcodebuild ... && xcodebuild ...` are still caught and denied.
+        remaining_cmd = re.sub(
+            r"(^|[;&|(\n]|\$\()"
+            r"(\s*(?:[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"]*\"|\x27[^\x27]*\x27|\S*)\s+)*)"
+            r"xclane\s+(?:[^\n;&|]*\s+)?xcodebuild\b",
+            r"\1\2__xclane_wrapped__",
+            cmd,
+        )
 
-        if xclane_bin and XCODEBUILD_RE.search(cmd) and in_git_worktree(cwd):
-            rewritten = XCODEBUILD_RE.sub(r"\1\2xclane xcodebuild", cmd)
+        if xclane_bin and XCODEBUILD_RE.search(remaining_cmd) and in_git_worktree(cwd):
+            rewritten = XCODEBUILD_RE.sub(r"\1\2xclane xcodebuild", remaining_cmd).replace("__xclane_wrapped__", "xclane xcodebuild")
             reason = (
                 "Run xcodebuild through xclane for warm build slots, simulator pooling, "
                 "and Xcode GUI coordination (or call xclane_build / xclane_test MCP tools). "

@@ -183,6 +183,10 @@ public enum Housekeeping {
         }
         defer { held.release() }
 
+        if !repo.main.isEmpty, fm.fileExists(atPath: repo.main) {
+            GitClient.unlockWorktree(in: repo.main, slotSrc: paths.src)
+        }
+
         let parent = URL(fileURLWithPath: paths.dir).deletingLastPathComponent()
         let graveyard = parent.appendingPathComponent(".removed-\(slotNumber)-\(UUID().uuidString)").path
 

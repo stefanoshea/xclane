@@ -316,7 +316,12 @@ public struct SlotCoordinator: Sendable {
 
         // 5) Ensure locked detached git worktree, sync files, save state, run PrepareRunner
         Housekeeping.recordRepo(repo)
-        try GitClient.ensureDetachedWorktree(repoWorktree: repo.worktree, slotSrc: slotPaths.src, head: head)
+        try GitClient.ensureDetachedWorktree(
+            repoWorktree: repo.worktree,
+            slotSrc: slotPaths.src,
+            head: head,
+            cleanUntracked: initialState.head == nil
+        )
 
         var state = initialState
         let sameWorktree = (state.source == repo.worktree)
@@ -402,7 +407,7 @@ public struct SlotCoordinator: Sendable {
             if let simReq = rewritten.simulatorRequest {
                 let explicitDestName = simReq.deviceName.isEmpty ? nil : simReq.deviceName
                 let explicitDestOS = (simReq.osVersion?.isEmpty == false) ? simReq.osVersion : nil
-                let deviceName = request.simDevice ?? explicitDestName ?? projectConfig.sim?.deviceName ?? config.simPool.defaultDeviceName ?? "iPhone 18 Pro"
+                let deviceName = request.simDevice ?? explicitDestName ?? projectConfig.sim?.deviceName ?? config.simPool.defaultDeviceName
                 let osVersion = request.simOS ?? explicitDestOS ?? projectConfig.sim?.osVersion
                 let lease = try await pool.lease(
                     deviceName: deviceName,
@@ -421,7 +426,7 @@ public struct SlotCoordinator: Sendable {
                 )
                 onStatus?("Slot \(slotPaths.n): leased simulator \(lease.name) (\(lease.udid))")
             } else if !hasAnyDestination {
-                let deviceName = request.simDevice ?? projectConfig.sim?.deviceName ?? config.simPool.defaultDeviceName ?? "iPhone 18 Pro"
+                let deviceName = request.simDevice ?? projectConfig.sim?.deviceName ?? config.simPool.defaultDeviceName
                 let osVersion = request.simOS ?? projectConfig.sim?.osVersion
                 let lease = try await pool.lease(
                     deviceName: deviceName,
@@ -456,7 +461,7 @@ public struct SlotCoordinator: Sendable {
             let pool = SimulatorPool(root: root, config: config.simPool)
             let explicitDestOS = (simReq.osVersion?.isEmpty == false) ? simReq.osVersion : nil
             let explicitDestName = simReq.deviceName.isEmpty ? nil : simReq.deviceName
-            let deviceName = request.simDevice ?? explicitDestName ?? projectConfig.sim?.deviceName ?? config.simPool.defaultDeviceName ?? "iPhone 18 Pro"
+            let deviceName = request.simDevice ?? explicitDestName ?? projectConfig.sim?.deviceName ?? config.simPool.defaultDeviceName
             let osVersion = request.simOS ?? explicitDestOS ?? (explicitDestName == nil ? projectConfig.sim?.osVersion : nil)
             if let baseline = try? pool.resolveBaselineDevice(
                 deviceName: deviceName,
@@ -639,7 +644,12 @@ public struct SlotCoordinator: Sendable {
 
         // 5) Worktree + mirror + prepare
         Housekeeping.recordRepo(repo)
-        try GitClient.ensureDetachedWorktree(repoWorktree: repo.worktree, slotSrc: slotPaths.src, head: head)
+        try GitClient.ensureDetachedWorktree(
+            repoWorktree: repo.worktree,
+            slotSrc: slotPaths.src,
+            head: head,
+            cleanUntracked: initialState.head == nil
+        )
 
         var state = initialState
         let sameWorktree = (state.source == repo.worktree)
@@ -735,7 +745,7 @@ public struct SlotCoordinator: Sendable {
             let slotsBytes = slots.compactMap(\.sizeBytes).reduce(0, +)
             let cacheBytes = repo.flatMap { directorySizeBytes(at: $0.cacheDir) } ?? 0
             let logsBytes = repo.flatMap { directorySizeBytes(at: $0.logsDir) } ?? 0
-            let devicesRoot = URL(fileURLWithPath: NSHomeDirectory())
+            let devicesRoot = URL(fileURLWithPath: XCLaneLayout.effectiveHome())
                 .appendingPathComponent("Library/Developer/CoreSimulator/Devices")
             let simsBytes = sims.reduce(Int64(0)) { acc, sim in
                 let simDir = devicesRoot.appendingPathComponent(sim.udid).path

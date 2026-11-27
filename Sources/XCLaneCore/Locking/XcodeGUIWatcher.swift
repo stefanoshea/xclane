@@ -391,7 +391,7 @@ public struct XcodeGUIWatcher: Sendable {
 
         // (c) Process tree inspection: Xcode-owned build tools or active XCBBuildService
         let firstSnapshot = processInspector.listProcesses()
-        let byPID = Dictionary(uniqueKeysWithValues: firstSnapshot.map { ($0.pid, $0) })
+        let byPID = Dictionary(firstSnapshot.map { ($0.pid, $0) }, uniquingKeysWith: { _, latest in latest })
 
         func isDescendantOf(_ pid: Int32, matching predicate: (ProcessSnapshot) -> Bool) -> Bool {
             var cursor = byPID[pid]?.ppid ?? 0
@@ -451,7 +451,7 @@ public struct XcodeGUIWatcher: Sendable {
                 1.0
             )
             let secondSnapshot = processInspector.listProcesses()
-            let secondByPID = Dictionary(uniqueKeysWithValues: secondSnapshot.map { ($0.pid, $0) })
+            let secondByPID = Dictionary(secondSnapshot.map { ($0.pid, $0) }, uniquingKeysWith: { _, latest in latest })
 
             var totalDeltaNs: UInt64 = 0
             for service in xcodeBuildServices {

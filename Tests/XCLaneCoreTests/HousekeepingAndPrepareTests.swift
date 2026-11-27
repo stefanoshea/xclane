@@ -257,4 +257,38 @@ struct HousekeepingAndPrepareTests {
         let lines = try String(contentsOf: countFile, encoding: .utf8).split(whereSeparator: \.isNewline).count
         #expect(lines == 2)
     }
+
+    @Test("removeSlotAtomically unlocks locked git worktree and leaves git worktree list clean")
+    func atomicRemovalUnlocksGitWorktree() throws {
+        let root = try makeTempDir("unlock-worktree")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let mainRepo = root.appendingPathComponent("main-repo").path
+        try FileManager.default.createDirectory(atPath: mainRepo, withIntermediateDirectories: true)
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["init"], cwd: mainRepo)
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["config", "user.email", "ci@example.com"], cwd: mainRepo)
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["config", "user.name", "CI"], cwd: mainRepo)
+        try Data("hello\n".utf8).write(to: URL(fileURLWithPath: mainRepo).appendingPathComponent("README.md"))
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["add", "."], cwd: mainRepo)
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["commit", "-m", "init"], cwd: mainRepo)
+
+        let head = try GitClient.headCommit(in: mainRepo)
+        let repo = RepoIdentity(
+            worktree: mainRepo,
+            main: mainRepo,
+            dir: XCLaneLayout.repoDir(root: root.appendingPathComponent("xclane-root").path, main: mainRepo)
+        )
+        let slot1 = repo.slotPaths(1)
+        try GitClient.ensureDetachedWorktree(repoWorktree: mainRepo, slotSrc: slot1.src, head: head)
+
+        let beforeList = try ProcessRunner.runSync(executable: "git", arguments: ["worktree", "list", "--porcelain"], cwd: mainRepo).stdout
+        #expect(beforeList.contains(slot1.src))
+        #expect(beforeList.contains("locked"))
+
+        #expect(try Housekeeping.removeSlotAtomically(repo: repo, slotNumber: 1))
+        #expect(!FileManager.default.fileExists(atPath: slot1.dir))
+
+        let afterList = try ProcessRunner.runSync(executable: "git", arguments: ["worktree", "list", "--porcelain"], cwd: mainRepo).stdout
+        #expect(!afterList.contains(slot1.src))
+    }
 }

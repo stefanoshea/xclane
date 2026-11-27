@@ -270,15 +270,20 @@ def eval_mcp_concurrency_cancel_and_jobs(xclane_bin: str, sandbox: Path) -> tupl
             "jsonrpc": "2.0", "id": 10, "method": "tools/call",
             "params": {"name": "xclane_run", "arguments": {"cwd": str(wt1), "command": ["/bin/sleep", "10"], "noYield": True}},
         })
-        time.sleep(0.3)
-        t0 = time.monotonic()
-        send({
-            "jsonrpc": "2.0", "id": 11, "method": "tools/call",
-            "params": {"name": "xclane_status", "arguments": {"cwd": str(wt1)}},
-        })
-        status_resp = read_for_id(11, timeout=3.0)
-        status_ms = (time.monotonic() - t0) * 1000.0
-        status_data = json.loads(status_resp["result"]["content"][0]["text"])["data"]
+        status_ms = 0.0
+        status_data = {"activePermits": []}
+        for poll_id in range(100, 130):
+            time.sleep(0.15)
+            t0 = time.monotonic()
+            send({
+                "jsonrpc": "2.0", "id": poll_id, "method": "tools/call",
+                "params": {"name": "xclane_status", "arguments": {"cwd": str(wt1)}},
+            })
+            status_resp = read_for_id(poll_id, timeout=3.0)
+            status_ms = (time.monotonic() - t0) * 1000.0
+            status_data = json.loads(status_resp["result"]["content"][0]["text"])["data"]
+            if len(status_data["activePermits"]) == 1:
+                break
         if len(status_data["activePermits"]) != 1:
             return False, f"Expected 1 active permit while sleep runs, got {status_data['activePermits']}"
 

@@ -133,7 +133,6 @@ jobs:
             version "${VERSION}"
             license "MIT"
 
-            depends_on :macos
             depends_on macos: :sequoia
 
             on_arm do

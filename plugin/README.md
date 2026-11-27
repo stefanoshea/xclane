@@ -13,6 +13,15 @@ Agent integration bundle for [`xclane`](../README.md) (**Antigravity, Claude Cod
 
 ## Installation
 
+Via Homebrew (recommended):
+
+```sh
+brew install stefanoshea/tap/xclane
+xclane plugin install --client all   # or antigravity | claude | codex
+```
+
+Or build from source:
+
 ```sh
 swift build -c release
 .build/release/xclane plugin install --client all   # or antigravity | claude | codex

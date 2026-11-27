@@ -1,0 +1,175 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build and release (defaults to ref_name)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag and verify version match
+        id: meta
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          CLI_VER="$(sed -n 's/.*versionString = "\([^"]*\)".*/\1/p' Sources/xclane/CLIParser.swift)"
+          if [ "$CLI_VER" != "$VERSION" ]; then
+            echo "Version mismatch: tag=$TAG CLIParser=$CLI_VER" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Verify embedded plugin assets are in sync
+        run: python3 scripts/sync-embedded-plugin.py --check
+
+      - name: Run Swift unit & integration tests
+        run: swift test
+
+      - name: Build release binary
+        run: swift build -c release
+
+      - name: Run end-to-end evals
+        run: python3 scripts/run-evals.py --bin .build/release/xclane
+
+      - name: Package macOS arm64 tarball & checksum
+        id: pkg
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          TARBALL="xclane-${TAG}-macos-arm64.tar.gz"
+          STAGE="$(mktemp -d)"
+          DIST="$(mktemp -d)"
+          cp .build/release/xclane "$STAGE/xclane"
+          chmod 755 "$STAGE/xclane"
+          cp -R plugin "$STAGE/plugin"
+          find "$STAGE/plugin" -name '.DS_Store' -delete
+          tar -czf "$DIST/$TARBALL" -C "$STAGE" xclane plugin
+          (cd "$DIST" && shasum -a 256 "$TARBALL" > "${TARBALL}.sha256")
+          ARM64_SHA="$(awk '{print $1}' "$DIST/${TARBALL}.sha256")"
+          echo "dist=$DIST" >> "$GITHUB_OUTPUT"
+          echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
+          echo "arm64_sha=$ARM64_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke test standalone extracted binary (embedded plugin)
+        run: |
+          SMOKE="$(mktemp -d)"
+          FAKE_HOME="$(mktemp -d)"
+          tar -xzf "${{ steps.pkg.outputs.dist }}/${{ steps.pkg.outputs.tarball }}" -C "$SMOKE"
+          ALONE="$(mktemp -d)"
+          cp "$SMOKE/xclane" "$ALONE/xclane"
+          chmod 755 "$ALONE/xclane"
+          "$ALONE/xclane" --version
+          OUT="$(cd "$ALONE" && HOME="$FAKE_HOME" "$ALONE/xclane" plugin install --client all --skip-binary --json)"
+          echo "$OUT"
+          python3 -c 'import json, sys; d = json.loads(sys.argv[1]); assert d["ok"] and d["data"]["pluginSource"] == "embedded", d' "$OUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          DIST="${{ steps.pkg.outputs.dist }}"
+          TARBALL="${{ steps.pkg.outputs.tarball }}"
+          NOTES="$DIST/notes.md"
+          cat <<EOF | sed 's/^          //' > "$NOTES"
+          ## Install
+
+          **Homebrew (recommended):**
+          \`\`\`sh
+          brew install stefanoshea/tap/xclane
+          xclane plugin install --client all
+          \`\`\`
+
+          **One-line installer (macOS Apple Silicon):**
+          \`\`\`sh
+          curl -fsSL https://raw.githubusercontent.com/stefanoshea/xclane/main/scripts/install.sh | sh -s -- --client all
+          \`\`\`
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DIST/$TARBALL" "$DIST/${TARBALL}.sha256" --clobber
+            gh release edit "$TAG" --notes-file "$NOTES" --latest
+          else
+            gh release create "$TAG" "$DIST/$TARBALL" "$DIST/${TARBALL}.sha256" \
+              --title "xclane $TAG" \
+              --notes-file "$NOTES" \
+              --latest
+          fi
+
+      - name: Update Homebrew tap formula (optional)
+        if: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          VERSION="${{ steps.meta.outputs.version }}"
+          ARM64_SHA="${{ steps.pkg.outputs.arm64_sha }}"
+          SRC_SHA="$(curl -fsSL "https://github.com/stefanoshea/xclane/archive/refs/tags/${TAG}.tar.gz" | shasum -a 256 | awk '{print $1}')"
+          TAP_DIR="$(mktemp -d)"
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/stefanoshea/homebrew-tap.git" "$TAP_DIR"
+          mkdir -p "$TAP_DIR/Formula"
+          cat <<EOF | sed 's/^          //' > "$TAP_DIR/Formula/xclane.rb"
+          class Xclane < Formula
+            desc "Native Swift Xcode build coordinator with warm slots and simulator pooling"
+            homepage "https://github.com/stefanoshea/xclane"
+            version "${VERSION}"
+            license "MIT"
+
+            depends_on :macos
+            depends_on macos: :sequoia
+
+            on_arm do
+              url "https://github.com/stefanoshea/xclane/releases/download/v#{version}/xclane-v#{version}-macos-arm64.tar.gz"
+              sha256 "${ARM64_SHA}"
+            end
+
+            on_intel do
+              url "https://github.com/stefanoshea/xclane/archive/refs/tags/v#{version}.tar.gz"
+              sha256 "${SRC_SHA}"
+            end
+
+            def install
+              if Hardware::CPU.intel?
+                system "swift", "build", "--disable-sandbox", "-c", "release"
+                bin.install ".build/release/xclane"
+              else
+                bin.install "xclane"
+              end
+              pkgshare.install "plugin" if File.directory?("plugin")
+            end
+
+            def caveats
+              <<~EOS
+                To configure MCP servers, skills, rules, and hooks for Antigravity, Claude Code, and Codex:
+                  xclane plugin install --client all
+              EOS
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/xclane --version")
+            end
+          end
+          EOF
+          cd "$TAP_DIR"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/xclane.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "xclane ${VERSION}"
+            git push
+          fi

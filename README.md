@@ -30,28 +30,47 @@ Measured across 2 git worktrees (`wt-1` and `wt-2` with 1 edited leaf file) on t
 | `BenchApp` 63-file cold Slot 2 **with shared CAS** vs **without CAS** | **4.25s** vs **8.53s** | **64 / 74 cacheable tasks (86% CAS hit rate)** (**2.01x faster**) |
 | 2 parallel worktree `WorkApp` `.xcworkspace` `-testPlan` test runs | **69.35s** wall clock | Distinct slots `3` & `2` + distinct `xclane-*` simulator clones; `2/2` tests passed in each |
 
-## Build & Install
+## Install
 
-**Requirements:** macOS 15+, Swift 6 (`swift-tools-version: 6.0`), Xcode, and a git repository.
+**Requirements:** macOS 15+, Xcode, and a git repository (building from source also requires Swift 6 / `swift-tools-version: 6.0`).
+
+### Homebrew (recommended)
 
 ```sh
+brew install stefanoshea/tap/xclane
+xclane plugin install --client all
+```
+
+### Quick install script (prebuilt Apple Silicon binary)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/stefanoshea/xclane/main/scripts/install.sh | sh
+xclane plugin install --client all
+```
+
+Or run both in one command: `curl -fsSL https://raw.githubusercontent.com/stefanoshea/xclane/main/scripts/install.sh | sh -s -- --client all` (make sure `~/.local/bin` is on your `PATH`).
+
+### Build from source
+
+```sh
+git clone https://github.com/stefanoshea/xclane.git
+cd xclane
 swift build -c release
 .build/release/xclane plugin install --client all
 ```
 
-`--client` accepts `antigravity` (default), `claude`, `codex`, or `all`. It installs `~/.local/bin/xclane`, registers the MCP server/skills/rules, and installs `PreToolUse`/`PostToolUse` hooks (which intercept raw `xcodebuild` commands to route through `xclane` and automatically acquire/release `xclane gui-lock` around native Xcode MCP build/test calls):
+### Client integrations
+
+`--client` accepts `antigravity` (default), `claude`, `codex`, or `all`. The binary embeds the plugin bundle so `xclane plugin install` works standalone without a local checkout. For source/script installs, it installs `~/.local/bin/xclane` (Homebrew installs keep `/opt/homebrew/bin/xclane` authoritative), registers the MCP server/skills/rules, and installs `PreToolUse`/`PostToolUse` hooks (which intercept raw `xcodebuild` commands to route through `xclane` and automatically acquire/release `xclane gui-lock` around native Xcode MCP build/test calls):
 - **Antigravity**: `~/.gemini/config/plugins/xclane` (MCP server, skill, rules, lifecycle hooks)
 - **Claude Code**: `~/.claude.json` (`mcpServers.xclane`), `~/.claude/skills/xclane/SKILL.md`, and `~/.claude/settings.json` (`PreToolUse`/`PostToolUse` hooks)
 - **OpenAI Codex**: `~/.codex/config.toml` (`[mcp_servers.xclane]`), `~/.codex/skills/xclane/SKILL.md`, and `~/.codex/hooks.json`
 
-Or copy the binary and register the MCP server manually (for Antigravity, use `plugin install --client antigravity`):
+Or register the MCP server manually (for Antigravity, use `xclane plugin install --client antigravity`):
 ```sh
-install -m 755 .build/release/xclane ~/.local/bin/xclane
-claude mcp add -s user xclane -- ~/.local/bin/xclane mcp
-codex mcp add xclane -- ~/.local/bin/xclane mcp
+claude mcp add -s user xclane -- xclane mcp
+codex mcp add xclane -- xclane mcp
 ```
-
-Make sure `~/.local/bin` is on your `PATH`.
 
 ## Quick Start
 

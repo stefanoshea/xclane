@@ -375,6 +375,12 @@ struct XCLaneCLI {
         }
     }
 
+    private struct PluginSource {
+        let path: String
+        let label: String
+        let tempDirToCleanup: String?
+    }
+
     private static func installPlugin(
         sourceDir: String?,
         binaryDir: String?,
@@ -386,13 +392,20 @@ struct XCLaneCLI {
         env: [String: String]
     ) throws(XCLaneError) -> Int32 {
         let fm = FileManager.default
-        let resolvedSource = try resolvePluginSourceDir(override: sourceDir, home: home, env: env)
+        let pluginSource = try resolvePluginSource(override: sourceDir, home: home, env: env)
+        defer {
+            if let tempDir = pluginSource.tempDirToCleanup {
+                try? fm.removeItem(atPath: tempDir)
+            }
+        }
+
+        let currentExe = resolveCurrentExecutablePath(env: env)
+        let homebrewBin = homebrewStableExecutablePath(currentExe: currentExe, fileManager: fm)
 
         var installedBinaryPath: String?
-        if !skipBinary {
+        if !skipBinary && !(binaryDir == nil && homebrewBin != nil) {
             let binDir = binaryDir.map { XCLaneLayout.expandTilde($0, home: home) }
                 ?? URL(fileURLWithPath: home).appendingPathComponent(".local/bin").path
-            let currentExe = resolveCurrentExecutablePath(env: env)
             let destBin = URL(fileURLWithPath: binDir).appendingPathComponent("xclane").path
             do {
                 try fm.createDirectory(atPath: binDir, withIntermediateDirectories: true)
@@ -415,8 +428,10 @@ struct XCLaneCLI {
 
         let defaultLocalBin = URL(fileURLWithPath: home).appendingPathComponent(".local/bin/xclane").path
         let mcpCommand = installedBinaryPath
-            ?? (fm.isExecutableFile(atPath: defaultLocalBin) ? defaultLocalBin : nil)
+            ?? homebrewBin
             ?? ProcessRunner.resolveExecutable("xclane", env: env)
+            ?? (fm.isExecutableFile(atPath: defaultLocalBin) ? defaultLocalBin : nil)
+            ?? (fm.isExecutableFile(atPath: currentExe) ? currentExe : nil)
             ?? "xclane"
 
         let targets: [PluginClient] = (client == .all) ? [.antigravity, .claude, .codex] : [client]
@@ -426,7 +441,7 @@ struct XCLaneCLI {
             switch target {
             case .antigravity:
                 let dest = try installAntigravityPlugin(
-                    sourceDir: resolvedSource,
+                    sourceDir: pluginSource.path,
                     pluginDir: pluginDir,
                     mcpCommand: mcpCommand,
                     home: home
@@ -434,14 +449,14 @@ struct XCLaneCLI {
                 installedDestinations["antigravity"] = dest
             case .claude:
                 let dest = try installClaudeCodeIntegration(
-                    sourceDir: resolvedSource,
+                    sourceDir: pluginSource.path,
                     mcpCommand: mcpCommand,
                     home: home
                 )
                 installedDestinations["claude"] = dest
             case .codex:
                 let dest = try installCodexIntegration(
-                    sourceDir: resolvedSource,
+                    sourceDir: pluginSource.path,
                     mcpCommand: mcpCommand,
                     home: home
                 )
@@ -460,7 +475,7 @@ struct XCLaneCLI {
         }
         let result = InstallResult(
             client: client.rawValue,
-            pluginSource: resolvedSource,
+            pluginSource: pluginSource.label,
             pluginDestination: installedDestinations["antigravity"] ?? installedDestinations.values.first,
             destinations: installedDestinations,
             binaryPath: installedBinaryPath
@@ -772,13 +787,23 @@ struct XCLaneCLI {
         return URL(fileURLWithPath: resolved).resolvingSymlinksInPath().path
     }
 
-    private static func resolvePluginSourceDir(override: String?, home: String, env: [String: String]) throws(XCLaneError) -> String {
+    private static func homebrewStableExecutablePath(currentExe: String, fileManager fm: FileManager) -> String? {
+        if currentExe.hasPrefix("/opt/homebrew/Cellar/xclane/") && fm.isExecutableFile(atPath: "/opt/homebrew/bin/xclane") {
+            return "/opt/homebrew/bin/xclane"
+        }
+        if currentExe.hasPrefix("/usr/local/Cellar/xclane/") && fm.isExecutableFile(atPath: "/usr/local/bin/xclane") {
+            return "/usr/local/bin/xclane"
+        }
+        return nil
+    }
+
+    private static func resolvePluginSource(override: String?, home: String, env: [String: String]) throws(XCLaneError) -> PluginSource {
         let fm = FileManager.default
         if let override {
             let expanded = XCLaneLayout.expandTilde(override, home: home)
             let manifest = URL(fileURLWithPath: expanded).appendingPathComponent("plugin.json").path
             if fm.fileExists(atPath: manifest) {
-                return expanded
+                return PluginSource(path: expanded, label: expanded, tempDirToCleanup: nil)
             }
             throw XCLaneError(.usageError, "No plugin.json found in --source-dir: \(expanded)")
         }
@@ -790,6 +815,7 @@ struct XCLaneCLI {
         let candidates = [
             cwdURL.appendingPathComponent("plugin").path,
             exeDir.appendingPathComponent("plugin").path,
+            exeDir.deletingLastPathComponent().appendingPathComponent("share/xclane/plugin").path,
             exeDir.deletingLastPathComponent().appendingPathComponent("plugin").path,
             exeDir.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("plugin").path,
             exeDir.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("plugin").path,
@@ -797,13 +823,20 @@ struct XCLaneCLI {
         for candidate in candidates {
             let manifest = URL(fileURLWithPath: candidate).appendingPathComponent("plugin.json").path
             if fm.fileExists(atPath: manifest) {
-                return candidate
+                return PluginSource(path: candidate, label: candidate, tempDirToCleanup: nil)
             }
         }
-        throw XCLaneError(
-            .usageError,
-            "Could not locate xclane plugin/ directory; pass `--source-dir <path-to-plugin>`"
-        )
+
+        let tempDir = fm.temporaryDirectory
+            .appendingPathComponent("xclane-embedded-plugin-\(UUID().uuidString)")
+            .path
+        do {
+            try EmbeddedPluginAssets.materialize(to: tempDir)
+            return PluginSource(path: tempDir, label: "embedded", tempDirToCleanup: tempDir)
+        } catch {
+            try? fm.removeItem(atPath: tempDir)
+            throw error
+        }
     }
 
     private static func resolveDir(_ override: String?, against cwd: String) -> String {

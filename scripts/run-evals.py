@@ -543,7 +543,70 @@ def eval_multi_client_install(xclane_bin: str, hook_path: Path, sandbox: Path) -
     if bad_res.returncode == 0 or (claude_dir / "settings.json").read_text() != malformed:
         return False, f"Malformed settings.json was overwritten or did not fail: rc={bad_res.returncode}"
 
-    return True, "Antigravity, Claude Code, and Codex installed idempotently with existing configs preserved"
+    # Verify embedded plugin assets match plugin/ byte-for-byte
+    repo_root = source_dir.parent
+    sync_script = repo_root / "scripts" / "sync-embedded-plugin.py"
+    if sync_script.is_file():
+        sync_res = run(
+            [
+                sys.executable,
+                str(sync_script),
+                "--check",
+                "--plugin-dir",
+                str(source_dir),
+                "--output",
+                str(repo_root / "Sources" / "xclane" / "EmbeddedPluginAssets.swift"),
+            ],
+            cwd=str(repo_root),
+            env=env,
+        )
+        if sync_res.returncode != 0:
+            return False, f"Embedded plugin sync check failed: {sync_res.stderr}\n{sync_res.stdout}"
+
+    # Verify standalone binary installs from embedded assets with no plugin/ directory nearby
+    with tempfile.TemporaryDirectory(prefix="xclane-standalone-") as iso_tmp:
+        iso_dir = Path(iso_tmp)
+        iso_bin_dir = iso_dir / "bin"
+        iso_bin_dir.mkdir(parents=True)
+        iso_bin = iso_bin_dir / "xclane"
+        shutil.copy2(xclane_bin, iso_bin)
+        os.chmod(iso_bin, 0o755)
+        iso_home = iso_dir / "home"
+        iso_home.mkdir()
+        iso_env = make_sandbox_env(iso_dir / "sandbox")
+        iso_env["HOME"] = str(iso_home)
+        iso_env["PATH"] = f"{iso_bin_dir}:{os.environ.get('PATH', '')}"
+
+        standalone_res = run(
+            [str(iso_bin), "plugin", "install", "--client", "all", "--skip-binary", "--json"],
+            cwd=str(iso_dir),
+            env=iso_env,
+        )
+        if standalone_res.returncode != 0:
+            return False, f"Standalone embedded plugin install failed: {standalone_res.stderr}\n{standalone_res.stdout}"
+        standalone_payload = json.loads(standalone_res.stdout)
+        if standalone_payload.get("data", {}).get("pluginSource") != "embedded":
+            return False, f"Expected embedded pluginSource for standalone binary, got {standalone_payload}"
+
+        standalone_files = [
+            iso_home / ".gemini/config/plugins/xclane/mcp_config.json",
+            iso_home / ".claude/skills/xclane/SKILL.md",
+            iso_home / ".claude/hooks/xclane-hook.sh",
+            iso_home / ".codex/skills/xclane/SKILL.md",
+            iso_home / ".codex/hooks/xclane-hook.sh",
+        ]
+        for p in standalone_files:
+            if not p.is_file():
+                return False, f"Missing standalone embedded client file: {p}"
+        for hook_file in (
+            iso_home / ".gemini/config/plugins/xclane/hooks/xclane-hook.sh",
+            iso_home / ".claude/hooks/xclane-hook.sh",
+            iso_home / ".codex/hooks/xclane-hook.sh",
+        ):
+            if not os.access(hook_file, os.X_OK):
+                return False, f"Standalone hook is not executable: {hook_file}"
+
+    return True, "Antigravity, Claude Code, Codex, and standalone embedded plugin install verified idempotently"
 
 
 def eval_security_invariants(xclane_bin: str, sandbox: Path) -> tuple[bool, str]:

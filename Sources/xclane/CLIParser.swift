@@ -119,6 +119,13 @@ public enum PluginSubcommand: Sendable, Equatable {
         skipBinary: Bool,
         json: Bool
     )
+    case uninstall(
+        binaryDir: String?,
+        pluginDir: String?,
+        client: PluginClient,
+        removeBinary: Bool,
+        json: Bool
+    )
 }
 
 public enum CLICommand: Sendable, Equatable {
@@ -137,7 +144,7 @@ public enum CLICommand: Sendable, Equatable {
 }
 
 public enum CLIParser {
-    public static let versionString = "0.2.3"
+    public static let versionString = "0.2.4"
 
     public static func parse(_ argv: [String]) throws(XCLaneError) -> CLICommand {
         let args = Array(argv.dropFirst())
@@ -586,7 +593,7 @@ public enum CLIParser {
 
     private static func parsePlugin(_ args: [String]) throws(XCLaneError) -> PluginSubcommand {
         guard let sub = args.first else {
-            throw XCLaneError(.usageError, "`plugin` requires a subcommand (install)")
+            throw XCLaneError(.usageError, "`plugin` requires a subcommand (install or uninstall)")
         }
         let rest = Array(args.dropFirst())
         switch sub {
@@ -633,8 +640,47 @@ public enum CLIParser {
                 skipBinary: skipBinary,
                 json: json
             )
+        case "uninstall":
+            var binaryDir: String?
+            var pluginDir: String?
+            var client: PluginClient = .antigravity
+            var removeBinary = false
+            var json = false
+            var i = 0
+            while i < rest.count {
+                let arg = rest[i]
+                switch arg {
+                case "--binary-dir":
+                    binaryDir = try parseStringValue(args: rest, index: &i, flag: "--binary-dir")
+                case "--plugin-dir":
+                    pluginDir = try parseStringValue(args: rest, index: &i, flag: "--plugin-dir")
+                case "--client":
+                    let raw = try parseStringValue(args: rest, index: &i, flag: "--client")
+                    guard let parsed = PluginClient(rawValue: raw.lowercased()) else {
+                        throw XCLaneError(
+                            .usageError,
+                            "Unknown client '\(raw)' (expected antigravity, claude, codex, or all)"
+                        )
+                    }
+                    client = parsed
+                case "--remove-binary":
+                    removeBinary = true
+                case "--json":
+                    json = true
+                default:
+                    throw XCLaneError(.usageError, "Unknown option for `plugin uninstall`: \(arg)")
+                }
+                i += 1
+            }
+            return .uninstall(
+                binaryDir: binaryDir,
+                pluginDir: pluginDir,
+                client: client,
+                removeBinary: removeBinary,
+                json: json
+            )
         default:
-            throw XCLaneError(.usageError, "Unknown plugin subcommand: \(sub)", hint: "Use `xclane plugin install`.")
+            throw XCLaneError(.usageError, "Unknown plugin subcommand: \(sub)", hint: "Use `xclane plugin install` or `xclane plugin uninstall`.")
         }
     }
 
@@ -763,15 +809,23 @@ public enum CLIParser {
             """
         case "plugin":
             return """
-            Usage: xclane plugin install [options]
+            Usage: xclane plugin <subcommand> [options]
 
-            Options:
-              --client <target>       antigravity (default), claude, codex, or all
-              --source-dir <dir>      Plugin source directory
-              --binary-dir <dir>      Destination for xclane binary (default: ~/.local/bin)
-              --plugin-dir <dir>      Destination for Antigravity plugin files (default: ~/.gemini/config/plugins/xclane)
-              --skip-binary           Install client integrations only
-              --json                  Output structured JSON envelope
+            Subcommands:
+              install [options]
+                --client <target>       antigravity (default), claude, codex, or all
+                --source-dir <dir>      Plugin source directory
+                --binary-dir <dir>      Destination for xclane binary (default: ~/.local/bin)
+                --plugin-dir <dir>      Destination for Antigravity plugin files (default: ~/.gemini/config/plugins/xclane)
+                --skip-binary           Install client integrations only
+                --json                  Output structured JSON envelope
+
+              uninstall [options]
+                --client <target>       antigravity (default), claude, codex, or all
+                --binary-dir <dir>      Location of binary when --remove-binary is set (default: ~/.local/bin)
+                --plugin-dir <dir>      Antigravity plugin directory to remove (default: ~/.gemini/config/plugins/xclane)
+                --remove-binary         Also remove ~/.local/bin/xclane (Homebrew installs use `brew uninstall`)
+                --json                  Output structured JSON envelope
             """
         default:
             return """
@@ -787,7 +841,7 @@ public enum CLIParser {
               xclane gui-lock acquire|release|status
               xclane doctor [--json] [--env]
               xclane commands [--json]
-              xclane plugin install [--client antigravity|claude|codex|all] [--source-dir <dir>]
+              xclane plugin install|uninstall [--client antigravity|claude|codex|all]
               xclane --version
               xclane --help
             """

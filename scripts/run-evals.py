@@ -85,6 +85,8 @@ def eval_cli_surface(xclane_bin: str, sandbox: Path) -> tuple[bool, str]:
         res = run([xclane_bin] + args, env=env)
         if res.returncode != 0 or not res.stdout.strip():
             return False, f"Command {args} failed (exit={res.returncode}): {res.stderr}"
+        if args == ["plugin", "--help"] and "uninstall" not in res.stdout:
+            return False, f"plugin --help missing uninstall subcommand: {res.stdout}"
 
     cmds_res = run([xclane_bin, "commands", "--json"], env=env)
     if cmds_res.returncode != 0:
@@ -533,7 +535,8 @@ def eval_multi_client_install(xclane_bin: str, hook_path: Path, sandbox: Path) -
     if len(cx_hooks["hooks"]["PreToolUse"]) != 3:
         return False, f"Expected keep-codex + 2 xclane PreToolUse hooks in Codex hooks.json, got {cx_hooks}"
 
-    # Verify invalid existing JSON fails loudly instead of wiping settings.json
+    # Verify uninstall removes all client integrations and bin cleanly without clobbering existing config
+    backup_settings = (claude_dir / "settings.json").read_text()
     malformed = "{ invalid json trailing"
     (claude_dir / "settings.json").write_text(malformed)
     bad_res = run(
@@ -542,6 +545,48 @@ def eval_multi_client_install(xclane_bin: str, hook_path: Path, sandbox: Path) -
     )
     if bad_res.returncode == 0 or (claude_dir / "settings.json").read_text() != malformed:
         return False, f"Malformed settings.json was overwritten or did not fail: rc={bad_res.returncode}"
+    (claude_dir / "settings.json").write_text(backup_settings)
+
+    uninst_res = run(
+        [str(bin_dir / "xclane"), "plugin", "uninstall", "--client", "all", "--remove-binary", "--json"],
+        env=env,
+    )
+    if uninst_res.returncode != 0:
+        return False, f"plugin uninstall --client all failed: {uninst_res.stderr}\n{uninst_res.stdout}"
+    uninst_data = json.loads(uninst_res.stdout).get("data", {})
+    if uninst_data.get("removedBinaryPath") != str(bin_dir / "xclane"):
+        return False, f"Expected removedBinaryPath={bin_dir / 'xclane'}, got {uninst_data}"
+    if (bin_dir / "xclane").exists():
+        return False, "Expected binary to be removed by --remove-binary"
+    for removed_path in [
+        fake_home / ".gemini/config/plugins/xclane",
+        claude_dir / "skills/xclane/SKILL.md",
+        claude_dir / "hooks/xclane-hook.sh",
+        codex_dir / "skills/xclane/SKILL.md",
+        codex_dir / "hooks/xclane-hook.sh",
+    ]:
+        if removed_path.exists():
+            return False, f"Expected uninstall to remove {removed_path}"
+
+    c_settings_after = json.loads((claude_dir / "settings.json").read_text())
+    if c_settings_after.get("theme") != "dark" or not c_settings_after.get("hooks", {}).get("SessionStart"):
+        return False, f"Uninstall clobbered Claude settings.json: {c_settings_after}"
+    if "PreToolUse" in c_settings_after["hooks"] or "PostToolUse" in c_settings_after["hooks"]:
+        return False, f"Uninstall left xclane hooks in Claude settings.json: {c_settings_after}"
+    c_json_after = json.loads((fake_home / ".claude.json").read_text())
+    if c_json_after.get("numStartups") != 5 or "other" not in c_json_after.get("mcpServers", {}) or "xclane" in c_json_after.get("mcpServers", {}):
+        return False, f"Uninstall corrupted .claude.json: {c_json_after}"
+    toml_after = (codex_dir / "config.toml").read_text()
+    if "[mcp_servers.xclane]" in toml_after or "[mcp_servers.other]" not in toml_after or 'model = "gpt-5"' not in toml_after:
+        return False, f"Uninstall corrupted Codex config.toml:\n{toml_after}"
+    cx_hooks_after = json.loads((codex_dir / "hooks.json").read_text())
+    if len(cx_hooks_after["hooks"]["PreToolUse"]) != 1 or "PostToolUse" in cx_hooks_after["hooks"]:
+        return False, f"Uninstall corrupted Codex hooks.json: {cx_hooks_after}"
+
+    # Verify uninstall is idempotent
+    idem_res = run([xclane_bin, "plugin", "uninstall", "--client", "all", "--json"], env=env)
+    if idem_res.returncode != 0 or json.loads(idem_res.stdout).get("data", {}).get("removedDestinations") != {}:
+        return False, f"Second uninstall was not cleanly idempotent: {idem_res.stdout}"
 
     # Verify embedded plugin assets match plugin/ byte-for-byte
     repo_root = source_dir.parent

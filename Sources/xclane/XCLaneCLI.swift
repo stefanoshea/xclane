@@ -65,7 +65,7 @@ struct XCLaneCLI {
                 CommandInfo(name: "gui-lock", summary: "Acquire, release, or inspect Xcode GUI yield leases"),
                 CommandInfo(name: "doctor", summary: "Check toolchain, config, and environment stability"),
                 CommandInfo(name: "commands", summary: "List available xclane subcommands"),
-                CommandInfo(name: "plugin", summary: "Install xclane integrations for Antigravity, Claude Code, and Codex"),
+                CommandInfo(name: "plugin", summary: "Install or uninstall xclane integrations for Antigravity, Claude Code, and Codex"),
             ]
             if json {
                 writeStdoutLine(SuccessEnvelope(data: list, summary: "\(list.count) commands").jsonString())
@@ -371,6 +371,16 @@ struct XCLaneCLI {
                     home: home,
                     env: env
                 )
+            case .uninstall(let binaryDir, let pluginDir, let client, let removeBinary, let json):
+                return try uninstallPlugin(
+                    binaryDir: binaryDir,
+                    pluginDir: pluginDir,
+                    client: client,
+                    removeBinary: removeBinary,
+                    json: json,
+                    home: home,
+                    env: env
+                )
             }
         }
     }
@@ -615,6 +625,283 @@ struct XCLaneCLI {
         }
     }
 
+    private static func stripXCLaneHookEntries(from entries: [[String: Any]]) -> [[String: Any]] {
+        entries.filter { entry in
+            guard let nested = entry["hooks"] as? [[String: Any]] else { return true }
+            return !nested.contains { h in
+                (h["command"] as? String)?.contains("xclane-hook.sh") == true
+            }
+        }
+    }
+
+    private static func stripXCLaneCodexSection(from existing: String) -> (keptLines: [String], removed: Bool) {
+        var keptLines: [String] = []
+        var skipping = false
+        var removed = false
+        for rawLine in existing.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            let line = String(rawLine)
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("[") {
+                if trimmed == "[mcp_servers.xclane]" || trimmed.hasPrefix("[mcp_servers.xclane.") {
+                    skipping = true
+                    removed = true
+                    continue
+                } else {
+                    skipping = false
+                }
+            }
+            if skipping {
+                removed = true
+            } else {
+                keptLines.append(line)
+            }
+        }
+        while let last = keptLines.last, last.trimmingCharacters(in: .whitespaces).isEmpty {
+            keptLines.removeLast()
+        }
+        return (keptLines, removed)
+    }
+
+    private static func uninstallPlugin(
+        binaryDir: String?,
+        pluginDir: String?,
+        client: PluginClient,
+        removeBinary: Bool,
+        json: Bool,
+        home: String,
+        env: [String: String]
+    ) throws(XCLaneError) -> Int32 {
+        let fm = FileManager.default
+        let targets: [PluginClient] = (client == .all) ? [.antigravity, .claude, .codex] : [client]
+        var removedDestinations: [String: String] = [:]
+        var notes: [String] = []
+
+        for target in targets {
+            switch target {
+            case .antigravity:
+                if let removed = try uninstallAntigravityPlugin(pluginDir: pluginDir, home: home) {
+                    removedDestinations["antigravity"] = removed
+                }
+            case .claude:
+                if let removed = try uninstallClaudeCodeIntegration(home: home) {
+                    removedDestinations["claude"] = removed
+                }
+            case .codex:
+                if let removed = try uninstallCodexIntegration(home: home) {
+                    removedDestinations["codex"] = removed
+                }
+            case .all:
+                break
+            }
+        }
+
+        var removedBinaryPath: String?
+        if removeBinary {
+            let currentExe = resolveCurrentExecutablePath(env: env)
+            let homebrewBin = homebrewStableExecutablePath(currentExe: currentExe, fileManager: fm)
+            if binaryDir == nil && homebrewBin != nil {
+                notes.append("Homebrew-managed binary not removed; run 'brew uninstall xclane'")
+            } else {
+                let binDir = binaryDir.map { XCLaneLayout.expandTilde($0, home: home) }
+                    ?? URL(fileURLWithPath: home).appendingPathComponent(".local/bin").path
+                let targetBin = URL(fileURLWithPath: binDir).appendingPathComponent("xclane").path
+                if fm.fileExists(atPath: targetBin) {
+                    do {
+                        try fm.removeItem(atPath: targetBin)
+                        removedBinaryPath = targetBin
+                    } catch {
+                        throw XCLaneError(
+                            .internalError,
+                            "Failed to remove xclane binary at \(targetBin): \(error.localizedDescription)",
+                            details: ["destination": targetBin]
+                        )
+                    }
+                }
+            }
+        }
+
+        struct UninstallResult: Codable, Sendable {
+            let client: String
+            let removedDestinations: [String: String]
+            let removedBinaryPath: String?
+            let notes: [String]
+        }
+        let result = UninstallResult(
+            client: client.rawValue,
+            removedDestinations: removedDestinations,
+            removedBinaryPath: removedBinaryPath,
+            notes: notes
+        )
+        let summary = removedDestinations.isEmpty && removedBinaryPath == nil
+            ? "No xclane integrations found for \(client.rawValue)"
+            : "Uninstalled xclane integration (\(client.rawValue))"
+        if json {
+            writeStdoutLine(SuccessEnvelope(data: result, summary: summary).jsonString())
+        } else {
+            if removedDestinations.isEmpty && removedBinaryPath == nil {
+                writeStdoutLine("No xclane integrations found for \(client.rawValue)")
+            } else {
+                for (name, dest) in removedDestinations.sorted(by: { $0.key < $1.key }) {
+                    writeStdoutLine("Removed \(name) integration from \(dest)")
+                }
+                if let bin = removedBinaryPath {
+                    writeStdoutLine("Removed binary at \(bin)")
+                }
+            }
+            for note in notes {
+                writeStdoutLine("Note: \(note)")
+            }
+        }
+        return 0
+    }
+
+    private static func uninstallAntigravityPlugin(pluginDir: String?, home: String) throws(XCLaneError) -> String? {
+        let fm = FileManager.default
+        let targetPluginDir = pluginDir.map { XCLaneLayout.expandTilde($0, home: home) }
+            ?? URL(fileURLWithPath: home).appendingPathComponent(".gemini/config/plugins/xclane").path
+        guard fm.fileExists(atPath: targetPluginDir) else {
+            return nil
+        }
+        do {
+            try fm.removeItem(atPath: targetPluginDir)
+            return targetPluginDir
+        } catch {
+            throw XCLaneError(
+                .internalError,
+                "Failed to remove Antigravity plugin at \(targetPluginDir): \(error.localizedDescription)",
+                details: ["destination": targetPluginDir]
+            )
+        }
+    }
+
+    private static func uninstallClaudeCodeIntegration(home: String) throws(XCLaneError) -> String? {
+        let claudeDir = URL(fileURLWithPath: home).appendingPathComponent(".claude").path
+        let skillDst = URL(fileURLWithPath: claudeDir).appendingPathComponent("skills/xclane/SKILL.md").path
+        let hookDst = URL(fileURLWithPath: claudeDir).appendingPathComponent("hooks/xclane-hook.sh").path
+        let settingsPath = URL(fileURLWithPath: claudeDir).appendingPathComponent("settings.json").path
+        let claudeJSONPath = URL(fileURLWithPath: home).appendingPathComponent(".claude.json").path
+
+        let removedFiles = try removeSkillAndHook(skillDst: skillDst, hookDst: hookDst)
+        let removedSettingsHooks = try stripXCLaneHooksJSON(at: settingsPath)
+        let removedMCP = try removeMCPServerJSON(at: claudeJSONPath)
+        return (removedFiles || removedSettingsHooks || removedMCP) ? claudeDir : nil
+    }
+
+    private static func uninstallCodexIntegration(home: String) throws(XCLaneError) -> String? {
+        let codexDir = URL(fileURLWithPath: home).appendingPathComponent(".codex").path
+        let skillDst = URL(fileURLWithPath: codexDir).appendingPathComponent("skills/xclane/SKILL.md").path
+        let hookDst = URL(fileURLWithPath: codexDir).appendingPathComponent("hooks/xclane-hook.sh").path
+        let hooksJSONPath = URL(fileURLWithPath: codexDir).appendingPathComponent("hooks.json").path
+        let configTOMLPath = URL(fileURLWithPath: codexDir).appendingPathComponent("config.toml").path
+
+        let removedFiles = try removeSkillAndHook(skillDst: skillDst, hookDst: hookDst)
+        let removedHooks = try stripXCLaneHooksJSON(at: hooksJSONPath)
+        let removedTOML = try removeCodexTOMLMCP(at: configTOMLPath)
+        return (removedFiles || removedHooks || removedTOML) ? codexDir : nil
+    }
+
+    private static func removeSkillAndHook(skillDst: String, hookDst: String) throws(XCLaneError) -> Bool {
+        let fm = FileManager.default
+        var removedAny = false
+        do {
+            if fm.fileExists(atPath: skillDst) {
+                try fm.removeItem(atPath: skillDst)
+                removedAny = true
+            }
+            let skillDir = URL(fileURLWithPath: skillDst).deletingLastPathComponent().path
+            if fm.fileExists(atPath: skillDir),
+               let contents = try? fm.contentsOfDirectory(atPath: skillDir),
+               contents.isEmpty {
+                try? fm.removeItem(atPath: skillDir)
+            }
+            if fm.fileExists(atPath: hookDst) {
+                try fm.removeItem(atPath: hookDst)
+                removedAny = true
+            }
+        } catch {
+            throw XCLaneError(
+                .internalError,
+                "Failed to remove xclane skill/hook: \(error.localizedDescription)",
+                details: ["skill": skillDst, "hook": hookDst]
+            )
+        }
+        return removedAny
+    }
+
+    private static func stripXCLaneHooksJSON(at path: String) throws(XCLaneError) -> Bool {
+        guard FileManager.default.fileExists(atPath: path) else {
+            return false
+        }
+        var root = try loadJSONObjectStrict(at: path)
+        guard var hooksDict = root["hooks"] as? [String: Any] else {
+            return false
+        }
+        var modified = false
+        for eventKey in ["PreToolUse", "PostToolUse"] {
+            guard let existing = hooksDict[eventKey] as? [[String: Any]] else { continue }
+            let filtered = stripXCLaneHookEntries(from: existing)
+            if filtered.count != existing.count {
+                modified = true
+                if filtered.isEmpty {
+                    hooksDict.removeValue(forKey: eventKey)
+                } else {
+                    hooksDict[eventKey] = filtered
+                }
+            }
+        }
+        guard modified else { return false }
+        if hooksDict.isEmpty {
+            root.removeValue(forKey: "hooks")
+        } else {
+            root["hooks"] = hooksDict
+        }
+        try writeJSONObjectAtomically(root, to: path)
+        return true
+    }
+
+    private static func removeMCPServerJSON(at path: String) throws(XCLaneError) -> Bool {
+        guard FileManager.default.fileExists(atPath: path) else {
+            return false
+        }
+        var root = try loadJSONObjectStrict(at: path)
+        guard var mcpServers = root["mcpServers"] as? [String: Any],
+              mcpServers.removeValue(forKey: "xclane") != nil else {
+            return false
+        }
+        root["mcpServers"] = mcpServers
+        try writeJSONObjectAtomically(root, to: path)
+        return true
+    }
+
+    private static func removeCodexTOMLMCP(at path: String) throws(XCLaneError) -> Bool {
+        guard FileManager.default.fileExists(atPath: path) else {
+            return false
+        }
+        let existing: String
+        do {
+            existing = try String(contentsOfFile: path, encoding: .utf8)
+        } catch {
+            throw XCLaneError(
+                .stateInvalid,
+                "Could not read existing Codex config at \(path): \(error.localizedDescription)",
+                details: ["path": path]
+            )
+        }
+        let stripped = stripXCLaneCodexSection(from: existing)
+        guard stripped.removed else { return false }
+        let updated = stripped.keptLines.isEmpty ? "" : stripped.keptLines.joined(separator: "\n") + "\n"
+        do {
+            try Data(updated.utf8).write(to: URL(fileURLWithPath: path), options: .atomic)
+        } catch {
+            throw XCLaneError(
+                .internalError,
+                "Failed to update Codex config at \(path): \(error.localizedDescription)",
+                details: ["path": path]
+            )
+        }
+        return true
+    }
+
     private static func upsertHooksJSON(
         at path: String,
         hookCommand: String,
@@ -630,15 +917,6 @@ struct XCLaneCLI {
             hooksDict = root
         }
 
-        func stripXCLaneEntries(from entries: [[String: Any]]) -> [[String: Any]] {
-            entries.filter { entry in
-                guard let nested = entry["hooks"] as? [[String: Any]] else { return true }
-                return !nested.contains { h in
-                    (h["command"] as? String)?.contains("xclane-hook.sh") == true
-                }
-            }
-        }
-
         func makeEntry(matcher: String) -> [String: Any] {
             [
                 "matcher": matcher,
@@ -652,12 +930,12 @@ struct XCLaneCLI {
             ]
         }
 
-        var pre = stripXCLaneEntries(from: (hooksDict["PreToolUse"] as? [[String: Any]]) ?? [])
+        var pre = stripXCLaneHookEntries(from: (hooksDict["PreToolUse"] as? [[String: Any]]) ?? [])
         pre.append(makeEntry(matcher: shellMatcher))
         pre.append(makeEntry(matcher: mcpMatcher))
         hooksDict["PreToolUse"] = pre
 
-        var post = stripXCLaneEntries(from: (hooksDict["PostToolUse"] as? [[String: Any]]) ?? [])
+        var post = stripXCLaneHookEntries(from: (hooksDict["PostToolUse"] as? [[String: Any]]) ?? [])
         post.append(makeEntry(matcher: mcpMatcher))
         hooksDict["PostToolUse"] = post
 
@@ -691,26 +969,7 @@ struct XCLaneCLI {
         """
 
         let existing = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
-        var keptLines: [String] = []
-        var skipping = false
-        for rawLine in existing.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
-            let line = String(rawLine)
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("[") {
-                if trimmed == "[mcp_servers.xclane]" || trimmed.hasPrefix("[mcp_servers.xclane.") {
-                    skipping = true
-                    continue
-                } else {
-                    skipping = false
-                }
-            }
-            if !skipping {
-                keptLines.append(line)
-            }
-        }
-        while let last = keptLines.last, last.trimmingCharacters(in: .whitespaces).isEmpty {
-            keptLines.removeLast()
-        }
+        let keptLines = stripXCLaneCodexSection(from: existing).keptLines
 
         let updated: String
         if keptLines.isEmpty {

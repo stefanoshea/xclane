@@ -42,11 +42,14 @@ enum EmbeddedPluginAssets {
                 bHVnaW4gaW5zdGFsbCAtLWNsaWVudCBhbGwgICAjIG9yIGFudGlncmF2aXR5IHwgY2xhdWRlIHwg
                 Y29kZXgKYGBgCgpPciBidWlsZCBmcm9tIHNvdXJjZToKCmBgYHNoCnN3aWZ0IGJ1aWxkIC1jIHJl
                 bGVhc2UKLmJ1aWxkL3JlbGVhc2UveGNsYW5lIHBsdWdpbiBpbnN0YWxsIC0tY2xpZW50IGFsbCAg
-                ICMgb3IgYW50aWdyYXZpdHkgfCBjbGF1ZGUgfCBjb2RleApgYGAKCiMjIE1hbmFnaW5nIGluIEFu
-                dGlncmF2aXR5CgpPbmNlIGluc3RhbGxlZCBmb3IgQW50aWdyYXZpdHksIG9wZW4gKipDdXN0b21p
-                emF0aW9ucyoqIGluIEFudGlncmF2aXR5IHRvIHZpZXcsIGVuYWJsZSwgZGlzYWJsZSwgb3IgdW5p
-                bnN0YWxsIHRoZSAqKlhDTGFuZSoqIChgeGNsYW5lYCkgcGx1Z2luLiBDaGFuZ2VzIHRha2UgZWZm
-                ZWN0IGxpdmUgd2l0aG91dCByZXN0YXJ0aW5nLgo=
+                ICMgb3IgYW50aWdyYXZpdHkgfCBjbGF1ZGUgfCBjb2RleApgYGAKClRvIHJlbW92ZSBjbGllbnQg
+                aW50ZWdyYXRpb25zIGNsZWFubHkgbGF0ZXI6CgpgYGBzaAp4Y2xhbmUgcGx1Z2luIHVuaW5zdGFs
+                bCAtLWNsaWVudCBhbGwgICAjIGFkZCAtLXJlbW92ZS1iaW5hcnkgaWYgaW5zdGFsbGVkIG91dHNp
+                ZGUgSG9tZWJyZXcKYGBgCgojIyBNYW5hZ2luZyBpbiBBbnRpZ3Jhdml0eQoKT25jZSBpbnN0YWxs
+                ZWQgZm9yIEFudGlncmF2aXR5LCBvcGVuICoqQ3VzdG9taXphdGlvbnMqKiBpbiBBbnRpZ3Jhdml0
+                eSB0byB2aWV3LCBlbmFibGUsIGRpc2FibGUsIG9yIHVuaW5zdGFsbCB0aGUgKipYQ0xhbmUqKiAo
+                YHhjbGFuZWApIHBsdWdpbi4gQ2hhbmdlcyB0YWtlIGVmZmVjdCBsaXZlIHdpdGhvdXQgcmVzdGFy
+                dGluZy4K
                 """
         ),
         FileEntry(
@@ -211,7 +214,7 @@ enum EmbeddedPluginAssets {
             executable: false,
             base64: """
                 ewogICJuYW1lIjogInhjbGFuZSIsCiAgImRpc3BsYXlOYW1lIjogIlhDTGFuZSIsCiAgInZlcnNp
-                b24iOiAiMC4yLjMiLAogICJkZXNjcmlwdGlvbiI6ICJOYXRpdmUgWGNvZGUgYnVpbGQgY29vcmRp
+                b24iOiAiMC4yLjQiLAogICJkZXNjcmlwdGlvbiI6ICJOYXRpdmUgWGNvZGUgYnVpbGQgY29vcmRp
                 bmF0b3Igd2l0aCB3YXJtIGZpeGVkLXBhdGggYnVpbGQgc2xvdHMsIG1hbmFnZWQgc2ltdWxhdG9y
                 IHBvb2xpbmcsIGFuZCBYY29kZSBHVUkgY29vcmRpbmF0aW9uIGZvciBwYXJhbGxlbCBhZ2VudHMg
                 YW5kIGdpdCB3b3JrdHJlZXMuIiwKICAic3VnZ2VzdGVkUHJvbXB0cyI6IFsKICAgICJCdWlsZCB0

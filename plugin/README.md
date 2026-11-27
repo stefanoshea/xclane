@@ -27,6 +27,12 @@ swift build -c release
 .build/release/xclane plugin install --client all   # or antigravity | claude | codex
 ```
 
+To remove client integrations cleanly later:
+
+```sh
+xclane plugin uninstall --client all   # add --remove-binary if installed outside Homebrew
+```
+
 ## Managing in Antigravity
 
 Once installed for Antigravity, open **Customizations** in Antigravity to view, enable, disable, or uninstall the **XCLane** (`xclane`) plugin. Changes take effect live without restarting.

@@ -72,6 +72,8 @@ claude mcp add -s user xclane -- xclane mcp
 codex mcp add xclane -- xclane mcp
 ```
 
+To remove installed client integrations cleanly (without touching other MCP servers or hooks), run `xclane plugin uninstall --client all` (pass `--remove-binary` if installed via script/source; Homebrew users run `brew uninstall xclane`).
+
 ## Quick Start
 
 `xclane` flags (`--no-yield`, `--no-cache`, `--no-wait`, `--products-to <dir>`, `--summary`, `--json`, etc.) go **before** `xcodebuild` arguments (`xclane xcodebuild [xclane-opts] <xcodebuild-args...>`):

@@ -25,7 +25,7 @@ jobs:
       - name: Resolve release tag and verify version match
         id: meta
         run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
           VERSION="${TAG#v}"
           CLI_VER="$(sed -n 's/.*versionString = "\([^"]*\)".*/\1/p' Sources/xclane/CLIParser.swift)"
           if [ "$CLI_VER" != "$VERSION" ]; then
@@ -112,10 +112,13 @@ jobs:
           fi
 
       - name: Update Homebrew tap formula (optional)
-        if: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
         env:
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
+          if [ -z "${TAP_TOKEN:-}" ]; then
+            echo "HOMEBREW_TAP_TOKEN not configured; skipping Homebrew tap update."
+            exit 0
+          fi
           TAG="${{ steps.meta.outputs.tag }}"
           VERSION="${{ steps.meta.outputs.version }}"
           ARM64_SHA="${{ steps.pkg.outputs.arm64_sha }}"

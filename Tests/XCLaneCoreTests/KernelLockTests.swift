@@ -110,23 +110,20 @@ struct KernelLockTests {
             waitSeconds: 0,
             label: "first"
         )
-
-        let releaseTask = Task {
-            try? await Task.sleep(for: .milliseconds(250))
-            p1.release()
-        }
+        defer { p1.release() }
 
         let counter = AttemptCounter()
         let p2 = try await PermitPool.acquire(
             root: root,
             maxConcurrent: 1,
-            waitSeconds: 5,
+            waitSeconds: 15,
             label: "second",
             beforeAttempt: {
-                counter.increment()
+                if counter.increment() == 2 {
+                    p1.release()
+                }
             }
         )
-        await releaseTask.value
         p2.release()
 
         #expect(p2.permit == 1)
@@ -138,10 +135,13 @@ private final class AttemptCounter: @unchecked Sendable {
     private let lock = NSLock()
     private var count = 0
 
-    func increment() {
+    @discardableResult
+    func increment() -> Int {
         lock.lock()
         count += 1
+        let updated = count
         lock.unlock()
+        return updated
     }
 
     var value: Int {

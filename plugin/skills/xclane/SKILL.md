@@ -46,5 +46,7 @@ xclane doctor --json
 - **GUI yielding**: By default, `xclane` checks `gui-lock` leases, configured external lockfiles, and active compiler/`XCBBuildService`/`SWBBuildService` processes owned by `Xcode.app` or Xcode 27's headless `Xcode Service.app`, yielding while Xcode is building. Pass `--no-yield` (or `noYield: true` in MCP) only when explicitly overriding GUI yield.
 - **Long cold builds (`background: true`)**: If a cold build might exceed your MCP client's tool call timeout, pass `background: true` to `xclane_build` / `xclane_test` / `xclane_run` and poll or wait with `xclane_job`.
 - **Simulator slots**: `xclane` lazily clones baseline simulators (`xclane-<Device>-<n>`) and leases them exclusively via `flock(2)` so parallel test runs do not race on a single booted simulator.
-- **Diagnostics**: Run `xclane status --json` to see held permits/slots/simulators and `xclane doctor --env` to verify sanitized environment and toolchain paths.
+- **Dual-arch note (`generic/platform=iOS Simulator`):** On Apple Silicon Macs, `generic/platform=iOS Simulator` builds both `arm64` and `x86_64`. For faster build-only checks, use a concrete simulator destination (`platform=iOS Simulator,name=...`) or pass `ARCHS=arm64 ONLY_ACTIVE_ARCH=YES` when appropriate.
+- **Disabling caching:** `--no-cache` (or `noCache: true` in MCP) forces `COMPILATION_CACHE_ENABLE_CACHING=NO`.
+- **Diagnostics:** Run `xclane status --json` to see held permits/slots/simulators and `xclane doctor --env` to verify sanitized environment and toolchain paths.
 - **Hook bypass**: Set `XCLANE_HOOK=0` in the environment only if you need to temporarily disable the `PreToolUse`/`PostToolUse` hook.

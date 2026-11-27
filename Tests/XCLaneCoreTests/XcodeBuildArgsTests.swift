@@ -274,6 +274,7 @@ struct XcodeBuildArgsTests {
             disableCache: true
         )
         #expect(disabled.contains("-packageCachePath"))
+        #expect(disabled.contains("COMPILATION_CACHE_ENABLE_CACHING=NO"))
         #expect(!disabled.contains("COMPILATION_CACHE_ENABLE_CACHING=YES"))
         #expect(!disabled.contains("COMPILATION_CACHE_CAS_PATH=\(repo.compilationCacheDir)"))
         #expect(!disabled.contains(where: { $0.hasPrefix("COMPILATION_CACHE_LIMIT_SIZE=") }))
@@ -619,10 +620,42 @@ struct XcodeBuildArgsTests {
         try JSONSerialization.data(withJSONObject: stateObj, options: [.prettyPrinted])
             .write(to: slotDD.appendingPathComponent("SourcePackages/workspace-state.json"))
 
-        let (hash1, revs1) = SharedCacheManager.computePackageResolvedHash(in: slotSrc.path)
+        let (hash1, revs1) = SharedCacheManager.computePackageResolvedHash(
+            in: slotSrc.path,
+            containerRelPath: "App.xcworkspace"
+        )
         #expect(hash1 != nil)
         #expect(revs1 == ["abc123def456"])
         #expect(SharedCacheManager.workspaceStateCoversRevisions(revs1, in: slotDD.path))
+
+        // Nested local package with its own extra Package.resolved must NOT affect workspace hash or cover check
+        let subPkgDir = slotSrc.appendingPathComponent("Packages/LocalPkg")
+        try fm.createDirectory(at: subPkgDir, withIntermediateDirectories: true)
+        let nestedResolved: [String: Any] = [
+            "pins": [
+                ["identity": "extra", "state": ["revision": "999999extra", "version": "0.1.0"]],
+            ],
+            "version": 2,
+        ]
+        let nestedResolvedURL = subPkgDir.appendingPathComponent("Package.resolved")
+        try JSONSerialization.data(withJSONObject: nestedResolved, options: [.prettyPrinted])
+            .write(to: nestedResolvedURL)
+
+        let (hashWithNested, revsWithNested) = SharedCacheManager.computePackageResolvedHash(
+            in: slotSrc.path,
+            containerRelPath: "App.xcworkspace"
+        )
+        #expect(hashWithNested == hash1)
+        #expect(revsWithNested == revs1)
+
+        // Mutating the unrelated nested Package.resolved does NOT invalidate the workspace hash
+        try Data("{\"pins\":[{\"identity\":\"extra\",\"state\":{\"revision\":\"changed-nested\"}}],\"version\":2}\n".utf8)
+            .write(to: nestedResolvedURL)
+        let (hashAfterNestedEdit, _) = SharedCacheManager.computePackageResolvedHash(
+            in: slotSrc.path,
+            containerRelPath: "App.xcworkspace"
+        )
+        #expect(hashAfterNestedEdit == hash1)
 
         // Unchanged hash -> skip updates
         #expect(SharedCacheManager.shouldSkipPackageUpdates(

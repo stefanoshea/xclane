@@ -37,6 +37,8 @@ public struct SlotInfo: Codable, Sendable, Equatable {
 public struct StorageBreakdown: Codable, Sendable, Equatable {
     public let slotsPhysicalBytes: Int64
     public let cachePhysicalBytes: Int64
+    public let compilationCachePhysicalBytes: Int64
+    public let packageCachePhysicalBytes: Int64
     public let logsPhysicalBytes: Int64
     public let simulatorsPhysicalBytes: Int64
     public let totalPhysicalBytes: Int64
@@ -44,11 +46,15 @@ public struct StorageBreakdown: Codable, Sendable, Equatable {
     public init(
         slotsPhysicalBytes: Int64,
         cachePhysicalBytes: Int64,
+        compilationCachePhysicalBytes: Int64 = 0,
+        packageCachePhysicalBytes: Int64 = 0,
         logsPhysicalBytes: Int64,
         simulatorsPhysicalBytes: Int64
     ) {
         self.slotsPhysicalBytes = slotsPhysicalBytes
         self.cachePhysicalBytes = cachePhysicalBytes
+        self.compilationCachePhysicalBytes = compilationCachePhysicalBytes
+        self.packageCachePhysicalBytes = packageCachePhysicalBytes
         self.logsPhysicalBytes = logsPhysicalBytes
         self.simulatorsPhysicalBytes = simulatorsPhysicalBytes
         self.totalPhysicalBytes = slotsPhysicalBytes + cachePhysicalBytes + logsPhysicalBytes + simulatorsPhysicalBytes
@@ -316,6 +322,7 @@ public struct SlotCoordinator: Sendable {
 
         // 5) Ensure locked detached git worktree, sync files, save state, run PrepareRunner
         let isWarmSlot = (initialState.head != nil)
+        let previousFlavor = initialState.buildFlavor
         Housekeeping.recordRepo(repo)
         let syncStart = Date()
         try GitClient.ensureDetachedWorktree(
@@ -354,6 +361,12 @@ public struct SlotCoordinator: Sendable {
             slotDerivedData: slotPaths.derivedData
         )
 
+        if let previousFlavor, previousFlavor != rewritten.flavor {
+            onStatus?(
+                "Slot \(slotPaths.n): switched build flavor (\(previousFlavor.scheme ?? "none") -> \(rewritten.flavor.scheme ?? "none")); shared modules may rebuild"
+            )
+        }
+
         // Never pass XCLANE_WORKTREE into xcodebuild (Xcode hashes env into build plans),
         // and compare env stability before adding slot-specific XCLANE_SLOT/XCLANE_DERIVED_DATA.
         var env = EnvSanitizer.sanitize(request.rawEnv, config: config.env, cwd: rewritten.cwd)
@@ -380,6 +393,7 @@ public struct SlotCoordinator: Sendable {
         try state.save(to: slotPaths.state)
 
         // 6) Bootstrap shared SourcePackages, inject shared cache args, acquire simulator lease
+        let bootstrapStart = Date()
         let bootstrapResult = SharedCacheManager.bootstrapSourcePackagesIfNeeded(
             repo: repo,
             targetSlot: slotPaths,
@@ -393,7 +407,11 @@ public struct SlotCoordinator: Sendable {
             state.packageResolvedHash = donorHash
         }
 
-        let (pkgHash, pkgRevs) = SharedCacheManager.computePackageResolvedHash(in: slotPaths.src)
+        let (pkgHash, pkgRevs) = SharedCacheManager.computePackageResolvedHash(
+            in: slotPaths.src,
+            containerRelPath: rewritten.containerRelativePath,
+            slotCwd: rewritten.cwd
+        )
 
         var finalArgs = SharedCacheManager.injectCacheArgs(
             into: rewritten.args,
@@ -414,6 +432,7 @@ public struct SlotCoordinator: Sendable {
         } else if pkgHash != nil {
             onStatus?("Slot \(slotPaths.n): resolving Swift packages from network (cold slot or Package.resolved changed)...")
         }
+        let bootstrapElapsed = Date().timeIntervalSince(bootstrapStart)
 
         var simLease: SimulatorLease?
         defer { simLease?.release() }
@@ -542,10 +561,32 @@ public struct SlotCoordinator: Sendable {
             terminatedBySignal: processOut.terminatedBySignal
         )
         let writeBackElapsed = Date().timeIntervalSince(writeBackStart)
+
+        let combined = processOut.stdout + "\n" + processOut.stderr
+        let parsed = DiagnosticParser.parse(output: combined)
+
+        let flavorKey = rewritten.flavor.cacheKey
+        let prevFlavorCompiled = initialState.flavorCompiledCounts[flavorKey]
+        let buildMeta = Self.evaluateBuildMetadata(
+            isWarmSlot: isWarmSlot,
+            actionClass: rewritten.flavor.actionClass,
+            previousFlavor: previousFlavor,
+            currentFlavor: rewritten.flavor,
+            previousFlavorCompiledCount: prevFlavorCompiled,
+            compiledSwiftFiles: parsed.compiledSwiftFiles
+        )
+
         if processOut.exitCode == 0 {
-            let postPkg = SharedCacheManager.computePackageResolvedHash(in: slotPaths.src)
+            let postPkg = SharedCacheManager.computePackageResolvedHash(
+                in: slotPaths.src,
+                containerRelPath: rewritten.containerRelativePath,
+                slotCwd: rewritten.cwd
+            )
             if let postHash = postPkg.hash {
                 state.packageResolvedHash = postHash
+            }
+            if prevFlavorCompiled == nil || parsed.compiledSwiftFiles > (prevFlavorCompiled ?? -1) {
+                state.flavorCompiledCounts[flavorKey] = parsed.compiledSwiftFiles
             }
         }
         state.usedAtEpochMs = Int64(Date().timeIntervalSince1970 * 1000)
@@ -600,13 +641,11 @@ public struct SlotCoordinator: Sendable {
         }
         let handoutElapsed = Date().timeIntervalSince(handoutStart)
 
-        // 9) Parse diagnostics into BuildSummary
-        let combined = processOut.stdout + "\n" + processOut.stderr
-        let parsed = DiagnosticParser.parse(output: combined)
-        let warningsComplete = !isWarmSlot || rewritten.flavor.actionClass == "clean"
+        // 9) Populate BuildSummary
         let timings = BuildTimings(
             syncSeconds: syncElapsed,
             prepareSeconds: prepareElapsed,
+            bootstrapSeconds: bootstrapElapsed,
             commandSeconds: commandElapsed,
             writeBackSeconds: writeBackElapsed,
             handoutSeconds: handoutElapsed
@@ -622,7 +661,9 @@ public struct SlotCoordinator: Sendable {
             simulator: simLease.map { "\($0.name) (\($0.udid))" },
             errors: parsed.errors,
             warnings: parsed.warnings,
-            warningsComplete: warningsComplete,
+            warningsComplete: buildMeta.warningsComplete,
+            flavorSwitched: buildMeta.flavorSwitched,
+            previousFlavor: buildMeta.previousFlavor,
             cacheWarnings: parsed.cacheWarnings,
             timings: timings,
             tests: parsed.tests,
@@ -809,17 +850,21 @@ public struct SlotCoordinator: Sendable {
         let storage: StorageBreakdown?
         if sizes {
             let slotsBytes = slots.compactMap(\.sizeBytes).reduce(0, +)
-            let cacheBytes = repo.flatMap { directorySizeBytes(at: $0.cacheDir) } ?? 0
-            let logsBytes = repo.flatMap { directorySizeBytes(at: $0.logsDir) } ?? 0
+            let cacheBytes = repo.flatMap { Housekeeping.directoryPhysicalSizeBytes(at: $0.cacheDir) } ?? 0
+            let compilationCacheBytes = repo.flatMap { Housekeeping.directoryPhysicalSizeBytes(at: $0.compilationCacheDir) } ?? 0
+            let packageCacheBytes = repo.flatMap { Housekeeping.directoryPhysicalSizeBytes(at: $0.packageCacheDir) } ?? 0
+            let logsBytes = repo.flatMap { Housekeeping.directoryPhysicalSizeBytes(at: $0.logsDir) } ?? 0
             let devicesRoot = URL(fileURLWithPath: XCLaneLayout.effectiveHome())
                 .appendingPathComponent("Library/Developer/CoreSimulator/Devices")
             let simsBytes = sims.reduce(Int64(0)) { acc, sim in
                 let simDir = devicesRoot.appendingPathComponent(sim.udid).path
-                return acc + (directorySizeBytes(at: simDir) ?? 0)
+                return acc + (Housekeeping.directoryPhysicalSizeBytes(at: simDir) ?? 0)
             }
             storage = StorageBreakdown(
                 slotsPhysicalBytes: slotsBytes,
                 cachePhysicalBytes: cacheBytes,
+                compilationCachePhysicalBytes: compilationCacheBytes,
+                packageCachePhysicalBytes: packageCacheBytes,
                 logsPhysicalBytes: logsBytes,
                 simulatorsPhysicalBytes: simsBytes
             )
@@ -854,7 +899,7 @@ public struct SlotCoordinator: Sendable {
             let state = SlotState.load(from: paths.state)
             let busy = KernelLock.isHeld(lockPath: paths.lock)
             let holder = busy ? KernelLock.holder(lockPath: paths.lock, ownerPath: paths.owner) : nil
-            let sizeBytes: Int64? = sizes ? directorySizeBytes(at: paths.dir) : nil
+            let sizeBytes: Int64? = sizes ? Housekeeping.directoryPhysicalSizeBytes(at: paths.dir) : nil
 
             return SlotInfo(
                 slot: n,
@@ -997,6 +1042,31 @@ public struct SlotCoordinator: Sendable {
     }
 
     // MARK: - Internal Helpers
+
+    static func evaluateBuildMetadata(
+        isWarmSlot: Bool,
+        actionClass: String,
+        previousFlavor: BuildFlavor?,
+        currentFlavor: BuildFlavor,
+        previousFlavorCompiledCount: Int?,
+        compiledSwiftFiles: Int
+    ) -> (warningsComplete: Bool, flavorSwitched: Bool, previousFlavor: BuildFlavor?) {
+        let flavorSwitched = (previousFlavor != nil && previousFlavor != currentFlavor)
+        let prevReported = flavorSwitched ? previousFlavor : nil
+        let warningsComplete: Bool
+        if !isWarmSlot || actionClass == "clean" || previousFlavorCompiledCount == nil {
+            warningsComplete = true
+        } else if let prev = previousFlavorCompiledCount, prev > 0, compiledSwiftFiles >= prev {
+            warningsComplete = true
+        } else {
+            warningsComplete = false
+        }
+        return (
+            warningsComplete: warningsComplete,
+            flavorSwitched: flavorSwitched,
+            previousFlavor: prevReported
+        )
+    }
 
     static func shouldLeaseSimulator(
         simSlot: Bool?,
@@ -1142,34 +1212,5 @@ public struct SlotCoordinator: Sendable {
             return URL(fileURLWithPath: raw).standardizedFileURL.path
         }
         return URL(fileURLWithPath: base).appendingPathComponent(raw).standardizedFileURL.path
-    }
-
-    private func directorySizeBytes(at path: String) -> Int64? {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: path) else { return nil }
-        var total: Int64 = 0
-        let keys: [URLResourceKey] = [
-            .totalFileAllocatedSizeKey,
-            .fileAllocatedSizeKey,
-            .fileSizeKey,
-            .isRegularFileKey,
-            .isSymbolicLinkKey,
-        ]
-        if let enumerator = fm.enumerator(
-            at: URL(fileURLWithPath: path),
-            includingPropertiesForKeys: keys,
-            options: []
-        ) {
-            for case let fileURL as URL in enumerator {
-                if let vals = try? fileURL.resourceValues(forKeys: Set(keys)),
-                   vals.isSymbolicLink != true,
-                   vals.isRegularFile == true
-                {
-                    let allocated = vals.totalFileAllocatedSize ?? vals.fileAllocatedSize ?? vals.fileSize ?? 0
-                    total += Int64(allocated)
-                }
-            }
-        }
-        return total
     }
 }

@@ -137,4 +137,72 @@ struct SlotCoordinatorIntegrationTests {
         let st = await coordinator.status(from: wtA.path, sizes: false)
         #expect(st.activePermits.isEmpty)
     }
+
+    @Test("evaluateBuildMetadata tracks per-flavor warningsComplete and flavor switching")
+    func evaluateBuildMetadataSemantics() {
+        let appFlavor = BuildFlavor(
+            scheme: "AppScheme",
+            configuration: "Debug",
+            destinationFamily: "iOS Simulator",
+            actionClass: "build",
+            keySettingsHash: "app"
+        )
+        let pkgFlavor = BuildFlavor(
+            scheme: "SmallPkg",
+            configuration: "Debug",
+            destinationFamily: "iOS Simulator",
+            actionClass: "build",
+            keySettingsHash: "pkg"
+        )
+
+        // 1. Cold build of SmallPkg -> warningsComplete=true, not a flavor switch
+        let cold = SlotCoordinator.evaluateBuildMetadata(
+            isWarmSlot: false,
+            actionClass: "build",
+            previousFlavor: nil,
+            currentFlavor: pkgFlavor,
+            previousFlavorCompiledCount: nil,
+            compiledSwiftFiles: 1
+        )
+        #expect(cold.warningsComplete)
+        #expect(!cold.flavorSwitched)
+        #expect(cold.previousFlavor == nil)
+
+        // 2. First build of AppScheme in slot already used by SmallPkg -> full warnings + flavorSwitched=true
+        let firstAppInWarmSlot = SlotCoordinator.evaluateBuildMetadata(
+            isWarmSlot: true,
+            actionClass: "build",
+            previousFlavor: pkgFlavor,
+            currentFlavor: appFlavor,
+            previousFlavorCompiledCount: nil,
+            compiledSwiftFiles: 10_200
+        )
+        #expect(firstAppInWarmSlot.warningsComplete)
+        #expect(firstAppInWarmSlot.flavorSwitched)
+        #expect(firstAppInWarmSlot.previousFlavor == pkgFlavor)
+
+        // 3. Subsequent warm no-op build of AppScheme (0 vs 10_200) -> warningsComplete=false, same flavor
+        let warmNoop = SlotCoordinator.evaluateBuildMetadata(
+            isWarmSlot: true,
+            actionClass: "build",
+            previousFlavor: appFlavor,
+            currentFlavor: appFlavor,
+            previousFlavorCompiledCount: 10_200,
+            compiledSwiftFiles: 0
+        )
+        #expect(!warmNoop.warningsComplete)
+        #expect(!warmNoop.flavorSwitched)
+        #expect(warmNoop.previousFlavor == nil)
+
+        // 4. Subsequent warm full recompile of AppScheme (10_200 >= 10_200) -> warningsComplete=true
+        let warmFull = SlotCoordinator.evaluateBuildMetadata(
+            isWarmSlot: true,
+            actionClass: "build",
+            previousFlavor: appFlavor,
+            currentFlavor: appFlavor,
+            previousFlavorCompiledCount: 10_200,
+            compiledSwiftFiles: 10_200
+        )
+        #expect(warmFull.warningsComplete)
+    }
 }

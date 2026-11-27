@@ -131,10 +131,14 @@ public enum Housekeeping {
                 }
             }
 
-            // Prune stale cached dSYMs when no slot in this repo is actively held
+            // Prune stale cached dSYMs and oversized compilation cache when no slot in this repo is held
             if !hasAnyHeldSlot(in: repoDir) {
                 let maxDsymAgeDays = max(config.slotIdleDays, 14)
                 prunedCacheItems += pruneStaleDSYMs(in: repoIdentity.dsymCacheDir, maxAgeDays: maxDsymAgeDays, now: now)
+                prunedCacheItems += pruneCompilationCacheIfOverLimit(
+                    in: repoIdentity.compilationCacheDir,
+                    limitMB: config.compilationCacheLimitMB
+                )
             }
 
             // Rotate logs (keep newest 20)
@@ -262,6 +266,68 @@ public enum Housekeeping {
             }
         }
         return removed
+    }
+
+    @discardableResult
+    public static func pruneCompilationCacheIfOverLimit(
+        in cacheDir: String,
+        limitMB: Int
+    ) -> Int {
+        guard limitMB > 0 else { return 0 }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: cacheDir) else { return 0 }
+
+        let limitBytes = Int64(limitMB) * 1024 * 1024
+        guard let initialSize = directoryPhysicalSizeBytes(at: cacheDir), initialSize > limitBytes else {
+            return 0
+        }
+
+        if let xcrunPath = ProcessRunner.resolveExecutable("xcrun", env: ProcessInfo.processInfo.environment) {
+            _ = try? ProcessRunner.runSync(
+                executable: xcrunPath,
+                arguments: ["llvm-cas", "--cas=\(cacheDir)", "--prune"]
+            )
+        }
+
+        let hardCapBytes = (limitBytes * 3) / 2
+        if let afterPruneSize = directoryPhysicalSizeBytes(at: cacheDir), afterPruneSize > hardCapBytes {
+            if let entries = try? fm.contentsOfDirectory(atPath: cacheDir) {
+                for entry in entries {
+                    let full = URL(fileURLWithPath: cacheDir).appendingPathComponent(entry).path
+                    try? fm.removeItem(atPath: full)
+                }
+            }
+        }
+        return 1
+    }
+
+    public static func directoryPhysicalSizeBytes(at path: String) -> Int64? {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: path) else { return nil }
+        var total: Int64 = 0
+        let keys: [URLResourceKey] = [
+            .totalFileAllocatedSizeKey,
+            .fileAllocatedSizeKey,
+            .fileSizeKey,
+            .isRegularFileKey,
+            .isSymbolicLinkKey,
+        ]
+        if let enumerator = fm.enumerator(
+            at: URL(fileURLWithPath: path),
+            includingPropertiesForKeys: keys,
+            options: []
+        ) {
+            for case let fileURL as URL in enumerator {
+                if let vals = try? fileURL.resourceValues(forKeys: Set(keys)),
+                   vals.isSymbolicLink != true,
+                   vals.isRegularFile == true
+                {
+                    let allocated = vals.totalFileAllocatedSize ?? vals.fileAllocatedSize ?? vals.fileSize ?? 0
+                    total += Int64(allocated)
+                }
+            }
+        }
+        return total
     }
 
     private static func hasAnyHeldSlot(in repoDir: String) -> Bool {

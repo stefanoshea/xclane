@@ -59,6 +59,7 @@ public struct TestSummary: Codable, Sendable, Equatable {
 public struct BuildTimings: Codable, Sendable, Equatable {
     public let syncSeconds: Double
     public let prepareSeconds: Double
+    public let bootstrapSeconds: Double
     public let commandSeconds: Double
     public let writeBackSeconds: Double
     public let handoutSeconds: Double
@@ -66,12 +67,14 @@ public struct BuildTimings: Codable, Sendable, Equatable {
     public init(
         syncSeconds: Double,
         prepareSeconds: Double,
+        bootstrapSeconds: Double = 0,
         commandSeconds: Double,
         writeBackSeconds: Double,
         handoutSeconds: Double = 0
     ) {
         self.syncSeconds = syncSeconds
         self.prepareSeconds = prepareSeconds
+        self.bootstrapSeconds = bootstrapSeconds
         self.commandSeconds = commandSeconds
         self.writeBackSeconds = writeBackSeconds
         self.handoutSeconds = handoutSeconds
@@ -90,6 +93,8 @@ public struct BuildSummary: Codable, Sendable, Equatable {
     public let warnings: [BuildDiagnostic]
     public let warningCount: Int
     public let warningsComplete: Bool?
+    public let flavorSwitched: Bool?
+    public let previousFlavor: BuildFlavor?
     public let cacheWarnings: [String]
     public let timings: BuildTimings?
     public let tests: TestSummary?
@@ -108,6 +113,8 @@ public struct BuildSummary: Codable, Sendable, Equatable {
         warnings: [BuildDiagnostic] = [],
         warningCount: Int? = nil,
         warningsComplete: Bool? = nil,
+        flavorSwitched: Bool? = nil,
+        previousFlavor: BuildFlavor? = nil,
         cacheWarnings: [String] = [],
         timings: BuildTimings? = nil,
         tests: TestSummary? = nil,
@@ -125,6 +132,8 @@ public struct BuildSummary: Codable, Sendable, Equatable {
         self.warnings = warnings
         self.warningCount = warningCount ?? warnings.count
         self.warningsComplete = warningsComplete
+        self.flavorSwitched = flavorSwitched
+        self.previousFlavor = previousFlavor
         self.cacheWarnings = cacheWarnings
         self.timings = timings
         self.tests = tests

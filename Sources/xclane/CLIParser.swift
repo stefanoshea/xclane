@@ -137,7 +137,7 @@ public enum CLICommand: Sendable, Equatable {
 }
 
 public enum CLIParser {
-    public static let versionString = "0.2.0"
+    public static let versionString = "0.2.1"
 
     public static func parse(_ argv: [String]) throws(XCLaneError) -> CLICommand {
         let args = Array(argv.dropFirst())

@@ -60,6 +60,13 @@ xclane status --sizes --json
 xclane doctor --env
 ```
 
+## Build Performance Tips
+
+- **Dual-architecture simulator builds (`generic/platform=iOS Simulator`):** On Apple Silicon Macs, `generic/platform=iOS Simulator` compiles and links both `arm64` and `x86_64` slices (`CreateUniversalBinary` on every binary/bundle). For faster build-only verification during development, either target a concrete simulator destination (e.g. `-destination 'platform=iOS Simulator,name=iPhone 18 Pro'`) or pass `ARCHS=arm64 ONLY_ACTIVE_ARCH=YES` (`xclane` passes your architecture settings through untouched).
+- **What the shared compilation cache does and doesn't accelerate:** With a warm CAS cache (`COMPILATION_CACHE_CAS_PATH`), Swift compilation tasks hit at ~100%, while `SwiftDriver` lookups, linking (`ld`), asset catalogs, XIBs/storyboards, and App Intents extraction remain per-slot costs on a cold slot. Keeping warm slots intact and letting `xclane` seed Slot 1 from Xcode's existing `DerivedData/SourcePackages` delivers the largest end-to-end speedup.
+- **Disabling compile caching cleanly:** Passing `--no-cache` injects `COMPILATION_CACHE_ENABLE_CACHING=NO` so Xcode skips compile caching even when a project enables it in `.pbxproj` build settings.
+- **Shared compilation cache cap:** `xclane` passes `COMPILATION_CACHE_LIMIT_SIZE=10G` (`compilationCacheLimitMB`), and daily housekeeping runs `xcrun llvm-cas --prune` (and resets if over 1.5× the limit when all slots are idle) so multi-generation CAS data stays bounded.
+
 ## Configuration
 
 User config lives at `~/.config/xclane/config.json` (or `$XCLANE_CONFIG`). Defaults:

@@ -8,6 +8,10 @@ public struct BuildFlavor: Codable, Sendable, Equatable {
     public let actionClass: String
     public let keySettingsHash: String
 
+    public var cacheKey: String {
+        "\(scheme ?? "")|\(configuration ?? "")|\(destinationFamily ?? "")|\(actionClass)|\(keySettingsHash)"
+    }
+
     public init(
         scheme: String?,
         configuration: String?,

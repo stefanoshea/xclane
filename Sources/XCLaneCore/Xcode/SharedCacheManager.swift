@@ -42,7 +42,11 @@ public enum SharedCacheManager {
             }
         }
 
-        if config.enableCompilationCache && !disableCache {
+        if disableCache {
+            if !result.contains(where: { $0.hasPrefix("COMPILATION_CACHE_ENABLE_CACHING=") }) {
+                result.append("COMPILATION_CACHE_ENABLE_CACHING=NO")
+            }
+        } else if config.enableCompilationCache {
             let hasEnableFlag = result.contains { $0.hasPrefix("COMPILATION_CACHE_ENABLE_CACHING=") }
             let hasCASPath = result.contains {
                 $0.hasPrefix("COMPILATION_CACHE_CAS_PATH=") || $0.hasPrefix("COMPILATION_CACHE_PATH=")
@@ -303,54 +307,89 @@ public enum SharedCacheManager {
         )
     }
 
-    public static func computePackageResolvedHash(in slotSrc: String) -> (hash: String?, revisions: Set<String>) {
+    public static func computePackageResolvedHash(
+        in slotSrc: String,
+        containerRelPath: String? = nil,
+        slotCwd: String? = nil
+    ) -> (hash: String?, revisions: Set<String>) {
         let fm = FileManager.default
         let normRoot = normalizePath(slotSrc)
         let prefix = normRoot == "/" ? "/" : normRoot + "/"
 
-        guard let enumerator = fm.enumerator(
-            at: URL(fileURLWithPath: normRoot),
-            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-            options: []
-        ) else {
+        guard let targetFullPath = resolveContainerPackageResolvedPath(
+            slotSrc: normRoot,
+            containerRelPath: containerRelPath,
+            slotCwd: slotCwd,
+            fileManager: fm
+        ), let data = try? Data(contentsOf: URL(fileURLWithPath: targetFullPath)) else {
             return (nil, [])
         }
 
-        var resolvedFiles: [(relPath: String, fullPath: String)] = []
-        while let fileURL = enumerator.nextObject() as? URL {
-            let name = fileURL.lastPathComponent
-            if WorktreeMirror.neverMirrored.contains(name) || name == "xcuserdata" {
-                enumerator.skipDescendants()
-                continue
-            }
-            if name == "Package.resolved" {
-                let full = normalizePath(fileURL.path)
-                let rel = full.hasPrefix(prefix) ? String(full.dropFirst(prefix.count)) : name
-                resolvedFiles.append((relPath: rel, fullPath: full))
-            }
-        }
+        let normTarget = normalizePath(targetFullPath)
+        let rel = normTarget.hasPrefix(prefix)
+            ? String(normTarget.dropFirst(prefix.count))
+            : URL(fileURLWithPath: normTarget).lastPathComponent
 
-        guard !resolvedFiles.isEmpty else {
-            return (nil, [])
-        }
-
-        resolvedFiles.sort { $0.relPath < $1.relPath }
         var hasher = SHA256()
-        var revisions = Set<String>()
-
-        for item in resolvedFiles {
-            guard let data = try? Data(contentsOf: URL(fileURLWithPath: item.fullPath)) else {
-                continue
-            }
-            hasher.update(data: Data(item.relPath.utf8))
-            hasher.update(data: Data([0]))
-            hasher.update(data: data)
-            hasher.update(data: Data([0]))
-            revisions.formUnion(extractResolvedRevisions(from: data))
-        }
+        hasher.update(data: Data(rel.utf8))
+        hasher.update(data: Data([0]))
+        hasher.update(data: data)
+        hasher.update(data: Data([0]))
 
         let digestHex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-        return (digestHex, revisions)
+        return (digestHex, extractResolvedRevisions(from: data))
+    }
+
+    private static func resolveContainerPackageResolvedPath(
+        slotSrc: String,
+        containerRelPath: String?,
+        slotCwd: String?,
+        fileManager fm: FileManager
+    ) -> String? {
+        if let containerRelPath, !containerRelPath.isEmpty {
+            let containerURL = containerRelPath.hasPrefix("/")
+                ? URL(fileURLWithPath: containerRelPath)
+                : URL(fileURLWithPath: slotSrc).appendingPathComponent(containerRelPath)
+            let resolvedURL: URL?
+            if containerRelPath.hasSuffix(".xcworkspace") {
+                resolvedURL = containerURL.appendingPathComponent("xcshareddata/swiftpm/Package.resolved")
+            } else if containerRelPath.hasSuffix(".xcodeproj") {
+                resolvedURL = containerURL.appendingPathComponent("project.xcworkspace/xcshareddata/swiftpm/Package.resolved")
+            } else {
+                resolvedURL = nil
+            }
+            if let resolvedURL, fm.fileExists(atPath: resolvedURL.path) {
+                return resolvedURL.path
+            }
+            return nil
+        }
+
+        let searchDir = normalizePath(slotCwd ?? slotSrc)
+        let directResolved = URL(fileURLWithPath: searchDir).appendingPathComponent("Package.resolved").path
+        if fm.fileExists(atPath: directResolved) {
+            return directResolved
+        }
+
+        let entries = ((try? fm.contentsOfDirectory(atPath: searchDir)) ?? []).sorted()
+        for entry in entries where entry.hasSuffix(".xcworkspace") {
+            let candidate = URL(fileURLWithPath: searchDir)
+                .appendingPathComponent(entry)
+                .appendingPathComponent("xcshareddata/swiftpm/Package.resolved")
+                .path
+            if fm.fileExists(atPath: candidate) {
+                return candidate
+            }
+        }
+        for entry in entries where entry.hasSuffix(".xcodeproj") {
+            let candidate = URL(fileURLWithPath: searchDir)
+                .appendingPathComponent(entry)
+                .appendingPathComponent("project.xcworkspace/xcshareddata/swiftpm/Package.resolved")
+                .path
+            if fm.fileExists(atPath: candidate) {
+                return candidate
+            }
+        }
+        return nil
     }
 
     public static func workspaceStateCoversRevisions(_ revisions: Set<String>, in slotDerivedData: String) -> Bool {

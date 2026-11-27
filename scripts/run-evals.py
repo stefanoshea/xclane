@@ -118,7 +118,7 @@ def eval_worktree_mirror_and_mtime(xclane_bin: str, sandbox: Path) -> tuple[bool
     if d1["syncedFiles"] < 1:
         return False, f"Expected >=1 synced file (Secrets.xcconfig), got syncedFiles={d1['syncedFiles']}"
     timings = d1.get("timings") or {}
-    if any(k not in timings for k in ("syncSeconds", "prepareSeconds", "commandSeconds", "writeBackSeconds")):
+    if any(k not in timings for k in ("syncSeconds", "prepareSeconds", "bootstrapSeconds", "commandSeconds", "writeBackSeconds")):
         return False, f"Missing phase timings in BuildSummary: {d1}"
 
     # Record mtimes inside slot 1

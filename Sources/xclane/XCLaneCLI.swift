@@ -188,7 +188,7 @@ struct XCLaneCLI {
                 if let storage = report.storage {
                     let mb = { (bytes: Int64) in bytes / (1024 * 1024) }
                     writeStdoutLine(
-                        "storage (physical): slots=\(mb(storage.slotsPhysicalBytes)) MB, cache=\(mb(storage.cachePhysicalBytes)) MB, logs=\(mb(storage.logsPhysicalBytes)) MB, simulators=\(mb(storage.simulatorsPhysicalBytes)) MB, total=\(mb(storage.totalPhysicalBytes)) MB"
+                        "storage (physical): slots=\(mb(storage.slotsPhysicalBytes)) MB, cache=\(mb(storage.cachePhysicalBytes)) MB (compilation=\(mb(storage.compilationCachePhysicalBytes)) MB, packages=\(mb(storage.packageCachePhysicalBytes)) MB), logs=\(mb(storage.logsPhysicalBytes)) MB, simulators=\(mb(storage.simulatorsPhysicalBytes)) MB, total=\(mb(storage.totalPhysicalBytes)) MB"
                     )
                 }
             }
@@ -833,6 +833,9 @@ struct XCLaneCLI {
                 writeStdoutLine("  \(loc)\(err.message)")
             }
         }
+        if summary.flavorSwitched == true {
+            writeStdoutLine("flavor switched: previous scheme=\(summary.previousFlavor?.scheme ?? "none")")
+        }
         if summary.warningCount > 0 {
             writeStdoutLine("warnings: \(summary.warningCount)")
         } else if summary.warningsComplete == false {
@@ -843,8 +846,8 @@ struct XCLaneCLI {
         }
         if let t = summary.timings {
             writeStdoutLine(String(
-                format: "timings: sync=%.2fs prepare=%.2fs cmd=%.2fs writeBack=%.2fs handout=%.2fs",
-                t.syncSeconds, t.prepareSeconds, t.commandSeconds, t.writeBackSeconds, t.handoutSeconds
+                format: "timings: sync=%.2fs prepare=%.2fs bootstrap=%.2fs cmd=%.2fs writeBack=%.2fs handout=%.2fs",
+                t.syncSeconds, t.prepareSeconds, t.bootstrapSeconds, t.commandSeconds, t.writeBackSeconds, t.handoutSeconds
             ))
         }
         if let logPath = summary.logPath {

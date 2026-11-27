@@ -67,7 +67,7 @@ def main() -> int:
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
 
-    xclane_bin = args.bin
+    xclane_bin = str(Path(args.bin).resolve())
     if not Path(xclane_bin).is_file():
         sys.stderr.write(f"Binary not found: {xclane_bin}\n")
         return 2

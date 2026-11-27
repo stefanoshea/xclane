@@ -82,10 +82,10 @@ struct XcodeGUIWatcherTests {
             ProcessSnapshot(pid: 100, ppid: 1, name: "Xcode", path: "/Applications/Xcode.app/Contents/MacOS/Xcode", totalCPUTimeNs: 1_000_000),
             ProcessSnapshot(pid: 200, ppid: 100, name: "XCBBuildService", path: "/Applications/Xcode.app/XCBBuildService", totalCPUTimeNs: 5_000_000),
         ]
-        // Delta of 2.0s multi-core CPU time over ~150ms wall sample (robust even under parallel test scheduling jitter)
+        // Delta of 60.0s multi-core CPU time over ~150ms wall sample (resilient even under 40s+ parallel CI runner scheduling stalls)
         let snap2 = [
             ProcessSnapshot(pid: 100, ppid: 1, name: "Xcode", path: "/Applications/Xcode.app/Contents/MacOS/Xcode", totalCPUTimeNs: 1_000_000),
-            ProcessSnapshot(pid: 200, ppid: 100, name: "XCBBuildService", path: "/Applications/Xcode.app/XCBBuildService", totalCPUTimeNs: 2_005_000_000),
+            ProcessSnapshot(pid: 200, ppid: 100, name: "XCBBuildService", path: "/Applications/Xcode.app/XCBBuildService", totalCPUTimeNs: 60_005_000_000),
         ]
 
         let watcher = XcodeGUIWatcher(

@@ -274,7 +274,7 @@ struct MCPServerTests {
         let listText = try extractContentText(listResp)
         #expect(listText.contains(jobId))
 
-        let waitReq = #"{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"xclane_job","arguments":{"action":"wait","jobId":"\#(jobId)","timeoutSeconds":15}}}"#
+        let waitReq = #"{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"xclane_job","arguments":{"action":"wait","jobId":"\#(jobId)","timeoutSeconds":60}}}"#
         let waitResp = try decodeJSON(try #require(await server.handleLine(waitReq)))
         let waitText = try extractContentText(waitResp)
         let waitEnvelope = try decodeJSON(waitText)

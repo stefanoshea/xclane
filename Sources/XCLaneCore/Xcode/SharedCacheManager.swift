@@ -1,5 +1,25 @@
+import CryptoKit
 import Darwin
 import Foundation
+
+public struct SourcePackagesBootstrapResult: Sendable, Equatable {
+    public let bootstrapped: Bool
+    public let sourceDescription: String?
+    public let donorPackageResolvedHash: String?
+    public let fromXcodeDerivedData: Bool
+
+    public init(
+        bootstrapped: Bool = false,
+        sourceDescription: String? = nil,
+        donorPackageResolvedHash: String? = nil,
+        fromXcodeDerivedData: Bool = false
+    ) {
+        self.bootstrapped = bootstrapped
+        self.sourceDescription = sourceDescription
+        self.donorPackageResolvedHash = donorPackageResolvedHash
+        self.fromXcodeDerivedData = fromXcodeDerivedData
+    }
+}
 
 public enum SharedCacheManager {
     public static func injectCacheArgs(
@@ -69,8 +89,10 @@ public enum SharedCacheManager {
     public static func bootstrapSourcePackagesIfNeeded(
         repo: RepoIdentity,
         targetSlot: SlotPaths,
-        slotCount: Int
-    ) -> Bool {
+        slotCount: Int,
+        containerRelPath: String? = nil,
+        xcodeDerivedDataRoot: String? = nil
+    ) -> SourcePackagesBootstrapResult {
         let fm = FileManager.default
         let targetSP = URL(fileURLWithPath: targetSlot.derivedData)
             .appendingPathComponent("SourcePackages")
@@ -78,51 +100,314 @@ public enum SharedCacheManager {
         let targetCheckouts = targetSP.appendingPathComponent("checkouts").path
 
         if fm.fileExists(atPath: targetRepos) || fm.fileExists(atPath: targetCheckouts) {
+            return SourcePackagesBootstrapResult()
+        }
+
+        if slotCount > 1 {
+            for n in 1...slotCount where n != targetSlot.n {
+                let candidateSlot = repo.slotPaths(n)
+                if KernelLock.isHeld(lockPath: candidateSlot.lock) {
+                    continue
+                }
+
+                let candidateSP = URL(fileURLWithPath: candidateSlot.derivedData)
+                    .appendingPathComponent("SourcePackages")
+                let subdirs = ["repositories", "checkouts", "artifacts"]
+                let existingSubdirs = subdirs.filter { name in
+                    var isDir: ObjCBool = false
+                    let path = candidateSP.appendingPathComponent(name).path
+                    return fm.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
+                }
+                guard !existingSubdirs.isEmpty else {
+                    continue
+                }
+
+                try? fm.createDirectory(at: targetSP, withIntermediateDirectories: true)
+                var clonedAny = false
+                for name in existingSubdirs {
+                    let srcPath = candidateSP.appendingPathComponent(name).path
+                    let dstPath = targetSP.appendingPathComponent(name).path
+                    if !fm.fileExists(atPath: dstPath), Darwin.clonefile(srcPath, dstPath, 0) == 0 {
+                        clonedAny = true
+                    }
+                }
+
+                if clonedAny {
+                    let candidateState = candidateSP.appendingPathComponent("workspace-state.json").path
+                    let targetState = targetSP.appendingPathComponent("workspace-state.json")
+                    if let rawData = try? Data(contentsOf: URL(fileURLWithPath: candidateState)),
+                       let rewritten = rewriteWorkspaceStateData(rawData, fromSlot: candidateSlot, toSlot: targetSlot)
+                    {
+                        try? rewritten.write(to: targetState, options: .atomic)
+                    }
+                    let donorState = SlotState.load(from: candidateSlot.state)
+                    return SourcePackagesBootstrapResult(
+                        bootstrapped: true,
+                        sourceDescription: "slot \(n)",
+                        donorPackageResolvedHash: donorState.packageResolvedHash,
+                        fromXcodeDerivedData: false
+                    )
+                }
+            }
+        }
+
+        return bootstrapFromXcodeDerivedData(
+            repo: repo,
+            targetSlot: targetSlot,
+            containerRelPath: containerRelPath,
+            xcodeDerivedDataRoot: xcodeDerivedDataRoot
+        )
+    }
+
+    private static func bootstrapFromXcodeDerivedData(
+        repo: RepoIdentity,
+        targetSlot: SlotPaths,
+        containerRelPath: String?,
+        xcodeDerivedDataRoot: String?
+    ) -> SourcePackagesBootstrapResult {
+        let fm = FileManager.default
+        let ddRoot = xcodeDerivedDataRoot
+            ?? URL(fileURLWithPath: XCLaneLayout.effectiveHome())
+                .appendingPathComponent("Library/Developer/Xcode/DerivedData")
+                .path
+        guard fm.fileExists(atPath: ddRoot),
+              let entries = try? fm.contentsOfDirectory(atPath: ddRoot)
+        else {
+            return SourcePackagesBootstrapResult()
+        }
+
+        let canonicalSlotsDir = normalizePath(URL(fileURLWithPath: repo.slotsDir).resolvingSymlinksInPath().path)
+        var rawWorktrees: [String] = [repo.worktree, repo.main]
+        if fm.fileExists(atPath: repo.main) {
+            rawWorktrees.append(contentsOf: GitClient.listWorktreePaths(in: repo.main))
+        }
+        var worktreeRoots: [String] = []
+        var seenRoots = Set<String>()
+        for raw in rawWorktrees where !raw.isEmpty {
+            let norm = normalizePath(URL(fileURLWithPath: raw).resolvingSymlinksInPath().path)
+            if norm == canonicalSlotsDir || norm.hasPrefix(canonicalSlotsDir + "/") {
+                continue
+            }
+            if seenRoots.insert(norm).inserted {
+                worktreeRoots.append(norm)
+            }
+        }
+        guard !worktreeRoots.isEmpty else {
+            return SourcePackagesBootstrapResult()
+        }
+
+        struct DonorCandidate {
+            let ddPath: String
+            let donorWorktreeRoot: String
+            let stateMtime: Date
+            let subdirs: [String]
+        }
+
+        var candidates: [DonorCandidate] = []
+        let skipDirs: Set<String> = ["ModuleCache", "CompilationCache", "SDKStatCaches", "SymbolCache.noindex"]
+
+        for entry in entries.sorted() {
+            if entry.hasPrefix(".") || skipDirs.contains(entry) {
+                continue
+            }
+            let ddPath = URL(fileURLWithPath: ddRoot).appendingPathComponent(entry).path
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: ddPath, isDirectory: &isDir), isDir.boolValue else {
+                continue
+            }
+
+            let infoPlistPath = URL(fileURLWithPath: ddPath).appendingPathComponent("info.plist").path
+            guard let plistData = try? Data(contentsOf: URL(fileURLWithPath: infoPlistPath)),
+                  let plist = (try? PropertyListSerialization.propertyList(from: plistData, format: nil)) as? [String: Any],
+                  let workspacePath = plist["WorkspacePath"] as? String,
+                  !workspacePath.isEmpty
+            else {
+                continue
+            }
+
+            let normWorkspace = normalizePath(workspacePath)
+            guard let matchedWorktree = matchWorktreeRoot(
+                workspacePath: normWorkspace,
+                containerRelPath: containerRelPath,
+                worktreeRoots: worktreeRoots
+            ) else {
+                continue
+            }
+
+            let spURL = URL(fileURLWithPath: ddPath).appendingPathComponent("SourcePackages")
+            let statePath = spURL.appendingPathComponent("workspace-state.json").path
+            guard fm.fileExists(atPath: statePath) else {
+                continue
+            }
+
+            let subdirs = ["repositories", "checkouts", "artifacts"].filter { name in
+                var subIsDir: ObjCBool = false
+                let path = spURL.appendingPathComponent(name).path
+                return fm.fileExists(atPath: path, isDirectory: &subIsDir) && subIsDir.boolValue
+            }
+            guard !subdirs.isEmpty else {
+                continue
+            }
+
+            let mtime = (try? fm.attributesOfItem(atPath: statePath)[.modificationDate] as? Date) ?? .distantPast
+            candidates.append(
+                DonorCandidate(
+                    ddPath: ddPath,
+                    donorWorktreeRoot: matchedWorktree,
+                    stateMtime: mtime,
+                    subdirs: subdirs
+                )
+            )
+        }
+
+        guard let best = candidates.sorted(by: { $0.stateMtime > $1.stateMtime }).first else {
+            return SourcePackagesBootstrapResult()
+        }
+
+        let targetSP = URL(fileURLWithPath: targetSlot.derivedData).appendingPathComponent("SourcePackages")
+        let donorSP = URL(fileURLWithPath: best.ddPath).appendingPathComponent("SourcePackages")
+        try? fm.createDirectory(at: targetSP, withIntermediateDirectories: true)
+
+        var clonedAny = false
+        for name in best.subdirs {
+            let srcPath = donorSP.appendingPathComponent(name).path
+            let dstPath = targetSP.appendingPathComponent(name).path
+            if !fm.fileExists(atPath: dstPath), Darwin.clonefile(srcPath, dstPath, 0) == 0 {
+                clonedAny = true
+            }
+        }
+        guard clonedAny else {
+            return SourcePackagesBootstrapResult()
+        }
+
+        let donorStatePath = donorSP.appendingPathComponent("workspace-state.json").path
+        let targetStateURL = targetSP.appendingPathComponent("workspace-state.json")
+        if let rawData = try? Data(contentsOf: URL(fileURLWithPath: donorStatePath)),
+           let rewritten = rewriteWorkspaceStateData(
+               rawData,
+               pathPairs: [
+                   (from: best.ddPath, to: targetSlot.derivedData),
+                   (from: best.donorWorktreeRoot, to: targetSlot.src),
+               ]
+           )
+        {
+            try? rewritten.write(to: targetStateURL, options: .atomic)
+        }
+
+        let label = URL(fileURLWithPath: best.ddPath).lastPathComponent
+        return SourcePackagesBootstrapResult(
+            bootstrapped: true,
+            sourceDescription: "Xcode DerivedData (\(label))",
+            donorPackageResolvedHash: nil,
+            fromXcodeDerivedData: true
+        )
+    }
+
+    public static func computePackageResolvedHash(in slotSrc: String) -> (hash: String?, revisions: Set<String>) {
+        let fm = FileManager.default
+        let normRoot = normalizePath(slotSrc)
+        let prefix = normRoot == "/" ? "/" : normRoot + "/"
+
+        guard let enumerator = fm.enumerator(
+            at: URL(fileURLWithPath: normRoot),
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: []
+        ) else {
+            return (nil, [])
+        }
+
+        var resolvedFiles: [(relPath: String, fullPath: String)] = []
+        while let fileURL = enumerator.nextObject() as? URL {
+            let name = fileURL.lastPathComponent
+            if WorktreeMirror.neverMirrored.contains(name) || name == "xcuserdata" {
+                enumerator.skipDescendants()
+                continue
+            }
+            if name == "Package.resolved" {
+                let full = normalizePath(fileURL.path)
+                let rel = full.hasPrefix(prefix) ? String(full.dropFirst(prefix.count)) : name
+                resolvedFiles.append((relPath: rel, fullPath: full))
+            }
+        }
+
+        guard !resolvedFiles.isEmpty else {
+            return (nil, [])
+        }
+
+        resolvedFiles.sort { $0.relPath < $1.relPath }
+        var hasher = SHA256()
+        var revisions = Set<String>()
+
+        for item in resolvedFiles {
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: item.fullPath)) else {
+                continue
+            }
+            hasher.update(data: Data(item.relPath.utf8))
+            hasher.update(data: Data([0]))
+            hasher.update(data: data)
+            hasher.update(data: Data([0]))
+            revisions.formUnion(extractResolvedRevisions(from: data))
+        }
+
+        let digestHex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return (digestHex, revisions)
+    }
+
+    public static func workspaceStateCoversRevisions(_ revisions: Set<String>, in slotDerivedData: String) -> Bool {
+        guard !revisions.isEmpty else { return false }
+        let statePath = URL(fileURLWithPath: slotDerivedData)
+            .appendingPathComponent("SourcePackages/workspace-state.json")
+            .path
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: statePath)),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let object = root["object"] as? [String: Any],
+              let deps = object["dependencies"] as? [[String: Any]]
+        else {
             return false
         }
 
-        guard slotCount > 1 else { return false }
-
-        for n in 1...slotCount where n != targetSlot.n {
-            let candidateSlot = repo.slotPaths(n)
-            if KernelLock.isHeld(lockPath: candidateSlot.lock) {
-                continue
-            }
-
-            let candidateSP = URL(fileURLWithPath: candidateSlot.derivedData)
-                .appendingPathComponent("SourcePackages")
-            let subdirs = ["repositories", "checkouts", "artifacts"]
-            let existingSubdirs = subdirs.filter { name in
-                var isDir: ObjCBool = false
-                let path = candidateSP.appendingPathComponent(name).path
-                return fm.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
-            }
-            guard !existingSubdirs.isEmpty else {
-                continue
-            }
-
-            try? fm.createDirectory(at: targetSP, withIntermediateDirectories: true)
-            var clonedAny = false
-            for name in existingSubdirs {
-                let srcPath = candidateSP.appendingPathComponent(name).path
-                let dstPath = targetSP.appendingPathComponent(name).path
-                if !fm.fileExists(atPath: dstPath), Darwin.clonefile(srcPath, dstPath, 0) == 0 {
-                    clonedAny = true
-                }
-            }
-
-            if clonedAny {
-                let candidateState = candidateSP.appendingPathComponent("workspace-state.json").path
-                let targetState = targetSP.appendingPathComponent("workspace-state.json")
-                if let rawData = try? Data(contentsOf: URL(fileURLWithPath: candidateState)),
-                   let rewritten = rewriteWorkspaceStateData(rawData, fromSlot: candidateSlot, toSlot: targetSlot)
-                {
-                    try? rewritten.write(to: targetState, options: .atomic)
-                }
-                return true
+        var availableRevisions = Set<String>()
+        for dep in deps {
+            if let state = dep["state"] as? [String: Any],
+               let checkoutState = state["checkoutState"] as? [String: Any],
+               let rev = checkoutState["revision"] as? String,
+               !rev.isEmpty
+            {
+                availableRevisions.insert(rev)
             }
         }
+        return revisions.isSubset(of: availableRevisions)
+    }
 
+    public static func shouldSkipPackageUpdates(
+        args: [String],
+        slotDerivedData: String,
+        currentResolvedHash: String?,
+        currentRevisions: Set<String>,
+        recordedResolvedHash: String?,
+        bootstrappedFromXcode: Bool
+    ) -> Bool {
+        let overrideFlags: Set<String> = [
+            "-resolvePackageDependencies",
+            "-skipPackageUpdates",
+            "-onlyUsePackageVersionsFromResolvedFile",
+            "-disableAutomaticPackageResolution",
+        ]
+        if args.contains(where: { overrideFlags.contains($0) }) {
+            return false
+        }
+        let statePath = URL(fileURLWithPath: slotDerivedData)
+            .appendingPathComponent("SourcePackages/workspace-state.json")
+            .path
+        guard FileManager.default.fileExists(atPath: statePath) else {
+            return false
+        }
+        if let currentResolvedHash, currentResolvedHash == recordedResolvedHash {
+            return true
+        }
+        if bootstrappedFromXcode && workspaceStateCoversRevisions(currentRevisions, in: slotDerivedData) {
+            return true
+        }
         return false
     }
 
@@ -131,18 +416,26 @@ public enum SharedCacheManager {
         fromSlot: SlotPaths,
         toSlot: SlotPaths
     ) -> Data? {
+        rewriteWorkspaceStateData(
+            data,
+            pathPairs: [
+                (from: fromSlot.src, to: toSlot.src),
+                (from: fromSlot.derivedData, to: toSlot.derivedData),
+            ]
+        )
+    }
+
+    static func rewriteWorkspaceStateData(
+        _ data: Data,
+        pathPairs: [(from: String, to: String)]
+    ) -> Data? {
         guard let root = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
             return nil
         }
 
-        let pairs: [(from: String, to: String)] = [
-            (fromSlot.src, toSlot.src),
-            (fromSlot.derivedData, toSlot.derivedData),
-        ]
-
         func rewriteString(_ value: String) -> String {
             var current = value
-            for pair in pairs {
+            for pair in pathPairs {
                 for fromVariant in pathVariants(pair.from) {
                     current = current.replacingOccurrences(of: fromVariant, with: pair.to)
                 }
@@ -173,6 +466,65 @@ public enum SharedCacheManager {
             withJSONObject: rewritten,
             options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         )
+    }
+
+    private static func matchWorktreeRoot(
+        workspacePath: String,
+        containerRelPath: String?,
+        worktreeRoots: [String]
+    ) -> String? {
+        let workspaceVariants = pathVariants(workspacePath)
+        for wt in worktreeRoots {
+            for wtVariant in pathVariants(wt) {
+                if let rel = containerRelPath {
+                    let expected = URL(fileURLWithPath: wtVariant).appendingPathComponent(rel).standardizedFileURL.path
+                    if workspaceVariants.contains(expected) {
+                        return wt
+                    }
+                } else {
+                    let prefix = wtVariant == "/" ? "/" : wtVariant + "/"
+                    if workspaceVariants.contains(where: { $0.hasPrefix(prefix) }) {
+                        return wt
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func extractResolvedRevisions(from data: Data) -> Set<String> {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return []
+        }
+        let pinsArray: [[String: Any]]
+        if let v2Pins = root["pins"] as? [[String: Any]] {
+            pinsArray = v2Pins
+        } else if let obj = root["object"] as? [String: Any],
+                  let v1Pins = obj["pins"] as? [[String: Any]]
+        {
+            pinsArray = v1Pins
+        } else {
+            return []
+        }
+
+        var revs = Set<String>()
+        for pin in pinsArray {
+            if let state = pin["state"] as? [String: Any],
+               let rev = state["revision"] as? String,
+               !rev.isEmpty
+            {
+                revs.insert(rev)
+            }
+        }
+        return revs
+    }
+
+    private static func normalizePath(_ path: String) -> String {
+        let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
+        if standardized.count > 1, standardized.hasSuffix("/") {
+            return String(standardized.dropLast())
+        }
+        return standardized
     }
 
     private static func pathVariants(_ path: String) -> [String] {

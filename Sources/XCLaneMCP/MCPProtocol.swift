@@ -216,7 +216,7 @@ public struct JSONRPCNotification: Encodable, Sendable {
 }
 
 public enum MCPProtocol {
-    public static let supportedProtocolVersions = ["2025-03-26", "2024-11-05"]
+    public static let supportedProtocolVersions = ["2025-06-18", "2025-03-26", "2024-11-05"]
     public static let defaultProtocolVersion = "2024-11-05"
 
     public static func negotiateProtocolVersion(_ requested: String?) -> String {

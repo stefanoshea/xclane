@@ -30,7 +30,7 @@ struct MCPServerTests {
         return try #require(items.first?.objectValue?["text"]?.stringValue)
     }
 
-    @Test("Initialize negotiates 2024-11-05 and 2025-03-26 protocol versions")
+    @Test("Initialize negotiates 2024-11-05, 2025-03-26, and 2025-06-18 protocol versions")
     func initializeNegotiation() async throws {
         let (server, tempDir) = makeIsolatedServer()
         defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -41,6 +41,11 @@ struct MCPServerTests {
         #expect(obj1["jsonrpc"] == .string("2.0"))
         #expect(obj1["id"] == .int(1))
         #expect(obj1["result"]?.objectValue?["protocolVersion"] == .string("2025-03-26"))
+
+        let req202506 = #"{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#
+        let respLine3 = try #require(await server.handleLine(req202506))
+        let obj3 = try decodeJSON(respLine3)
+        #expect(obj3["result"]?.objectValue?["protocolVersion"] == .string("2025-06-18"))
 
         let req2024 = #"{"jsonrpc":"2.0","id":"init-2","method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#
         let respLine2 = try #require(await server.handleLine(req2024))

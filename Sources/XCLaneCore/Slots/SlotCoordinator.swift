@@ -315,24 +315,26 @@ public struct SlotCoordinator: Sendable {
         onStatus?("Slot \(slotPaths.n) acquired (\(initialState.head == nil ? "cold" : "warm"))")
 
         // 5) Ensure locked detached git worktree, sync files, save state, run PrepareRunner
+        let isWarmSlot = (initialState.head != nil)
         Housekeeping.recordRepo(repo)
+        let syncStart = Date()
         try GitClient.ensureDetachedWorktree(
             repoWorktree: repo.worktree,
             slotSrc: slotPaths.src,
             head: head,
-            cleanUntracked: initialState.head == nil
+            cleanUntracked: !isWarmSlot
         )
 
         var state = initialState
         let sameWorktree = (state.source == repo.worktree)
-        let syncStart = Date()
         let syncResult = try WorktreeMirror.syncInto(
             worktree: repo.worktree,
             head: head,
             slotSrc: slotPaths.src,
             files: &state.files,
             includeIgnored: projectConfig.sync.includeIgnored,
-            sameWorktree: sameWorktree
+            sameWorktree: sameWorktree,
+            precomputedDirty: currentDirty
         )
         let syncElapsed = Date().timeIntervalSince(syncStart)
         onStatus?("Slot \(slotPaths.n): synced \(syncResult.copied) changed file(s) (\(syncResult.skippedOIDHit) OID-skipped) in \(String(format: "%.2fs", syncElapsed))")
@@ -366,6 +368,7 @@ public struct SlotCoordinator: Sendable {
         env["XCLANE_SLOT"] = "\(slotPaths.n)"
         env["XCLANE_DERIVED_DATA"] = slotPaths.derivedData
 
+        let prepareStart = Date()
         _ = try PrepareRunner.runIfNeeded(
             slotSrc: slotPaths.src,
             projectConfig: projectConfig,
@@ -373,14 +376,24 @@ public struct SlotCoordinator: Sendable {
             state: &state,
             onLog: onStatus
         )
+        let prepareElapsed = Date().timeIntervalSince(prepareStart)
         try state.save(to: slotPaths.state)
 
         // 6) Bootstrap shared SourcePackages, inject shared cache args, acquire simulator lease
-        SharedCacheManager.bootstrapSourcePackagesIfNeeded(
+        let bootstrapResult = SharedCacheManager.bootstrapSourcePackagesIfNeeded(
             repo: repo,
             targetSlot: slotPaths,
-            slotCount: config.slots
+            slotCount: config.slots,
+            containerRelPath: rewritten.containerRelativePath
         )
+        if bootstrapResult.bootstrapped, let desc = bootstrapResult.sourceDescription {
+            onStatus?("Slot \(slotPaths.n): bootstrapped SourcePackages from \(desc)")
+        }
+        if let donorHash = bootstrapResult.donorPackageResolvedHash, state.packageResolvedHash == nil {
+            state.packageResolvedHash = donorHash
+        }
+
+        let (pkgHash, pkgRevs) = SharedCacheManager.computePackageResolvedHash(in: slotPaths.src)
 
         var finalArgs = SharedCacheManager.injectCacheArgs(
             into: rewritten.args,
@@ -388,6 +401,19 @@ public struct SlotCoordinator: Sendable {
             config: config,
             disableCache: request.noCache
         )
+
+        if SharedCacheManager.shouldSkipPackageUpdates(
+            args: finalArgs,
+            slotDerivedData: slotPaths.derivedData,
+            currentResolvedHash: pkgHash,
+            currentRevisions: pkgRevs,
+            recordedResolvedHash: state.packageResolvedHash,
+            bootstrappedFromXcode: bootstrapResult.fromXcodeDerivedData
+        ) {
+            finalArgs.append(contentsOf: ["-skipPackageUpdates", "-onlyUsePackageVersionsFromResolvedFile"])
+        } else if pkgHash != nil {
+            onStatus?("Slot \(slotPaths.n): resolving Swift packages from network (cold slot or Package.resolved changed)...")
+        }
 
         var simLease: SimulatorLease?
         defer { simLease?.release() }
@@ -494,6 +520,7 @@ public struct SlotCoordinator: Sendable {
         let stallTimeout = request.stallTimeoutSeconds ?? config.stallTimeoutSeconds
         onStatus?("Slot \(slotPaths.n): running xcodebuild (log: \(logPath))")
 
+        let commandStart = Date()
         let processOut = try await ProcessRunner.runStreaming(
             argv: ["xcodebuild"] + finalArgs,
             cwd: rewritten.cwd,
@@ -504,17 +531,27 @@ public struct SlotCoordinator: Sendable {
             onStdout: onStdout,
             onStderr: onStderr
         )
+        let commandElapsed = Date().timeIntervalSince(commandStart)
 
         // 8) Write-back & product handout + UUID-cached dSYMs
+        let writeBackStart = Date()
         _ = try? WorktreeMirror.writeBack(
             slotSrc: slotPaths.src,
             worktree: repo.worktree,
             files: &state.files,
             terminatedBySignal: processOut.terminatedBySignal
         )
+        let writeBackElapsed = Date().timeIntervalSince(writeBackStart)
+        if processOut.exitCode == 0 {
+            let postPkg = SharedCacheManager.computePackageResolvedHash(in: slotPaths.src)
+            if let postHash = postPkg.hash {
+                state.packageResolvedHash = postHash
+            }
+        }
         state.usedAtEpochMs = Int64(Date().timeIntervalSince1970 * 1000)
         try? state.save(to: slotPaths.state)
 
+        let handoutStart = Date()
         var handedOutProducts: [String] = []
         if processOut.exitCode == 0 {
             if let productsDir = request.productsDir {
@@ -561,10 +598,19 @@ public struct SlotCoordinator: Sendable {
                 }
             }
         }
+        let handoutElapsed = Date().timeIntervalSince(handoutStart)
 
         // 9) Parse diagnostics into BuildSummary
         let combined = processOut.stdout + "\n" + processOut.stderr
         let parsed = DiagnosticParser.parse(output: combined)
+        let warningsComplete = !isWarmSlot || rewritten.flavor.actionClass == "clean"
+        let timings = BuildTimings(
+            syncSeconds: syncElapsed,
+            prepareSeconds: prepareElapsed,
+            commandSeconds: commandElapsed,
+            writeBackSeconds: writeBackElapsed,
+            handoutSeconds: handoutElapsed
+        )
 
         return BuildSummary(
             ok: processOut.exitCode == 0,
@@ -576,6 +622,9 @@ public struct SlotCoordinator: Sendable {
             simulator: simLease.map { "\($0.name) (\($0.udid))" },
             errors: parsed.errors,
             warnings: parsed.warnings,
+            warningsComplete: warningsComplete,
+            cacheWarnings: parsed.cacheWarnings,
+            timings: timings,
             tests: parsed.tests,
             products: handedOutProducts,
             logPath: logPath
@@ -644,6 +693,7 @@ public struct SlotCoordinator: Sendable {
 
         // 5) Worktree + mirror + prepare
         Housekeeping.recordRepo(repo)
+        let syncStart = Date()
         try GitClient.ensureDetachedWorktree(
             repoWorktree: repo.worktree,
             slotSrc: slotPaths.src,
@@ -659,8 +709,10 @@ public struct SlotCoordinator: Sendable {
             slotSrc: slotPaths.src,
             files: &state.files,
             includeIgnored: projectConfig.sync.includeIgnored,
-            sameWorktree: sameWorktree
+            sameWorktree: sameWorktree,
+            precomputedDirty: currentDirty
         )
+        let syncElapsed = Date().timeIntervalSince(syncStart)
 
         state.source = repo.worktree
         state.head = head
@@ -674,6 +726,7 @@ public struct SlotCoordinator: Sendable {
         env["XCLANE_DERIVED_DATA"] = slotPaths.derivedData
         env["XCLANE_WORKTREE"] = repo.worktree
 
+        let prepareStart = Date()
         _ = try PrepareRunner.runIfNeeded(
             slotSrc: slotPaths.src,
             projectConfig: projectConfig,
@@ -681,6 +734,7 @@ public struct SlotCoordinator: Sendable {
             state: &state,
             onLog: onStatus
         )
+        let prepareElapsed = Date().timeIntervalSince(prepareStart)
         try state.save(to: slotPaths.state)
 
         // 6) Run streaming command
@@ -688,6 +742,7 @@ public struct SlotCoordinator: Sendable {
         let mapper = OutputPathMapper(slotSrc: slotPaths.src, worktree: repo.worktree)
         let stallTimeout = request.stallTimeoutSeconds ?? config.stallTimeoutSeconds
 
+        let commandStart = Date()
         let processOut = try await ProcessRunner.runStreaming(
             argv: request.command,
             cwd: slotCwd,
@@ -698,18 +753,27 @@ public struct SlotCoordinator: Sendable {
             onStdout: onStdout,
             onStderr: onStderr
         )
+        let commandElapsed = Date().timeIntervalSince(commandStart)
 
         // 7) Write-back
+        let writeBackStart = Date()
         _ = try? WorktreeMirror.writeBack(
             slotSrc: slotPaths.src,
             worktree: repo.worktree,
             files: &state.files,
             terminatedBySignal: processOut.terminatedBySignal
         )
+        let writeBackElapsed = Date().timeIntervalSince(writeBackStart)
         state.usedAtEpochMs = Int64(Date().timeIntervalSince1970 * 1000)
         try? state.save(to: slotPaths.state)
 
         let parsed = DiagnosticParser.parse(output: processOut.stdout + "\n" + processOut.stderr)
+        let timings = BuildTimings(
+            syncSeconds: syncElapsed,
+            prepareSeconds: prepareElapsed,
+            commandSeconds: commandElapsed,
+            writeBackSeconds: writeBackElapsed
+        )
         return BuildSummary(
             ok: processOut.exitCode == 0,
             exitCode: processOut.exitCode,
@@ -719,6 +783,8 @@ public struct SlotCoordinator: Sendable {
             compiledSwiftFiles: parsed.compiledSwiftFiles,
             errors: parsed.errors,
             warnings: parsed.warnings,
+            cacheWarnings: parsed.cacheWarnings,
+            timings: timings,
             tests: parsed.tests,
             logPath: logPath
         )

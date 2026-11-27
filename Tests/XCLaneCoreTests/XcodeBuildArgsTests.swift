@@ -460,7 +460,7 @@ struct XcodeBuildArgsTests {
             targetSlot: slot2,
             slotCount: 3
         )
-        #expect(!skippedWhileLocked)
+        #expect(!skippedWhileLocked.bootstrapped)
         donorLock.release()
 
         // Once unlocked, bootstrapping clones checkouts, artifacts, repositories, and rewrites workspace-state.json for slot2
@@ -469,7 +469,7 @@ struct XcodeBuildArgsTests {
             targetSlot: slot2,
             slotCount: 3
         )
-        #expect(didBootstrap)
+        #expect(didBootstrap.bootstrapped)
 
         let sp2 = URL(fileURLWithPath: slot2.derivedData).appendingPathComponent("SourcePackages")
         for sub in ["repositories", "checkouts", "artifacts"] {
@@ -484,7 +484,185 @@ struct XcodeBuildArgsTests {
         #expect(reparsed?["object"] != nil)
 
         // Second call into already-populated slot2 returns false
-        #expect(!SharedCacheManager.bootstrapSourcePackagesIfNeeded(repo: repo, targetSlot: slot2, slotCount: 3))
+        #expect(!SharedCacheManager.bootstrapSourcePackagesIfNeeded(repo: repo, targetSlot: slot2, slotCount: 3).bootstrapped)
         _ = slot3
+    }
+
+    @Test("bootstrapSourcePackagesIfNeeded seeds Slot 1 read-only from Xcode DerivedData")
+    func bootstrapSlot1FromXcodeDerivedData() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xclane-xcode-dd-bootstrap-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let fm = FileManager.default
+
+        let mainWT = tmp.appendingPathComponent("main-wt").path
+        let currentWT = tmp.appendingPathComponent("feature-wt").path
+        try fm.createDirectory(atPath: mainWT, withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: currentWT, withIntermediateDirectories: true)
+
+        let repo = RepoIdentity(
+            worktree: currentWT,
+            main: mainWT,
+            dir: tmp.appendingPathComponent("xclane-repo").path
+        )
+        let slot1 = repo.slotPaths(1)
+
+        // Mock Xcode DerivedData with two folders: an unrelated app and a matching workspace
+        let xcodeDD = tmp.appendingPathComponent("XcodeDerivedData")
+        let donorDD = xcodeDD.appendingPathComponent("MyApp-abcdef1234")
+        let donorSP = donorDD.appendingPathComponent("SourcePackages")
+        try fm.createDirectory(at: donorSP.appendingPathComponent("checkouts"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: donorSP.appendingPathComponent("repositories"), withIntermediateDirectories: true)
+        try Data("remote-pkg\n".utf8).write(to: donorSP.appendingPathComponent("checkouts/pkg.txt"))
+
+        let infoPlist: [String: Any] = [
+            "WorkspacePath": "\(mainWT)/apple/MyApp.xcworkspace",
+        ]
+        let plistData = try PropertyListSerialization.data(fromPropertyList: infoPlist, format: .xml, options: 0)
+        try plistData.write(to: donorDD.appendingPathComponent("info.plist"))
+
+        let donorStateObj: [String: Any] = [
+            "object": [
+                "dependencies": [
+                    [
+                        "packageRef": [
+                            "location": "\(mainWT)/Packages/LocalKit",
+                            "name": "LocalKit",
+                        ],
+                        "state": [
+                            "name": "fileSystem",
+                            "path": "\(mainWT)/Packages/LocalKit",
+                        ],
+                    ],
+                    [
+                        "packageRef": [
+                            "location": "https://example.com/RemoteKit.git",
+                            "name": "RemoteKit",
+                        ],
+                        "state": [
+                            "checkoutState": [
+                                "revision": "deadbeef1234567890",
+                            ],
+                            "name": "revision",
+                        ],
+                    ],
+                ],
+                "artifacts": [
+                    ["path": "\(donorDD.path)/SourcePackages/artifacts/Bin.xcframework"],
+                ],
+            ],
+        ]
+        let donorStateData = try JSONSerialization.data(withJSONObject: donorStateObj, options: [.prettyPrinted, .withoutEscapingSlashes])
+        try donorStateData.write(to: donorSP.appendingPathComponent("workspace-state.json"))
+
+        let res = SharedCacheManager.bootstrapSourcePackagesIfNeeded(
+            repo: repo,
+            targetSlot: slot1,
+            slotCount: 3,
+            containerRelPath: "apple/MyApp.xcworkspace",
+            xcodeDerivedDataRoot: xcodeDD.path
+        )
+        #expect(res.bootstrapped)
+        #expect(res.fromXcodeDerivedData)
+
+        let slot1SP = URL(fileURLWithPath: slot1.derivedData).appendingPathComponent("SourcePackages")
+        #expect(fm.fileExists(atPath: slot1SP.appendingPathComponent("checkouts/pkg.txt").path))
+
+        let slot1StateText = try String(contentsOf: slot1SP.appendingPathComponent("workspace-state.json"), encoding: .utf8)
+        #expect(slot1StateText.contains("\(slot1.src)/Packages/LocalKit"))
+        #expect(slot1StateText.contains("\(slot1.derivedData)/SourcePackages/artifacts/Bin.xcframework"))
+        #expect(!slot1StateText.contains(mainWT))
+        #expect(!slot1StateText.contains(donorDD.path))
+
+        // Xcode's own DerivedData workspace-state.json MUST stay completely untouched
+        let originalDonorText = try String(contentsOf: donorSP.appendingPathComponent("workspace-state.json"), encoding: .utf8)
+        #expect(originalDonorText.contains(mainWT))
+        #expect(!originalDonorText.contains(slot1.src))
+    }
+
+    @Test("Package.resolved hashing and workspace-state revision coverage gate offline resolution")
+    func packageResolvedOfflineGating() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xclane-pkg-resolved-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let fm = FileManager.default
+
+        let slotSrc = tmp.appendingPathComponent("slot/src")
+        let slotDD = tmp.appendingPathComponent("slot/DerivedData")
+        let swiftpmDir = slotSrc.appendingPathComponent("App.xcworkspace/xcshareddata/swiftpm")
+        try fm.createDirectory(at: swiftpmDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: slotDD.appendingPathComponent("SourcePackages"), withIntermediateDirectories: true)
+
+        let resolvedV2: [String: Any] = [
+            "pins": [
+                [
+                    "identity": "remotekit",
+                    "state": ["revision": "abc123def456", "version": "1.2.3"],
+                ],
+            ],
+            "version": 2,
+        ]
+        try JSONSerialization.data(withJSONObject: resolvedV2, options: [.prettyPrinted])
+            .write(to: swiftpmDir.appendingPathComponent("Package.resolved"))
+
+        let stateObj: [String: Any] = [
+            "object": [
+                "dependencies": [
+                    [
+                        "state": [
+                            "checkoutState": ["revision": "abc123def456"],
+                        ],
+                    ],
+                ],
+            ],
+        ]
+        try JSONSerialization.data(withJSONObject: stateObj, options: [.prettyPrinted])
+            .write(to: slotDD.appendingPathComponent("SourcePackages/workspace-state.json"))
+
+        let (hash1, revs1) = SharedCacheManager.computePackageResolvedHash(in: slotSrc.path)
+        #expect(hash1 != nil)
+        #expect(revs1 == ["abc123def456"])
+        #expect(SharedCacheManager.workspaceStateCoversRevisions(revs1, in: slotDD.path))
+
+        // Unchanged hash -> skip updates
+        #expect(SharedCacheManager.shouldSkipPackageUpdates(
+            args: ["-scheme", "App", "build"],
+            slotDerivedData: slotDD.path,
+            currentResolvedHash: hash1,
+            currentRevisions: revs1,
+            recordedResolvedHash: hash1,
+            bootstrappedFromXcode: false
+        ))
+
+        // Explicit -resolvePackageDependencies -> never skip
+        #expect(!SharedCacheManager.shouldSkipPackageUpdates(
+            args: ["-resolvePackageDependencies", "-scheme", "App"],
+            slotDerivedData: slotDD.path,
+            currentResolvedHash: hash1,
+            currentRevisions: revs1,
+            recordedResolvedHash: hash1,
+            bootstrappedFromXcode: false
+        ))
+
+        // Bootstrapped from Xcode DerivedData covering all pinned revisions -> skip updates even on cold Slot 1
+        #expect(SharedCacheManager.shouldSkipPackageUpdates(
+            args: ["-scheme", "App", "build"],
+            slotDerivedData: slotDD.path,
+            currentResolvedHash: hash1,
+            currentRevisions: revs1,
+            recordedResolvedHash: nil,
+            bootstrappedFromXcode: true
+        ))
+
+        // Hash changed (Package.resolved updated) -> resolve from network unless covered from fresh Xcode bootstrap
+        #expect(!SharedCacheManager.shouldSkipPackageUpdates(
+            args: ["-scheme", "App", "build"],
+            slotDerivedData: slotDD.path,
+            currentResolvedHash: hash1,
+            currentRevisions: revs1,
+            recordedResolvedHash: "different-old-hash",
+            bootstrappedFromXcode: false
+        ))
+        #expect(!SharedCacheManager.workspaceStateCoversRevisions(["other-rev"], in: slotDD.path))
     }
 }

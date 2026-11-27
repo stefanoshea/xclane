@@ -75,22 +75,49 @@ public enum GitClient {
 
     /// Returns a map of relative path -> git blob OID for all tracked files (including submodules).
     public static func listTrackedWithOIDs(in repoPath: String) throws(XCLaneError) -> [String: String] {
-        let out = try runGit(["ls-files", "-s", "-z", "--recurse-submodules"], in: repoPath)
+        try listTrackedWithOIDsAndSubmodules(in: repoPath).oids
+    }
+
+    /// Returns tracked blob OIDs AND checked-out submodule relative paths from a single `git ls-files -s` walk.
+    public static func listTrackedWithOIDsAndSubmodules(
+        in repoPath: String
+    ) throws(XCLaneError) -> (oids: [String: String], submodules: [String]) {
         var result: [String: String] = [:]
+        var submodules: [String] = []
+        try collectTrackedAndSubmodules(in: repoPath, prefix: "", oids: &result, submodules: &submodules)
+        return (oids: result, submodules: submodules)
+    }
+
+    private static func collectTrackedAndSubmodules(
+        in repoPath: String,
+        prefix: String,
+        oids: inout [String: String],
+        submodules: inout [String]
+    ) throws(XCLaneError) {
+        let out = try runGit(["ls-files", "-s", "-z"], in: repoPath)
+        let fm = FileManager.default
         for record in splitNUL(out.stdout) {
             guard let tabIdx = record.firstIndex(of: "\t") else { continue }
             let meta = record[..<tabIdx].split(separator: " ")
             guard meta.count >= 3 else { continue }
             let mode = meta[0]
-            if mode == "160000" { continue }
+            let rel = String(record[record.index(after: tabIdx)...])
+            let fullRel = prefix.isEmpty ? rel : "\(prefix)/\(rel)"
+            if mode == "160000" {
+                let subFull = URL(fileURLWithPath: repoPath).appendingPathComponent(rel).path
+                let subGit = URL(fileURLWithPath: subFull).appendingPathComponent(".git").path
+                if fm.fileExists(atPath: subGit) {
+                    submodules.append(fullRel)
+                    try collectTrackedAndSubmodules(in: subFull, prefix: fullRel, oids: &oids, submodules: &submodules)
+                }
+                continue
+            }
             let oid = String(meta[1])
             let stage = meta[2]
-            let relPath = String(record[record.index(after: tabIdx)...])
-            if stage == "0" || result[relPath] == nil {
-                result[relPath] = oid
+            if stage == "0" || oids[fullRel] == nil {
+                oids[fullRel] = oid
             }
         }
-        return result
     }
 
     /// Returns all dirty paths (modified, staged, deleted, renamed, untracked) from `git status --porcelain=v1 -z`.
@@ -123,18 +150,33 @@ public enum GitClient {
         return paths
     }
 
-    /// Lists untracked non-ignored files in `repoPath`, recursively including checked-out submodules.
-    public static func listUntracked(in repoPath: String) throws(XCLaneError) -> [String] {
-        var result = try listUntrackedRecursive(in: repoPath, prefix: "")
+    /// Lists untracked non-ignored files in `repoPath`, optionally reusing pre-discovered submodule paths.
+    public static func listUntracked(in repoPath: String, submodules: [String]? = nil) throws(XCLaneError) -> [String] {
+        var result = try listUntrackedRecursive(in: repoPath, prefix: "", precomputedSubmodules: submodules)
         result.sort()
         return result
     }
 
-    private static func listUntrackedRecursive(in repoPath: String, prefix: String) throws(XCLaneError) -> [String] {
+    private static func listUntrackedRecursive(
+        in repoPath: String,
+        prefix: String,
+        precomputedSubmodules: [String]? = nil
+    ) throws(XCLaneError) -> [String] {
         let out = try runGit(["ls-files", "--others", "--exclude-standard", "-z"], in: repoPath)
         var results: [String] = []
         for rel in splitNUL(out.stdout) where !rel.isEmpty {
             results.append(prefix.isEmpty ? rel : "\(prefix)/\(rel)")
+        }
+
+        if let precomputedSubmodules, prefix.isEmpty {
+            for subRel in precomputedSubmodules {
+                let subFull = URL(fileURLWithPath: repoPath).appendingPathComponent(subRel).path
+                let nestedOut = try runGit(["ls-files", "--others", "--exclude-standard", "-z"], in: subFull)
+                for rel in splitNUL(nestedOut.stdout) where !rel.isEmpty {
+                    results.append("\(subRel)/\(rel)")
+                }
+            }
+            return results
         }
 
         // Find checked-out submodules (gitlink mode 160000 in current repo index)
@@ -189,13 +231,15 @@ public enum GitClient {
                 cwd: slotSrc,
                 env: gitEnv()
             ), check.exitCode == 0 {
-                // Ensure it's locked against `git worktree prune`
-                _ = try? ProcessRunner.runSync(
-                    executable: "git",
-                    arguments: ["worktree", "lock", "--reason", "xclane warm slot", slotSrc],
-                    cwd: repoWorktree,
-                    env: gitEnv()
-                )
+                // Skip spawning `git worktree lock` on warm builds if already locked
+                if !isWorktreeLockFilePresent(gitMarker: gitMarker) {
+                    _ = try? ProcessRunner.runSync(
+                        executable: "git",
+                        arguments: ["worktree", "lock", "--reason", "xclane warm slot", slotSrc],
+                        cwd: repoWorktree,
+                        env: gitEnv()
+                    )
+                }
                 if cleanUntracked {
                     _ = try runGit(["reset", "--hard", "--quiet", head], in: slotSrc)
                     _ = try runGit(["clean", "-fd", "--quiet"], in: slotSrc)
@@ -256,6 +300,38 @@ public enum GitClient {
 
     public static func pruneWorktrees(in repoPath: String) throws(XCLaneError) {
         _ = try runGit(["worktree", "prune"], in: repoPath)
+    }
+
+    public static func listWorktreePaths(in repoPath: String) -> [String] {
+        guard let out = try? runGit(["worktree", "list", "--porcelain"], in: repoPath) else {
+            return []
+        }
+        var paths: [String] = []
+        for rawLine in out.stdout.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine)
+            if line.hasPrefix("worktree ") {
+                let raw = String(line.dropFirst("worktree ".count))
+                let resolved = URL(fileURLWithPath: raw).resolvingSymlinksInPath().path
+                if !resolved.isEmpty {
+                    paths.append(resolved)
+                }
+            }
+        }
+        return paths
+    }
+
+    private static func isWorktreeLockFilePresent(gitMarker: String) -> Bool {
+        guard let text = try? String(contentsOfFile: gitMarker, encoding: .utf8) else {
+            return false
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("gitdir:") else {
+            return false
+        }
+        let gitDir = trimmed.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespaces)
+        guard !gitDir.isEmpty else { return false }
+        let lockFile = URL(fileURLWithPath: gitDir).appendingPathComponent("locked").path
+        return FileManager.default.fileExists(atPath: lockFile)
     }
 
     private static func splitNUL(_ text: String) -> [String] {

@@ -8,6 +8,7 @@ public struct SlotState: Codable, Sendable, Equatable {
     public var usedAtEpochMs: Int64?
     public var dirtyPaths: [String]
     public var buildFlavor: BuildFlavor?
+    public var packageResolvedHash: String?
     public var prepared: [String: [String]]
     public var files: [String: MirroredFileState]
 
@@ -17,6 +18,7 @@ public struct SlotState: Codable, Sendable, Equatable {
         usedAtEpochMs: Int64? = nil,
         dirtyPaths: [String] = [],
         buildFlavor: BuildFlavor? = nil,
+        packageResolvedHash: String? = nil,
         prepared: [String: [String]] = [:],
         files: [String: MirroredFileState] = [:]
     ) {
@@ -25,6 +27,7 @@ public struct SlotState: Codable, Sendable, Equatable {
         self.usedAtEpochMs = usedAtEpochMs
         self.dirtyPaths = dirtyPaths
         self.buildFlavor = buildFlavor
+        self.packageResolvedHash = packageResolvedHash
         self.prepared = prepared
         self.files = files
     }
@@ -35,6 +38,7 @@ public struct SlotState: Codable, Sendable, Equatable {
         case usedAtEpochMs
         case dirtyPaths
         case buildFlavor
+        case packageResolvedHash
         case prepared
         case files
     }
@@ -46,6 +50,7 @@ public struct SlotState: Codable, Sendable, Equatable {
         self.usedAtEpochMs = try c.decodeIfPresent(Int64.self, forKey: .usedAtEpochMs)
         self.dirtyPaths = try c.decodeIfPresent([String].self, forKey: .dirtyPaths) ?? []
         self.buildFlavor = try c.decodeIfPresent(BuildFlavor.self, forKey: .buildFlavor)
+        self.packageResolvedHash = try c.decodeIfPresent(String.self, forKey: .packageResolvedHash)
         self.prepared = try c.decodeIfPresent([String: [String]].self, forKey: .prepared) ?? [:]
         self.files = try c.decodeIfPresent([String: MirroredFileState].self, forKey: .files) ?? [:]
     }

@@ -11,7 +11,7 @@ Inspired by [`xcslot`](https://github.com/ertembiyik/xcslot), rebuilt from the g
 - **Kernel `flock(2)` locks & machine permit cap**: Zero `ps` polling, zero stale locks on `SIGKILL`, and permit acquisition before syncing so slots stay fresh.
 - **Xcode GUI (`windowtab-*`) & headless MCP awareness**: Detects active `gui-lock` leases, external lockfiles, and live compiler/`XCBBuildService`/`SWBBuildService` activity owned by `Xcode.app` or Xcode 27's headless `Xcode Service.app` (`xcrun mcp-server`), yielding cleanly (override with `--no-yield`).
 - **Build-flavor & dirty-tree slot selection**: Prefers same-worktree reuse and cold slots before evicting another active worktree's warm slot, and caps `-jobs` automatically when multiple machine permits are active concurrently.
-- **Shared repo caches & multi-package workspaces**: Supports `.xcworkspace`, local & remote SwiftPM dependencies, and `-testPlan`; injects `-packageCachePath`, `COMPILATION_CACHE_ENABLE_CACHING=YES`, and `COMPILATION_CACHE_CAS_PATH` (default `10G` cap via `COMPILATION_CACHE_LIMIT_SIZE`) with Swift/Clang prefix mapping for cross-slot CAS hits; APFS-clones `SourcePackages/{repositories,checkouts,artifacts}` with slot-aware `workspace-state.json` rewriting; and provides UUID-cached `dsymutil` handouts with `DBGSourcePathRemapping`.
+- **Shared repo caches & multi-package workspaces**: Supports `.xcworkspace`, local & remote SwiftPM dependencies, and `-testPlan`; injects `-packageCachePath`, `COMPILATION_CACHE_ENABLE_CACHING=YES`, and `COMPILATION_CACHE_CAS_PATH` (default `10G` cap via `COMPILATION_CACHE_LIMIT_SIZE`) with Swift/Clang prefix mapping for cross-slot CAS hits; APFS-clones `SourcePackages/{repositories,checkouts,artifacts}` across slots **or read-only from Xcode's existing `~/Library/Developer/Xcode/DerivedData`** with `workspace-state.json` path rewriting; skips redundant network package fetches (`-skipPackageUpdates -onlyUsePackageVersionsFromResolvedFile`) when `Package.resolved` is unchanged; and provides UUID-cached `dsymutil` handouts with `<App>.dSYM/Contents/Resources/<UUID>.plist` `DBGSourcePathRemapping`.
 - **Workspace hygiene & fast sync**: Ignores ephemeral Xcode user state (`xcuserdata`, `.DS_Store`) on untracked sync and write-back while preserving genuine generated files like `Package.resolved`.
 - **Bounded storage & physical size reporting**: Caps active `DerivedData` slots, expires dormant slots after `slotIdleDays` (default `30` days), prunes stale cached dSYMs/logs/simulators daily, and reports physical APFS allocation via `xclane status --sizes`.
 - **Managed simulator pool**: Lazily clones `Shutdown` baselines (falling back to `simctl create` if `Booted`) for test runs, disambiguates multi-baseline named destinations on builds, locks explicit `-destination id=<UDID>` runs with `flock(2)`, and prunes idle clones.
@@ -65,11 +65,27 @@ xclane doctor --env
 User config lives at `~/.config/xclane/config.json` (or `$XCLANE_CONFIG`). Defaults:
 
 - `slots`: `3` active slots per repo
-- `maxConcurrent`: `2` concurrent builds machine-wide
+- `maxConcurrent`: `3` concurrent builds machine-wide
 - `compilationCacheLimitMB`: `10240` (`10G` via `COMPILATION_CACHE_LIMIT_SIZE`)
 - `slotIdleDays`: `30` days before dormant active slots are pruned
-- `simPool`: `autoLease: true`, `maxClones: 2`, `idleDays: 7`
+- `simPool`: `autoLease: true`, `maxClones: 3`, `idleDays: 7`
 - `yieldToXcodeGUI`: `true`
+
+## Locked Slot Worktrees & Cleanup
+
+Each `xclane` slot registers a locked detached git worktree under `~/Library/Developer/xclane/<repo>-<hash>/slots/<n>/src` so `git worktree prune` will not erase warm build caches.
+
+- Inspect slots and physical APFS disk usage: `xclane status --sizes`
+- Cleanly remove slots (unlocks the git worktree first, deletes the slot atomically, and runs `git worktree prune`):
+  ```sh
+  xclane slots remove --all --yes
+  ```
+- Prune orphan repos, dormant slots, stale `.dSYM`s, old logs, and idle simulators on demand: `xclane slots prune`
+- If you ever delete `~/Library/Developer/xclane` manually by hand, clean up any remaining locked worktree entries in your repo with:
+  ```sh
+  git worktree list
+  git worktree unlock <missing-slot-path> && git worktree prune
+  ```
 
 Optional per-repo `.xclane.json` mirrors gitignored secrets/config, runs cached `prepare` generators (`pod install`, `xcodegen`, `tuist` — with directory input hashing), and sets default simulator targets:
 

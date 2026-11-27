@@ -59,13 +59,13 @@ public final class XCLaneMCPServer: @unchecked Sendable {
 
     private let stdoutLock = NSLock()
     private let tasksLock = NSLock()
-    private var activeTasks: [JSONRPCID: (token: UUID, task: Task<Void, Never>)] = [:]
+    private var activeTasks: [JSONRPCID: (token: UUID, isReadOnly: Bool, task: Task<Void, Never>)] = [:]
     private let jobsLock = NSLock()
     private var jobs: [String: BackgroundJobRecord] = [:]
 
     public init(
         serverName: String = "xclane",
-        serverVersion: String = "0.1.1",
+        serverVersion: String = "0.2.0",
         env: [String: String] = ProcessInfo.processInfo.environment,
         home: String? = nil,
         defaultCwd: String = FileManager.default.currentDirectoryPath,
@@ -144,7 +144,8 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             if request.method == "tools/call" {
                 let token = UUID()
                 let params = request.params
-                registerTask(for: id, token: token) { [weak self] in
+                let readOnly = Self.isReadOnlyToolCall(params: params)
+                registerTask(for: id, token: token, isReadOnly: readOnly) { [weak self] in
                     guard let self else { return }
                     defer { self.removeTask(for: id, token: token) }
                     let response = await self.processToolsCall(id: id, params: params)
@@ -157,12 +158,17 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             }
         }
 
-        // Cancel and drain any in-flight tool calls and background jobs before closing stdout on EOF so child builds do not orphan.
-        let pending = drainActiveTasks() + drainBackgroundJobs()
-        for task in pending {
+        // At stdin EOF: cancel long-running build/run tasks so child processes never orphan,
+        // while letting fast read-only queries finish and flush their JSON-RPC replies.
+        let (quickReadOnly, longRunning) = drainActiveTasks()
+        let bgJobs = drainBackgroundJobs()
+        for task in longRunning + bgJobs {
             task.cancel()
         }
-        for task in pending {
+        for task in quickReadOnly {
+            await task.value
+        }
+        for task in longRunning + bgJobs {
             await task.value
         }
     }
@@ -231,11 +237,12 @@ public final class XCLaneMCPServer: @unchecked Sendable {
     private func registerTask(
         for id: JSONRPCID,
         token: UUID,
+        isReadOnly: Bool,
         operation: @escaping @Sendable () async -> Void
     ) {
         tasksLock.lock()
         let task = Task.detached(operation: operation)
-        activeTasks[id] = (token: token, task: task)
+        activeTasks[id] = (token: token, isReadOnly: isReadOnly, task: task)
         tasksLock.unlock()
     }
 
@@ -247,12 +254,37 @@ public final class XCLaneMCPServer: @unchecked Sendable {
         tasksLock.unlock()
     }
 
-    private func drainActiveTasks() -> [Task<Void, Never>] {
+    private func drainActiveTasks() -> (quickReadOnly: [Task<Void, Never>], longRunning: [Task<Void, Never>]) {
         tasksLock.lock()
-        let list = Array(activeTasks.values.map(\.task))
+        var quick: [Task<Void, Never>] = []
+        var long: [Task<Void, Never>] = []
+        for entry in activeTasks.values {
+            if entry.isReadOnly {
+                quick.append(entry.task)
+            } else {
+                long.append(entry.task)
+            }
+        }
         activeTasks.removeAll()
         tasksLock.unlock()
-        return list
+        return (quickReadOnly: quick, longRunning: long)
+    }
+
+    private static func isReadOnlyToolCall(params: [String: JSONValue]?) -> Bool {
+        guard let name = params?["name"]?.stringValue else { return true }
+        let args = params?["arguments"]?.objectValue ?? [:]
+        switch name {
+        case "xclane_status", "xclane_doctor":
+            return true
+        case "xclane_slots", "xclane_sim":
+            let action = args["action"]?.stringValue ?? "list"
+            return action == "list"
+        case "xclane_job":
+            let action = args["action"]?.stringValue ?? "status"
+            return action == "status" || action == "list"
+        default:
+            return false
+        }
     }
 
     private func handleDecodedRequest(_ request: JSONRPCRequest) async -> String? {

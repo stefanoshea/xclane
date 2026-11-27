@@ -138,4 +138,19 @@ struct DiagnosticParserTests {
             message: "Expectation failed: false"
         ))
     }
+
+    @Test("captures macro/CAS DecodingError lines into cacheWarnings without polluting build errors")
+    func parsesCacheWarningsSeparately() {
+        let log = """
+        Internal Error: DecodingError.dataCorrupted(Swift.DecodingError.Context(codingPath: [], debugDescription: "Corrupted JSON", underlyingError: nil)): unexpected end of file
+        Internal Error: DecodingError.dataCorrupted(Swift.DecodingError.Context(codingPath: [], debugDescription: "Corrupted JSON", underlyingError: nil)): unexpected end of file
+        SwiftCompile normal arm64 Compiling\\ MacroClient.swift /repo/Sources/MacroClient.swift
+        """
+
+        let parsed = DiagnosticParser.parse(output: log)
+        #expect(parsed.errors.isEmpty)
+        #expect(parsed.cacheWarnings.count == 1)
+        #expect(parsed.cacheWarnings[0].contains("DecodingError.dataCorrupted"))
+        #expect(parsed.compiledSwiftFiles == 1)
+    }
 }

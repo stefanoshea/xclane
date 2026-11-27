@@ -117,29 +117,36 @@ public enum WorktreeMirror {
         slotSrc: String,
         files: inout [String: MirroredFileState],
         includeIgnored: [String] = [],
-        sameWorktree: Bool = false
+        sameWorktree: Bool = false,
+        precomputedDirty: Set<String>? = nil
     ) throws(XCLaneError) -> SyncResult {
         _ = head
-        let trackedOIDs = try GitClient.listTrackedWithOIDs(in: worktree)
-        let dirty = try GitClient.dirtyPaths(in: worktree)
-        let untracked = try GitClient.listUntracked(in: worktree)
+        let (trackedOIDs, submodules) = try GitClient.listTrackedWithOIDsAndSubmodules(in: worktree)
+        let dirty: Set<String>
+        if let precomputedDirty {
+            dirty = precomputedDirty
+        } else {
+            dirty = try GitClient.dirtyPaths(in: worktree)
+        }
+        let untracked = try GitClient.listUntracked(in: worktree, submodules: submodules)
         let rawIgnored = try GitClient.listIgnored(in: worktree, pathspecs: includeIgnored)
 
+        var productsDirCache: [String: Bool] = [:]
         let ignored = rawIgnored.filter { relPath in
-            !hasNeverMirroredComponent(relPath) && !isInsideProductsDir(relPath, root: worktree)
+            !hasNeverMirroredComponent(relPath) && !isInsideProductsDir(relPath, root: worktree, cache: &productsDirCache)
         }
 
         var desiredSet: Set<String> = []
         desiredSet.reserveCapacity(trackedOIDs.count + untracked.count + ignored.count)
 
         for path in trackedOIDs.keys where isSafeRelativePath(path) {
-            if !isInsideProductsDir(path, root: worktree), statFile(at: joinPath(worktree, path)) != nil {
+            if !isInsideProductsDir(path, root: worktree, cache: &productsDirCache), statFile(at: joinPath(worktree, path)) != nil {
                 desiredSet.insert(path)
             }
         }
         for path in untracked where isSafeRelativePath(path) {
             if !hasEphemeralXcodeComponent(path),
-               !isInsideProductsDir(path, root: worktree),
+               !isInsideProductsDir(path, root: worktree, cache: &productsDirCache),
                statFile(at: joinPath(worktree, path)) != nil
             {
                 desiredSet.insert(path)
@@ -288,12 +295,11 @@ public enum WorktreeMirror {
             return WriteBackResult()
         }
 
-        let slotTracked = (try? GitClient.listTrackedWithOIDs(in: slotSrc)) ?? [:]
         let slotUntracked = (try? GitClient.listUntracked(in: slotSrc)) ?? []
-        var slotPaths = Set(slotTracked.keys)
+        var slotPaths = Set(files.keys)
         slotPaths.formUnion(slotUntracked)
-        slotPaths.formUnion(files.keys)
 
+        var productsDirCache: [String: Bool] = [:]
         var returned: [String] = []
         var deleted: [String] = []
         var conflicts: [String] = []
@@ -302,7 +308,7 @@ public enum WorktreeMirror {
             guard isSafeRelativePath(relPath) else {
                 continue
             }
-            if hasEphemeralXcodeComponent(relPath) || isInsideProductsDir(relPath, root: slotSrc) {
+            if hasEphemeralXcodeComponent(relPath) || isInsideProductsDir(relPath, root: slotSrc, cache: &productsDirCache) {
                 continue
             }
 
@@ -660,7 +666,7 @@ public enum WorktreeMirror {
         return false
     }
 
-    private static func isInsideProductsDir(_ relPath: String, root: String) -> Bool {
+    private static func isInsideProductsDir(_ relPath: String, root: String, cache: inout [String: Bool]) -> Bool {
         let components = relPath.split(separator: "/").map(String.init)
         if components.contains(productsMarker) {
             return true
@@ -670,8 +676,14 @@ public enum WorktreeMirror {
         var current = root
         for dir in components.dropLast() {
             current = joinPath(current, dir)
+            if let cached = cache[current] {
+                if cached { return true }
+                continue
+            }
             let marker = joinPath(current, productsMarker)
-            if fm.fileExists(atPath: marker) {
+            let hasMarker = fm.fileExists(atPath: marker)
+            cache[current] = hasMarker
+            if hasMarker {
                 return true
             }
         }

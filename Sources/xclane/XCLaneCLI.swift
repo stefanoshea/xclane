@@ -835,6 +835,17 @@ struct XCLaneCLI {
         }
         if summary.warningCount > 0 {
             writeStdoutLine("warnings: \(summary.warningCount)")
+        } else if summary.warningsComplete == false {
+            writeStdoutLine("warnings: 0 (incremental build; unchanged targets not re-checked)")
+        }
+        if !summary.cacheWarnings.isEmpty {
+            writeStdoutLine("cache warnings: \(summary.cacheWarnings.count)")
+        }
+        if let t = summary.timings {
+            writeStdoutLine(String(
+                format: "timings: sync=%.2fs prepare=%.2fs cmd=%.2fs writeBack=%.2fs handout=%.2fs",
+                t.syncSeconds, t.prepareSeconds, t.commandSeconds, t.writeBackSeconds, t.handoutSeconds
+            ))
         }
         if let logPath = summary.logPath {
             writeStdoutLine("log: \(logPath)")

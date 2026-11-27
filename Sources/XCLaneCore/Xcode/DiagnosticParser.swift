@@ -56,6 +56,28 @@ public struct TestSummary: Codable, Sendable, Equatable {
     }
 }
 
+public struct BuildTimings: Codable, Sendable, Equatable {
+    public let syncSeconds: Double
+    public let prepareSeconds: Double
+    public let commandSeconds: Double
+    public let writeBackSeconds: Double
+    public let handoutSeconds: Double
+
+    public init(
+        syncSeconds: Double,
+        prepareSeconds: Double,
+        commandSeconds: Double,
+        writeBackSeconds: Double,
+        handoutSeconds: Double = 0
+    ) {
+        self.syncSeconds = syncSeconds
+        self.prepareSeconds = prepareSeconds
+        self.commandSeconds = commandSeconds
+        self.writeBackSeconds = writeBackSeconds
+        self.handoutSeconds = handoutSeconds
+    }
+}
+
 public struct BuildSummary: Codable, Sendable, Equatable {
     public let ok: Bool
     public let exitCode: Int32
@@ -67,6 +89,9 @@ public struct BuildSummary: Codable, Sendable, Equatable {
     public let errors: [BuildDiagnostic]
     public let warnings: [BuildDiagnostic]
     public let warningCount: Int
+    public let warningsComplete: Bool?
+    public let cacheWarnings: [String]
+    public let timings: BuildTimings?
     public let tests: TestSummary?
     public let products: [String]
     public let logPath: String?
@@ -82,6 +107,9 @@ public struct BuildSummary: Codable, Sendable, Equatable {
         errors: [BuildDiagnostic] = [],
         warnings: [BuildDiagnostic] = [],
         warningCount: Int? = nil,
+        warningsComplete: Bool? = nil,
+        cacheWarnings: [String] = [],
+        timings: BuildTimings? = nil,
         tests: TestSummary? = nil,
         products: [String] = [],
         logPath: String? = nil
@@ -96,6 +124,9 @@ public struct BuildSummary: Codable, Sendable, Equatable {
         self.errors = errors
         self.warnings = warnings
         self.warningCount = warningCount ?? warnings.count
+        self.warningsComplete = warningsComplete
+        self.cacheWarnings = cacheWarnings
+        self.timings = timings
         self.tests = tests
         self.products = products
         self.logPath = logPath
@@ -105,17 +136,20 @@ public struct BuildSummary: Codable, Sendable, Equatable {
 public struct ParsedDiagnostics: Sendable, Equatable {
     public let errors: [BuildDiagnostic]
     public let warnings: [BuildDiagnostic]
+    public let cacheWarnings: [String]
     public let compiledSwiftFiles: Int
     public let tests: TestSummary?
 
     public init(
         errors: [BuildDiagnostic],
         warnings: [BuildDiagnostic],
+        cacheWarnings: [String] = [],
         compiledSwiftFiles: Int,
         tests: TestSummary?
     ) {
         self.errors = errors
         self.warnings = warnings
+        self.cacheWarnings = cacheWarnings
         self.compiledSwiftFiles = compiledSwiftFiles
         self.tests = tests
     }
@@ -128,6 +162,8 @@ public enum DiagnosticParser {
         var errors: [BuildDiagnostic] = []
         var warnings: [BuildDiagnostic] = []
         var seenDiagnostics = Set<BuildDiagnostic>()
+        var cacheWarnings: [String] = []
+        var seenCacheWarnings = Set<String>()
 
         var seenCompiledSwiftFiles = Set<String>()
         var passed = 0
@@ -237,7 +273,18 @@ public enum DiagnosticParser {
                 continue
             }
 
-            // 5. xcodebuild: error: ... or test runner launch crash ("encountered an error (...")
+            // 5. Compilation-cache / macro deserialization warnings
+            if trimmed.contains("Internal Error: DecodingError.")
+                || (trimmed.contains("Corrupted JSON") && trimmed.contains("unexpected end of file"))
+            {
+                if seenCacheWarnings.insert(trimmed).inserted {
+                    cacheWarnings.append(trimmed)
+                }
+                idx += 1
+                continue
+            }
+
+            // 6. xcodebuild: error: ... or test runner launch crash ("encountered an error (...")
             if trimmed.hasPrefix("xcodebuild: error:") {
                 let msg = String(trimmed.dropFirst("xcodebuild: error:".count))
                     .trimmingCharacters(in: .whitespaces)
@@ -316,6 +363,7 @@ public enum DiagnosticParser {
         return ParsedDiagnostics(
             errors: errors,
             warnings: warnings,
+            cacheWarnings: cacheWarnings,
             compiledSwiftFiles: seenCompiledSwiftFiles.count,
             tests: tests
         )

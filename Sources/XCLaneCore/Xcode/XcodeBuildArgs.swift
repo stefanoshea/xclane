@@ -64,6 +64,7 @@ public struct RewrittenXcodeBuildArgs: Sendable, Equatable {
     public let simulatorRequest: SimulatorDestinationRequest?
     public let explicitSimulatorUDID: String?
     public let isTestAction: Bool
+    public let containerRelativePath: String?
 
     public init(
         args: [String],
@@ -73,7 +74,8 @@ public struct RewrittenXcodeBuildArgs: Sendable, Equatable {
         flavor: BuildFlavor,
         simulatorRequest: SimulatorDestinationRequest?,
         explicitSimulatorUDID: String? = nil,
-        isTestAction: Bool
+        isTestAction: Bool,
+        containerRelativePath: String? = nil
     ) {
         self.args = args
         self.cwd = cwd
@@ -83,6 +85,7 @@ public struct RewrittenXcodeBuildArgs: Sendable, Equatable {
         self.simulatorRequest = simulatorRequest
         self.explicitSimulatorUDID = explicitSimulatorUDID
         self.isTestAction = isTestAction
+        self.containerRelativePath = containerRelativePath
     }
 }
 
@@ -222,6 +225,7 @@ public enum XcodeBuildArgs {
         var configuration: String?
         var destinationFamily: String?
         var sdkValue: String?
+        var containerRelativePath: String?
         var actions: [String] = []
         var keySettings: [String] = []
 
@@ -240,6 +244,9 @@ public enum XcodeBuildArgs {
                 if arg == "-workspace" || arg == "-project" {
                     let containerID = relativeOrPath(mapped, root: normSlotSrc)
                     keySettings.append("\(arg)=\(containerID)")
+                    if containerRelativePath == nil || arg == "-workspace" {
+                        containerRelativePath = containerID
+                    }
                 }
                 output.append(arg)
                 output.append(mapped)
@@ -442,7 +449,8 @@ public enum XcodeBuildArgs {
             flavor: flavor,
             simulatorRequest: simulatorRequest,
             explicitSimulatorUDID: explicitSimulatorUDID,
-            isTestAction: isTestAction
+            isTestAction: isTestAction,
+            containerRelativePath: containerRelativePath
         )
     }
 

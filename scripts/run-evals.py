@@ -117,6 +117,9 @@ def eval_worktree_mirror_and_mtime(xclane_bin: str, sandbox: Path) -> tuple[bool
     d1 = json.loads(r1.stdout)["data"]
     if d1["syncedFiles"] < 1:
         return False, f"Expected >=1 synced file (Secrets.xcconfig), got syncedFiles={d1['syncedFiles']}"
+    timings = d1.get("timings") or {}
+    if any(k not in timings for k in ("syncSeconds", "prepareSeconds", "commandSeconds", "writeBackSeconds")):
+        return False, f"Missing phase timings in BuildSummary: {d1}"
 
     # Record mtimes inside slot 1
     slot1_file = Path(env["XCLANE_HOME"])
@@ -314,11 +317,25 @@ def eval_mcp_concurrency_cancel_and_jobs(xclane_bin: str, sandbox: Path) -> tupl
         job_state = json.loads(wait_resp["result"]["content"][0]["text"])["data"]["state"]
         if job_state != "completed":
             return False, f"Background job did not complete: state={job_state}"
-
-        return True, f"8 tools verified; non-blocking xclane_status={status_ms:.0f}ms; cancel released permit; job {job_id} completed"
     finally:
         proc.stdin.close()
         proc.wait(timeout=5)
+
+    # One-shot piped stdin (immediate EOF after tools/call xclane_status) must flush both replies before exit
+    piped_input = "\n".join([
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}),
+        json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "xclane_status", "arguments": {"cwd": str(wt1)}}}),
+    ]) + "\n"
+    piped = run([xclane_bin, "mcp"], cwd=str(wt1), env=env, input_text=piped_input, timeout=10)
+    if piped.returncode != 0:
+        return False, f"One-shot piped MCP exited {piped.returncode}: {piped.stderr}"
+    piped_msgs = [json.loads(line) for line in piped.stdout.splitlines() if line.strip()]
+    piped_ids = {m.get("id") for m in piped_msgs}
+    if {1, 2} - piped_ids:
+        return False, f"One-shot piped MCP dropped replies on EOF: got ids {sorted(piped_ids)} from {piped.stdout!r}"
+
+    return True, f"8 tools verified; non-blocking xclane_status={status_ms:.0f}ms; cancel released permit; job {job_id} completed; piped EOF flushed"
 
 
 def eval_hook_contract(xclane_bin: str, hook_path: Path, sandbox: Path) -> tuple[bool, str]:

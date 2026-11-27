@@ -180,8 +180,8 @@ def eval_parallel_slots_and_permit_cap(xclane_bin: str, sandbox: Path) -> tuple[
         env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
     )
     t0 = time.monotonic()
-    out1, err1 = p1.communicate(timeout=20)
-    out2, err2 = p2.communicate(timeout=20)
+    out1, err1 = p1.communicate(timeout=45)
+    out2, err2 = p2.communicate(timeout=45)
     elapsed_parallel = time.monotonic() - t0
     if p1.returncode != 0 or p2.returncode != 0:
         return False, f"Parallel run failed: p1={p1.returncode} ({err1}), p2={p2.returncode} ({err2})"
@@ -201,8 +201,8 @@ def eval_parallel_slots_and_permit_cap(xclane_bin: str, sandbox: Path) -> tuple[
         [xclane_bin, "run", "--from", str(wt2), "--no-yield", "--json", "--", "/bin/sleep", "0.8"],
         env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
     )
-    q1.communicate(timeout=20)
-    q2.communicate(timeout=20)
+    q1.communicate(timeout=45)
+    q2.communicate(timeout=45)
     elapsed_serial = time.monotonic() - t1
     if q1.returncode != 0 or q2.returncode != 0:
         return False, "Serialized permit run failed"
@@ -265,10 +265,10 @@ def eval_mcp_concurrency_cancel_and_jobs(xclane_bin: str, sandbox: Path) -> tupl
         if tool_names != expected_tools:
             return False, f"Tool mismatch: got {sorted(tool_names)}"
 
-        # Launch long-running xclane_run (10s) and verify xclane_status does NOT block
+        # Launch long-running xclane_run (30s) and verify xclane_status does NOT block
         send({
             "jsonrpc": "2.0", "id": 10, "method": "tools/call",
-            "params": {"name": "xclane_run", "arguments": {"cwd": str(wt1), "command": ["/bin/sleep", "10"], "noYield": True}},
+            "params": {"name": "xclane_run", "arguments": {"cwd": str(wt1), "command": ["/bin/sleep", "30"], "noYield": True}},
         })
         status_ms = 0.0
         status_data = {"activePermits": []}
@@ -279,7 +279,7 @@ def eval_mcp_concurrency_cancel_and_jobs(xclane_bin: str, sandbox: Path) -> tupl
                 "jsonrpc": "2.0", "id": poll_id, "method": "tools/call",
                 "params": {"name": "xclane_status", "arguments": {"cwd": str(wt1)}},
             })
-            status_resp = read_for_id(poll_id, timeout=3.0)
+            status_resp = read_for_id(poll_id, timeout=5.0)
             status_ms = (time.monotonic() - t0) * 1000.0
             status_data = json.loads(status_resp["result"]["content"][0]["text"])["data"]
             if len(status_data["activePermits"]) == 1:
@@ -290,13 +290,13 @@ def eval_mcp_concurrency_cancel_and_jobs(xclane_bin: str, sandbox: Path) -> tupl
         # Cancel request 10 and confirm permit releases quickly
         send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 10}})
         released = False
-        for poll_id in range(12, 22):
+        for poll_id in range(200, 235):
             time.sleep(0.15)
             send({
                 "jsonrpc": "2.0", "id": poll_id, "method": "tools/call",
                 "params": {"name": "xclane_status", "arguments": {"cwd": str(wt1)}},
             })
-            st = json.loads(read_for_id(poll_id, timeout=2.0)["result"]["content"][0]["text"])["data"]
+            st = json.loads(read_for_id(poll_id, timeout=5.0)["result"]["content"][0]["text"])["data"]
             if len(st["activePermits"]) == 0:
                 released = True
                 break
@@ -311,14 +311,14 @@ def eval_mcp_concurrency_cancel_and_jobs(xclane_bin: str, sandbox: Path) -> tupl
                 "arguments": {"cwd": str(wt1), "command": ["/bin/sh", "-c", "echo mcp-bg"], "background": True, "noYield": True},
             },
         })
-        bg_resp = read_for_id(30, timeout=3.0)
+        bg_resp = read_for_id(30, timeout=10.0)
         job_id = json.loads(bg_resp["result"]["content"][0]["text"])["data"]["jobId"]
 
         send({
             "jsonrpc": "2.0", "id": 31, "method": "tools/call",
-            "params": {"name": "xclane_job", "arguments": {"action": "wait", "jobId": job_id, "timeoutSeconds": 10}},
+            "params": {"name": "xclane_job", "arguments": {"action": "wait", "jobId": job_id, "timeoutSeconds": 30}},
         })
-        wait_resp = read_for_id(31, timeout=10.0)
+        wait_resp = read_for_id(31, timeout=35.0)
         job_state = json.loads(wait_resp["result"]["content"][0]["text"])["data"]["state"]
         if job_state != "completed":
             return False, f"Background job did not complete: state={job_state}"

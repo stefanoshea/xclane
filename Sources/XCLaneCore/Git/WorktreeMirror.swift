@@ -44,19 +44,22 @@ public struct SyncResult: Sendable, Equatable {
     public let skippedOIDHit: Int
     public let skippedContentMatch: Int
     public let deleted: Int
+    public let submodules: [String]
 
     public init(
         copied: Int = 0,
         skippedStatHit: Int = 0,
         skippedOIDHit: Int = 0,
         skippedContentMatch: Int = 0,
-        deleted: Int = 0
+        deleted: Int = 0,
+        submodules: [String] = []
     ) {
         self.copied = copied
         self.skippedStatHit = skippedStatHit
         self.skippedOIDHit = skippedOIDHit
         self.skippedContentMatch = skippedContentMatch
         self.deleted = deleted
+        self.submodules = submodules
     }
 }
 
@@ -281,45 +284,78 @@ public enum WorktreeMirror {
             skippedStatHit: skippedStatHit,
             skippedOIDHit: skippedOIDHit,
             skippedContentMatch: skippedContentMatch,
-            deleted: deletedCount
+            deleted: deletedCount,
+            submodules: submodules
         )
+    }
+
+    public static func currentRealtimeNs() -> Int64 {
+        var ts = timespec()
+        clock_gettime(CLOCK_REALTIME, &ts)
+        return Int64(ts.tv_sec) * 1_000_000_000 + Int64(ts.tv_nsec)
     }
 
     public static func writeBack(
         slotSrc: String,
         worktree: String,
         files: inout [String: MirroredFileState],
-        terminatedBySignal: Int32?
+        terminatedBySignal: Int32?,
+        submodules: [String]? = nil,
+        untrackedSinceNs: Int64? = nil
     ) throws(XCLaneError) -> WriteBackResult {
         if terminatedBySignal != nil {
             return WriteBackResult()
         }
 
-        let slotUntracked = (try? GitClient.listUntracked(in: slotSrc)) ?? []
-        var slotPaths = Set(files.keys)
-        slotPaths.formUnion(slotUntracked)
+        // Phase A: Scan previously mirrored paths without sorting unchanged entries.
+        var changedMirrored: [(relPath: String, prev: MirroredFileState, currentDstStat: FileStatRecord?)] = []
+        for (relPath, prev) in files {
+            let dstPath = joinPath(slotSrc, relPath)
+            let currentDstStat = statFile(at: dstPath)
+            if let currentDstStat, currentDstStat == prev.dst {
+                continue
+            }
+            changedMirrored.append((relPath: relPath, prev: prev, currentDstStat: currentDstStat))
+        }
+
+        // Phase B: List untracked files in slotSrc and skip stale pre-existing ones.
+        let slotUntracked = (try? GitClient.listUntracked(in: slotSrc, submodules: submodules)) ?? []
+        var newUntracked: [(relPath: String, currentDstStat: FileStatRecord)] = []
+        for relPath in slotUntracked where files[relPath] == nil {
+            guard isSafeRelativePath(relPath),
+                  !hasEphemeralXcodeComponent(relPath)
+            else {
+                continue
+            }
+            let dstPath = joinPath(slotSrc, relPath)
+            guard let info = statFileWithCtime(at: dstPath), !info.stat.isDirectory else {
+                continue
+            }
+            if let untrackedSinceNs, info.ctimeNs < untrackedSinceNs {
+                continue
+            }
+            newUntracked.append((relPath: relPath, currentDstStat: info.stat))
+        }
 
         var productsDirCache: [String: Bool] = [:]
         var returned: [String] = []
         var deleted: [String] = []
         var conflicts: [String] = []
 
-        for relPath in slotPaths.sorted() {
-            guard isSafeRelativePath(relPath) else {
-                continue
-            }
+        // Phase C: Apply deletions/modifications for changed mirrored paths, then new untracked paths.
+        changedMirrored.sort { $0.relPath < $1.relPath }
+        for item in changedMirrored {
+            let relPath = item.relPath
+            let prev = item.prev
+            guard isSafeRelativePath(relPath) else { continue }
             if hasEphemeralXcodeComponent(relPath) || isInsideProductsDir(relPath, root: slotSrc, cache: &productsDirCache) {
                 continue
             }
 
-            let dstPath = joinPath(slotSrc, relPath)
             let srcPath = joinPath(worktree, relPath)
-            let currentDstStat = statFile(at: dstPath)
-            let prev = files[relPath]
 
             // Case 1: file was deleted in slotSrc
-            if currentDstStat == nil {
-                guard let prev else { continue }
+            guard let currentDstStat = item.currentDstStat else {
                 if hasSymlinkParent(relativePath: relPath, under: worktree) {
                     conflicts.append(relPath)
                     continue
@@ -340,52 +376,38 @@ public enum WorktreeMirror {
                 continue
             }
 
-            guard let currentDstStat, !currentDstStat.isDirectory else {
+            guard !currentDstStat.isDirectory else {
                 continue
             }
 
-            // Case 2: file existed before and is unchanged in slotSrc
-            if let prev, prev.dst == currentDstStat {
+            try writeBackFile(
+                relPath: relPath,
+                prev: prev,
+                currentDstStat: currentDstStat,
+                slotSrc: slotSrc,
+                worktree: worktree,
+                files: &files,
+                returned: &returned,
+                conflicts: &conflicts
+            )
+        }
+
+        newUntracked.sort { $0.relPath < $1.relPath }
+        for item in newUntracked {
+            let relPath = item.relPath
+            if isInsideProductsDir(relPath, root: slotSrc, cache: &productsDirCache) {
                 continue
             }
-
-            // Case 3: file is new or modified in slotSrc
-            if hasSymlinkParent(relativePath: relPath, under: worktree) {
-                conflicts.append(relPath)
-                continue
-            }
-            let currentSrcStat = statFile(at: srcPath)
-
-            // If worktree already has identical content, just refresh metadata
-            if let currentSrcStat, statsAndContentMatch(srcPath: srcPath, srcStat: currentSrcStat, dstPath: dstPath, dstStat: currentDstStat) {
-                files[relPath] = MirroredFileState(src: currentSrcStat, dst: currentDstStat, gitOID: prev?.gitOID)
-                continue
-            }
-
-            // Conflict check: never clobber concurrent edits in worktree
-            if let prev {
-                if currentSrcStat != prev.src {
-                    conflicts.append(relPath)
-                    continue
-                }
-            } else if currentSrcStat != nil {
-                // Brand new file in slotSrc collides with an existing different file in worktree
-                conflicts.append(relPath)
-                continue
-            }
-
-            // Copy back to worktree
-            if currentDstStat.isSymlink {
-                let target = try readSymlinkTarget(at: dstPath)
-                try replaceSymlink(target: target, at: srcPath, prevDstMtimeNs: nil)
-            } else {
-                try cloneOrCopyFile(from: dstPath, to: srcPath, mode: currentDstStat.mode, prevDstMtimeNs: nil)
-            }
-
-            if let newSrcStat = statFile(at: srcPath) {
-                files[relPath] = MirroredFileState(src: newSrcStat, dst: currentDstStat, gitOID: nil)
-            }
-            returned.append(relPath)
+            try writeBackFile(
+                relPath: relPath,
+                prev: nil,
+                currentDstStat: item.currentDstStat,
+                slotSrc: slotSrc,
+                worktree: worktree,
+                files: &files,
+                returned: &returned,
+                conflicts: &conflicts
+            )
         }
 
         return WriteBackResult(
@@ -393,6 +415,54 @@ public enum WorktreeMirror {
             deleted: deleted.sorted(),
             conflicts: conflicts.sorted()
         )
+    }
+
+    private static func writeBackFile(
+        relPath: String,
+        prev: MirroredFileState?,
+        currentDstStat: FileStatRecord,
+        slotSrc: String,
+        worktree: String,
+        files: inout [String: MirroredFileState],
+        returned: inout [String],
+        conflicts: inout [String]
+    ) throws(XCLaneError) {
+        if hasSymlinkParent(relativePath: relPath, under: worktree) {
+            conflicts.append(relPath)
+            return
+        }
+
+        let dstPath = joinPath(slotSrc, relPath)
+        let srcPath = joinPath(worktree, relPath)
+        let currentSrcStat = statFile(at: srcPath)
+
+        if let currentSrcStat, statsAndContentMatch(srcPath: srcPath, srcStat: currentSrcStat, dstPath: dstPath, dstStat: currentDstStat) {
+            files[relPath] = MirroredFileState(src: currentSrcStat, dst: currentDstStat, gitOID: prev?.gitOID)
+            return
+        }
+
+        if let prev {
+            if currentSrcStat != prev.src {
+                conflicts.append(relPath)
+                return
+            }
+        } else if currentSrcStat != nil {
+            // Brand new file in slotSrc collides with an existing different file in worktree
+            conflicts.append(relPath)
+            return
+        }
+
+        if currentDstStat.isSymlink {
+            let target = try readSymlinkTarget(at: dstPath)
+            try replaceSymlink(target: target, at: srcPath, prevDstMtimeNs: nil)
+        } else {
+            try cloneOrCopyFile(from: dstPath, to: srcPath, mode: currentDstStat.mode, prevDstMtimeNs: nil)
+        }
+
+        if let newSrcStat = statFile(at: srcPath) {
+            files[relPath] = MirroredFileState(src: newSrcStat, dst: currentDstStat, gitOID: nil)
+        }
+        returned.append(relPath)
     }
 
     public static func snapshotFileHashes(paths: [String]) -> [String: FileHashSnapshot] {
@@ -420,14 +490,20 @@ public enum WorktreeMirror {
     }
 
     public static func statFile(at path: String) -> FileStatRecord? {
+        statFileWithCtime(at: path)?.stat
+    }
+
+    private static func statFileWithCtime(at path: String) -> (stat: FileStatRecord, ctimeNs: Int64)? {
         var st = Darwin.stat()
         guard Darwin.lstat(path, &st) == 0 else { return nil }
         let mtimeNs = Int64(st.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(st.st_mtimespec.tv_nsec)
-        return FileStatRecord(
+        let ctimeNs = Int64(st.st_ctimespec.tv_sec) * 1_000_000_000 + Int64(st.st_ctimespec.tv_nsec)
+        let record = FileStatRecord(
             size: Int64(st.st_size),
             mtimeNs: mtimeNs,
             mode: UInt16(st.st_mode)
         )
+        return (record, ctimeNs)
     }
 
     public static func setMtime(at path: String, mtimeNs: Int64) {
@@ -667,27 +743,43 @@ public enum WorktreeMirror {
     }
 
     private static func isInsideProductsDir(_ relPath: String, root: String, cache: inout [String: Bool]) -> Bool {
-        let components = relPath.split(separator: "/").map(String.init)
-        if components.contains(productsMarker) {
+        if relPath.contains(productsMarker)
+            && relPath.split(separator: "/").contains(Substring(productsMarker))
+        {
             return true
         }
-        guard components.count >= 2 else { return false }
-        let fm = FileManager.default
-        var current = root
-        for dir in components.dropLast() {
-            current = joinPath(current, dir)
-            if let cached = cache[current] {
-                if cached { return true }
+        guard let slashIdx = relPath.lastIndex(of: "/") else {
+            return false
+        }
+        let parentRel = String(relPath[..<slashIdx])
+        if let cached = cache[parentRel] {
+            return cached
+        }
+
+        let components = parentRel.split(separator: "/")
+        var currentRel = ""
+        var currentFull = root
+        var inside = false
+        for component in components {
+            currentRel = currentRel.isEmpty ? String(component) : "\(currentRel)/\(component)"
+            currentFull = joinPath(currentFull, String(component))
+            if let cached = cache[currentRel] {
+                if cached {
+                    inside = true
+                    break
+                }
                 continue
             }
-            let marker = joinPath(current, productsMarker)
-            let hasMarker = fm.fileExists(atPath: marker)
-            cache[current] = hasMarker
+            let marker = joinPath(currentFull, productsMarker)
+            let hasMarker = Darwin.access(marker, F_OK) == 0
+            cache[currentRel] = hasMarker
             if hasMarker {
-                return true
+                inside = true
+                break
             }
         }
-        return false
+        cache[parentRel] = inside
+        return inside
     }
 
     /// Returns the actual relative path casing on disk (using F_GETPATH) if `dstPath` exists.

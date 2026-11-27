@@ -292,26 +292,44 @@ struct HousekeepingAndPrepareTests {
         #expect(!afterList.contains(slot1.src))
     }
 
-    @Test("pruneCompilationCacheIfOverLimit prunes oversized CAS directories and spares under-limit ones")
+    @Test("pruneCompilationCacheWithMetrics enforces 1x limit and reports before/after metrics")
     func pruneOversizedCompilationCache() throws {
         let root = try makeTempDir("cas-prune")
         defer { try? FileManager.default.removeItem(at: root) }
         let fm = FileManager.default
 
-        let casDir = root.appendingPathComponent("compilation-cache")
+        let mainDir = root.appendingPathComponent("repo-main")
+        try fm.createDirectory(at: mainDir, withIntermediateDirectories: true)
+        let repoDir = XCLaneLayout.repoDir(root: root.path, main: mainDir.path)
+        let repo = RepoIdentity(worktree: mainDir.path, main: mainDir.path, dir: repoDir)
+        Housekeeping.recordRepo(repo)
+
+        let casDir = URL(fileURLWithPath: repo.compilationCacheDir)
         try fm.createDirectory(at: casDir, withIntermediateDirectories: true)
 
-        // Write a 2 MB dummy blob (allocated > 1 MB) -> exceeds limitMB=1 and 1.5x hard cap (1.5 MB)
+        // Write a ~1.2 MB blob -> between 1x (1 MB) and 1.5x (1.5 MB)
         let blob = casDir.appendingPathComponent("blob.bin")
-        let payload = Data(repeating: 0x41, count: 2 * 1024 * 1024)
+        let payload = Data(repeating: 0x41, count: 1_250_000)
         try payload.write(to: blob)
 
-        // Under 10 MB limit -> untouched
-        #expect(Housekeeping.pruneCompilationCacheIfOverLimit(in: casDir.path, limitMB: 10) == 0)
+        // Under 10 MB limit -> untouched, before == after
+        let under = Housekeeping.pruneCompilationCacheWithMetrics(in: casDir.path, limitMB: 10)
+        #expect(under.pruned == 0)
+        #expect(under.beforeBytes > 1_048_576)
+        #expect(under.afterBytes == under.beforeBytes)
         #expect(fm.fileExists(atPath: blob.path))
 
-        // Over 1 MB limit (and > 1.5 MB hard cap) -> pruned cleanly
-        #expect(Housekeeping.pruneCompilationCacheIfOverLimit(in: casDir.path, limitMB: 1) == 1)
+        // Over 1 MB limit (between 1x and 1.5x) -> sweep enforces 1x limit and reports before/after sizes
+        let report = try #require(
+            Housekeeping.sweepIfDue(
+                root: root.path,
+                config: UserConfig(compilationCacheLimitMB: 1),
+                force: true
+            )
+        )
+        #expect(report.prunedCacheItems == 1)
+        #expect(report.compilationCacheBytesBefore > 1_048_576)
+        #expect(report.compilationCacheBytesAfter == 0)
         #expect(!fm.fileExists(atPath: blob.path))
     }
 }

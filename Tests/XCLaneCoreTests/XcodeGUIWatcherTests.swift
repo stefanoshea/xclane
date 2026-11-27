@@ -260,10 +260,10 @@ struct XcodeGUIWatcherTests {
         let logContent = try String(contentsOfFile: logPath, encoding: .utf8)
         #expect(logContent == "MAP:line1\nMAP:line2\n")
 
-        // Stall detection test: child sleeps silently for 10s, timeout is 1s
+        // Stall detection test: child sleeps silently for 60s, timeout is 1s
         do {
             _ = try await ProcessRunner.runStreaming(
-                argv: ["/bin/sleep", "10"],
+                argv: ["/bin/sleep", "60"],
                 cwd: dir,
                 env: ProcessInfo.processInfo.environment,
                 stallTimeoutSeconds: 1,

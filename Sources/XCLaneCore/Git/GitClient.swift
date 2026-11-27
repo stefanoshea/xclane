@@ -162,7 +162,8 @@ public enum GitClient {
         prefix: String,
         precomputedSubmodules: [String]? = nil
     ) throws(XCLaneError) -> [String] {
-        let out = try runGit(["ls-files", "--others", "--exclude-standard", "-z"], in: repoPath)
+        let untrackedArgs = ["ls-files", "--others", "--exclude-standard", "--exclude=xcuserdata", "--exclude=.DS_Store", "-z"]
+        let out = try runGit(untrackedArgs, in: repoPath)
         var results: [String] = []
         for rel in splitNUL(out.stdout) where !rel.isEmpty {
             results.append(prefix.isEmpty ? rel : "\(prefix)/\(rel)")
@@ -171,7 +172,7 @@ public enum GitClient {
         if let precomputedSubmodules, prefix.isEmpty {
             for subRel in precomputedSubmodules {
                 let subFull = URL(fileURLWithPath: repoPath).appendingPathComponent(subRel).path
-                let nestedOut = try runGit(["ls-files", "--others", "--exclude-standard", "-z"], in: subFull)
+                let nestedOut = try runGit(untrackedArgs, in: subFull)
                 for rel in splitNUL(nestedOut.stdout) where !rel.isEmpty {
                     results.append("\(subRel)/\(rel)")
                 }

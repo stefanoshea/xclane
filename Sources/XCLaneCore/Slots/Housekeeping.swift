@@ -17,19 +17,25 @@ public struct HousekeepingReport: Codable, Sendable, Equatable {
     public let rotatedLogs: Int
     public let prunedSimulators: [String]
     public let prunedCacheItems: Int
+    public let compilationCacheBytesBefore: Int64
+    public let compilationCacheBytesAfter: Int64
 
     public init(
         removedOrphanRepos: [String] = [],
         expiredSlots: [String] = [],
         rotatedLogs: Int = 0,
         prunedSimulators: [String] = [],
-        prunedCacheItems: Int = 0
+        prunedCacheItems: Int = 0,
+        compilationCacheBytesBefore: Int64 = 0,
+        compilationCacheBytesAfter: Int64 = 0
     ) {
         self.removedOrphanRepos = removedOrphanRepos
         self.expiredSlots = expiredSlots
         self.rotatedLogs = rotatedLogs
         self.prunedSimulators = prunedSimulators
         self.prunedCacheItems = prunedCacheItems
+        self.compilationCacheBytesBefore = compilationCacheBytesBefore
+        self.compilationCacheBytesAfter = compilationCacheBytesAfter
     }
 }
 
@@ -82,6 +88,8 @@ public enum Housekeeping {
         var expiredSlots: [String] = []
         var rotatedLogs = 0
         var prunedCacheItems = 0
+        var totalCacheBefore: Int64 = 0
+        var totalCacheAfter: Int64 = 0
 
         let entries = (try? fm.contentsOfDirectory(atPath: root)) ?? []
         for entry in entries.sorted() {
@@ -135,10 +143,17 @@ public enum Housekeeping {
             if !hasAnyHeldSlot(in: repoDir) {
                 let maxDsymAgeDays = max(config.slotIdleDays, 14)
                 prunedCacheItems += pruneStaleDSYMs(in: repoIdentity.dsymCacheDir, maxAgeDays: maxDsymAgeDays, now: now)
-                prunedCacheItems += pruneCompilationCacheIfOverLimit(
+                let casMetrics = pruneCompilationCacheWithMetrics(
                     in: repoIdentity.compilationCacheDir,
                     limitMB: config.compilationCacheLimitMB
                 )
+                prunedCacheItems += casMetrics.pruned
+                totalCacheBefore += casMetrics.beforeBytes
+                totalCacheAfter += casMetrics.afterBytes
+            } else {
+                let currentCasBytes = directoryPhysicalSizeBytes(at: repoIdentity.compilationCacheDir) ?? 0
+                totalCacheBefore += currentCasBytes
+                totalCacheAfter += currentCasBytes
             }
 
             // Rotate logs (keep newest 20)
@@ -159,7 +174,9 @@ public enum Housekeeping {
             expiredSlots: expiredSlots,
             rotatedLogs: rotatedLogs,
             prunedSimulators: prunedSims,
-            prunedCacheItems: prunedCacheItems
+            prunedCacheItems: prunedCacheItems,
+            compilationCacheBytesBefore: totalCacheBefore,
+            compilationCacheBytesAfter: totalCacheAfter
         )
     }
 
@@ -268,18 +285,32 @@ public enum Housekeeping {
         return removed
     }
 
+    public static func formatByteSize(_ bytes: Int64) -> String {
+        let gb = Double(1024 * 1024 * 1024)
+        let mb = Double(1024 * 1024)
+        if Double(bytes) >= gb {
+            return String(format: "%.2f GB", Double(bytes) / gb)
+        }
+        if Double(bytes) >= mb {
+            return String(format: "%.1f MB", Double(bytes) / mb)
+        }
+        return "\(bytes) B"
+    }
+
     @discardableResult
-    public static func pruneCompilationCacheIfOverLimit(
+    public static func pruneCompilationCacheWithMetrics(
         in cacheDir: String,
         limitMB: Int
-    ) -> Int {
-        guard limitMB > 0 else { return 0 }
+    ) -> (pruned: Int, beforeBytes: Int64, afterBytes: Int64) {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: cacheDir) else { return 0 }
+        let initialSize = directoryPhysicalSizeBytes(at: cacheDir) ?? 0
+        guard limitMB > 0, fm.fileExists(atPath: cacheDir) else {
+            return (0, initialSize, initialSize)
+        }
 
         let limitBytes = Int64(limitMB) * 1024 * 1024
-        guard let initialSize = directoryPhysicalSizeBytes(at: cacheDir), initialSize > limitBytes else {
-            return 0
+        guard initialSize > limitBytes else {
+            return (0, initialSize, initialSize)
         }
 
         if let xcrunPath = ProcessRunner.resolveExecutable("xcrun", env: ProcessInfo.processInfo.environment) {
@@ -289,8 +320,8 @@ public enum Housekeeping {
             )
         }
 
-        let hardCapBytes = (limitBytes * 3) / 2
-        if let afterPruneSize = directoryPhysicalSizeBytes(at: cacheDir), afterPruneSize > hardCapBytes {
+        let afterPruneSize = directoryPhysicalSizeBytes(at: cacheDir) ?? 0
+        if afterPruneSize > limitBytes {
             if let entries = try? fm.contentsOfDirectory(atPath: cacheDir) {
                 for entry in entries {
                     let full = URL(fileURLWithPath: cacheDir).appendingPathComponent(entry).path
@@ -298,7 +329,10 @@ public enum Housekeeping {
                 }
             }
         }
-        return 1
+
+        let finalSize = directoryPhysicalSizeBytes(at: cacheDir) ?? 0
+        let pruned = finalSize < initialSize ? 1 : 0
+        return (pruned, initialSize, finalSize)
     }
 
     public static func directoryPhysicalSizeBytes(at path: String) -> Int64? {

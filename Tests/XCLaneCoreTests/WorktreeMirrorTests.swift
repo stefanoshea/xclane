@@ -250,4 +250,55 @@ struct WorktreeMirrorTests {
         #expect(wb.returned == ["App.xcworkspace/xcshareddata/Generated.txt"])
         #expect(!fm.fileExists(atPath: "\(repoPath)/App.xcworkspace/xcuserdata/ci.xcuserdatad/State.xcuserstate"))
     }
+
+    @Test("writeBack skips pre-existing untracked files before untrackedSinceNs while returning new ones")
+    func writeBackSkipsStaleUntrackedFiles() throws {
+        let base = try makeTempDir("stale-untracked")
+        defer { try? FileManager.default.removeItem(atPath: base) }
+
+        let repoPath = "\(base)/repo"
+        let slotSrc = "\(base)/slots/1/src"
+        let fm = FileManager.default
+        try fm.createDirectory(atPath: repoPath, withIntermediateDirectories: true)
+
+        let head = try initRepo(at: repoPath)
+        try GitClient.ensureDetachedWorktree(repoWorktree: repoPath, slotSrc: slotSrc, head: head)
+
+        var files: [String: MirroredFileState] = [:]
+        let syncResult = try WorktreeMirror.syncInto(
+            worktree: repoPath,
+            head: head,
+            slotSrc: slotSrc,
+            files: &files,
+            sameWorktree: false
+        )
+
+        // Pre-existing untracked files in slotSrc (one absent in worktree, one colliding in worktree)
+        try "old-stale\n".write(toFile: "\(slotSrc)/StaleOnlyInSlot.txt", atomically: true, encoding: .utf8)
+        try "slot-version\n".write(toFile: "\(slotSrc)/Colliding.txt", atomically: true, encoding: .utf8)
+        try "worktree-version\n".write(toFile: "\(repoPath)/Colliding.txt", atomically: true, encoding: .utf8)
+
+        // Ensure strict nanosecond separation across APFS ctime updates
+        usleep(20_000)
+        let cutoffNs = WorktreeMirror.currentRealtimeNs()
+        usleep(20_000)
+
+        // Newly created untracked file after cutoffNs
+        try "fresh\n".write(toFile: "\(slotSrc)/FreshGenerated.txt", atomically: true, encoding: .utf8)
+
+        let wb = try WorktreeMirror.writeBack(
+            slotSrc: slotSrc,
+            worktree: repoPath,
+            files: &files,
+            terminatedBySignal: nil,
+            submodules: syncResult.submodules,
+            untrackedSinceNs: cutoffNs
+        )
+
+        #expect(wb.returned == ["FreshGenerated.txt"])
+        #expect(wb.conflicts.isEmpty)
+        #expect(!fm.fileExists(atPath: "\(repoPath)/StaleOnlyInSlot.txt"))
+        #expect(try String(contentsOfFile: "\(repoPath)/Colliding.txt", encoding: .utf8) == "worktree-version\n")
+        #expect(try String(contentsOfFile: "\(repoPath)/FreshGenerated.txt", encoding: .utf8) == "fresh\n")
+    }
 }

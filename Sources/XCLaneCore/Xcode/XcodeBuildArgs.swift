@@ -25,6 +25,30 @@ public struct BuildFlavor: Codable, Sendable, Equatable {
         self.actionClass = actionClass
         self.keySettingsHash = keySettingsHash
     }
+
+    public func transitionDescription(to current: BuildFlavor) -> String {
+        if scheme != current.scheme {
+            return "\(scheme ?? "none") -> \(current.scheme ?? "none")"
+        }
+        let prev = self
+        func label(_ f: BuildFlavor) -> String {
+            var parts: [String] = [f.scheme ?? "none"]
+            if prev.configuration != current.configuration {
+                parts.append(f.configuration ?? "default")
+            }
+            if prev.destinationFamily != current.destinationFamily {
+                parts.append(f.destinationFamily ?? "any")
+            }
+            if prev.actionClass != current.actionClass {
+                parts.append(f.actionClass)
+            }
+            if prev.keySettingsHash != current.keySettingsHash {
+                parts.append("settings:\(f.keySettingsHash.isEmpty ? "none" : f.keySettingsHash)")
+            }
+            return parts.joined(separator: " ")
+        }
+        return "\(label(prev)) -> \(label(current))"
+    }
 }
 
 public struct SimulatorDestinationRequest: Sendable, Equatable {
@@ -412,9 +436,7 @@ public enum XcodeBuildArgs {
                     handOut.append(ProductHandoutMapping(from: slotDest, to: hostDest))
                 } else {
                     output.append(arg)
-                    if !key.hasPrefix("COMPILATION_CACHE_") {
-                        keySettings.append(arg)
-                    }
+                    keySettings.append(arg)
                 }
                 i += 1
                 continue

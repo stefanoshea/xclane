@@ -62,6 +62,18 @@ struct SlotCoordinatorIntegrationTests {
         )
         #expect(r1.ok)
         #expect(r1.syncedFiles >= 1)
+        let timings1 = try #require(r1.timings)
+        let phaseSum = timings1.setupSeconds
+            + timings1.acquireSeconds
+            + timings1.checkoutSeconds
+            + timings1.syncSeconds
+            + timings1.prepareSeconds
+            + timings1.bootstrapSeconds
+            + timings1.commandSeconds
+            + timings1.writeBackSeconds
+            + timings1.finalizeSeconds
+            + timings1.handoutSeconds
+        #expect(abs(phaseSum - r1.durationSeconds) < 0.01)
 
         // 2. Repeat run in wtA has 0 synced files (stat hit)
         let r2 = try await coordinator.runCommand(
@@ -204,5 +216,68 @@ struct SlotCoordinatorIntegrationTests {
             compiledSwiftFiles: 10_200
         )
         #expect(warmFull.warningsComplete)
+    }
+
+    @Test("runXcodebuild reports flavorSwitched=true when switching from --no-cache to cached build of the same scheme")
+    func noCacheThenNormalReportsFlavorSwitched() async throws {
+        let (tempDir, _, wtA, _, coordinator) = try makeMultiWorktreeFixture()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let binDir = tempDir.appendingPathComponent("stub-bin")
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+        let argsLog = tempDir.appendingPathComponent("xcodebuild-args.log")
+        let stubPath = binDir.appendingPathComponent("xcodebuild")
+        let stubScript = """
+        #!/bin/sh
+        printf '%s\\n' "$*" >> "\(argsLog.path)"
+        echo "** BUILD SUCCEEDED **"
+        exit 0
+        """
+        try Data(stubScript.utf8).write(to: stubPath)
+        _ = Darwin.chmod(stubPath.path, 0o755)
+
+        var rawEnv = ProcessInfo.processInfo.environment
+        rawEnv["PATH"] = "\(binDir.path):\(rawEnv["PATH"] ?? "/usr/bin:/bin")"
+
+        let buildArgs = ["-workspace", "App.xcworkspace", "-scheme", "App", "build"]
+
+        // 1. --no-cache build -> flavorSwitched=false, stub receives COMPILATION_CACHE_ENABLE_CACHING=NO
+        let r1 = try await coordinator.runXcodebuild(
+            XcodeBuildRunRequest(args: buildArgs, cwd: wtA.path, noYield: true, noCache: true, rawEnv: rawEnv),
+            onStdout: { _ in },
+            onStderr: { _ in }
+        )
+        #expect(r1.ok)
+        #expect(r1.flavorSwitched == false)
+        #expect(r1.previousFlavor == nil)
+
+        // 2. Normal cached build of the same scheme -> reuses slot, reports flavorSwitched=true
+        let r2 = try await coordinator.runXcodebuild(
+            XcodeBuildRunRequest(args: buildArgs, cwd: wtA.path, noYield: true, noCache: false, rawEnv: rawEnv),
+            onStdout: { _ in },
+            onStderr: { _ in }
+        )
+        #expect(r2.ok)
+        #expect(r2.slot == r1.slot)
+        #expect(r2.flavorSwitched == true)
+        #expect(r2.previousFlavor?.scheme == "App")
+
+        // 3. Repeat normal cached build -> flavorSwitched=false
+        let r3 = try await coordinator.runXcodebuild(
+            XcodeBuildRunRequest(args: buildArgs, cwd: wtA.path, noYield: true, noCache: false, rawEnv: rawEnv),
+            onStdout: { _ in },
+            onStderr: { _ in }
+        )
+        #expect(r3.ok)
+        #expect(r3.slot == r1.slot)
+        #expect(r3.flavorSwitched == false)
+
+        let recordedLines = try String(contentsOf: argsLog, encoding: .utf8)
+            .split(whereSeparator: \.isNewline)
+            .map(String.init)
+        #expect(recordedLines.count == 3)
+        #expect(recordedLines[0].contains("COMPILATION_CACHE_ENABLE_CACHING=NO"))
+        #expect(recordedLines[1].contains("COMPILATION_CACHE_ENABLE_CACHING=YES"))
+        #expect(recordedLines[2].contains("COMPILATION_CACHE_ENABLE_CACHING=YES"))
     }
 }

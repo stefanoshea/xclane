@@ -21,22 +21,36 @@ public struct SourcePackagesBootstrapResult: Sendable, Equatable {
     }
 }
 
+public enum PackageResolutionReason: Sendable, Equatable {
+    case skipOffline
+    case callerOverride
+    case formatChanged
+    case coldSlot
+    case resolvedChanged
+    case noResolvedFile
+}
+
 public enum SharedCacheManager {
+    public static let packageResolvedHashVersionPrefix = "v2:"
+
+    private static let packageResolutionOverrideFlags: Set<String> = [
+        "-resolvePackageDependencies",
+        "-skipPackageUpdates",
+        "-onlyUsePackageVersionsFromResolvedFile",
+        "-disableAutomaticPackageResolution",
+    ]
+
     public static func injectCacheArgs(
         into args: [String],
         repo: RepoIdentity,
         config: UserConfig,
-        disableCache: Bool = false
+        disableCache: Bool = false,
+        createDirectories: Bool = true
     ) -> [String] {
         var result = args
 
         if config.sharePackageCache {
-            let hasPackageCachePath = result.contains("-packageCachePath")
-            if !hasPackageCachePath {
-                try? FileManager.default.createDirectory(
-                    atPath: repo.packageCacheDir,
-                    withIntermediateDirectories: true
-                )
+            if !result.contains("-packageCachePath") {
                 result.append("-packageCachePath")
                 result.append(repo.packageCacheDir)
             }
@@ -52,12 +66,6 @@ public enum SharedCacheManager {
                 $0.hasPrefix("COMPILATION_CACHE_CAS_PATH=") || $0.hasPrefix("COMPILATION_CACHE_PATH=")
             }
 
-            if !hasEnableFlag || !hasCASPath {
-                try? FileManager.default.createDirectory(
-                    atPath: repo.compilationCacheDir,
-                    withIntermediateDirectories: true
-                )
-            }
             if !hasEnableFlag {
                 result.append("COMPILATION_CACHE_ENABLE_CACHING=YES")
             }
@@ -86,7 +94,34 @@ public enum SharedCacheManager {
             }
         }
 
+        if createDirectories {
+            ensureCacheDirectories(for: result, repo: repo, config: config, disableCache: disableCache)
+        }
+
         return result
+    }
+
+    public static func ensureCacheDirectories(
+        for args: [String],
+        repo: RepoIdentity,
+        config: UserConfig,
+        disableCache: Bool = false
+    ) {
+        if config.sharePackageCache, args.contains(repo.packageCacheDir) {
+            try? FileManager.default.createDirectory(
+                atPath: repo.packageCacheDir,
+                withIntermediateDirectories: true
+            )
+        }
+        if !disableCache,
+           config.enableCompilationCache,
+           args.contains("COMPILATION_CACHE_CAS_PATH=\(repo.compilationCacheDir)")
+        {
+            try? FileManager.default.createDirectory(
+                atPath: repo.compilationCacheDir,
+                withIntermediateDirectories: true
+            )
+        }
     }
 
     @discardableResult
@@ -337,7 +372,7 @@ public enum SharedCacheManager {
         hasher.update(data: Data([0]))
 
         let digestHex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-        return (digestHex, extractResolvedRevisions(from: data))
+        return ("\(packageResolvedHashVersionPrefix)\(digestHex)", extractResolvedRevisions(from: data))
     }
 
     private static func resolveContainerPackageResolvedPath(
@@ -426,28 +461,48 @@ public enum SharedCacheManager {
         recordedResolvedHash: String?,
         bootstrappedFromXcode: Bool
     ) -> Bool {
-        let overrideFlags: Set<String> = [
-            "-resolvePackageDependencies",
-            "-skipPackageUpdates",
-            "-onlyUsePackageVersionsFromResolvedFile",
-            "-disableAutomaticPackageResolution",
-        ]
-        if args.contains(where: { overrideFlags.contains($0) }) {
-            return false
+        evaluatePackageResolution(
+            args: args,
+            slotDerivedData: slotDerivedData,
+            currentResolvedHash: currentResolvedHash,
+            currentRevisions: currentRevisions,
+            recordedResolvedHash: recordedResolvedHash,
+            bootstrappedFromXcode: bootstrappedFromXcode
+        ) == .skipOffline
+    }
+
+    public static func evaluatePackageResolution(
+        args: [String],
+        slotDerivedData: String,
+        currentResolvedHash: String?,
+        currentRevisions: Set<String>,
+        recordedResolvedHash: String?,
+        bootstrappedFromXcode: Bool
+    ) -> PackageResolutionReason {
+        if args.contains(where: { packageResolutionOverrideFlags.contains($0) }) {
+            return .callerOverride
+        }
+        guard let currentResolvedHash else {
+            return .noResolvedFile
         }
         let statePath = URL(fileURLWithPath: slotDerivedData)
             .appendingPathComponent("SourcePackages/workspace-state.json")
             .path
-        guard FileManager.default.fileExists(atPath: statePath) else {
-            return false
+        if FileManager.default.fileExists(atPath: statePath) {
+            if currentResolvedHash == recordedResolvedHash {
+                return .skipOffline
+            }
+            if bootstrappedFromXcode && workspaceStateCoversRevisions(currentRevisions, in: slotDerivedData) {
+                return .skipOffline
+            }
         }
-        if let currentResolvedHash, currentResolvedHash == recordedResolvedHash {
-            return true
+        if let recorded = recordedResolvedHash {
+            if !recorded.hasPrefix(packageResolvedHashVersionPrefix) {
+                return .formatChanged
+            }
+            return .resolvedChanged
         }
-        if bootstrappedFromXcode && workspaceStateCoversRevisions(currentRevisions, in: slotDerivedData) {
-            return true
-        }
-        return false
+        return .coldSlot
     }
 
     static func rewriteWorkspaceStateData(

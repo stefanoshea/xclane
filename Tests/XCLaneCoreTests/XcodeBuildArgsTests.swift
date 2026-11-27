@@ -282,6 +282,58 @@ struct XcodeBuildArgsTests {
         #expect(!disabled.contains("CLANG_ENABLE_PREFIX_MAPPING=YES"))
     }
 
+    @Test("cache mode and injected cache settings change BuildFlavor keySettingsHash and trigger flavorSwitched")
+    func cacheModeChangesFlavorHash() {
+        let repo = RepoIdentity(worktree: "/repo/wt", main: "/repo/main", dir: "/tmp/xclane-flavor-cache")
+        let config = UserConfig(enableCompilationCache: true, sharePackageCache: true)
+        let baseArgs = ["-workspace", "App.xcworkspace", "-scheme", "App", "build"]
+
+        let noCacheArgs = SharedCacheManager.injectCacheArgs(
+            into: baseArgs,
+            repo: repo,
+            config: config,
+            disableCache: true,
+            createDirectories: false
+        )
+        let normalArgs = SharedCacheManager.injectCacheArgs(
+            into: baseArgs,
+            repo: repo,
+            config: config,
+            disableCache: false,
+            createDirectories: false
+        )
+
+        let noCacheFlavor = XcodeBuildArgs.rewrite(
+            args: noCacheArgs,
+            cwd: "/repo/wt",
+            worktree: "/repo/wt",
+            slotSrc: "/slots/1/src",
+            slotDerivedData: "/slots/1/DerivedData"
+        ).flavor
+        let normalFlavor = XcodeBuildArgs.rewrite(
+            args: normalArgs,
+            cwd: "/repo/wt",
+            worktree: "/repo/wt",
+            slotSrc: "/slots/1/src",
+            slotDerivedData: "/slots/1/DerivedData"
+        ).flavor
+
+        #expect(noCacheFlavor.scheme == normalFlavor.scheme)
+        #expect(noCacheFlavor.keySettingsHash != normalFlavor.keySettingsHash)
+        #expect(noCacheFlavor != normalFlavor)
+
+        let meta = SlotCoordinator.evaluateBuildMetadata(
+            isWarmSlot: true,
+            actionClass: normalFlavor.actionClass,
+            previousFlavor: noCacheFlavor,
+            currentFlavor: normalFlavor,
+            previousFlavorCompiledCount: 100,
+            compiledSwiftFiles: 100
+        )
+        #expect(meta.flavorSwitched)
+        #expect(meta.previousFlavor == noCacheFlavor)
+    }
+
     @Test("ProductHandout validates destination directory safety")
     func productHandoutDestinationCheck() throws {
         let tmp = FileManager.default.temporaryDirectory
@@ -624,9 +676,60 @@ struct XcodeBuildArgsTests {
             in: slotSrc.path,
             containerRelPath: "App.xcworkspace"
         )
-        #expect(hash1 != nil)
+        let resolvedHash1 = try #require(hash1)
+        #expect(resolvedHash1.hasPrefix(SharedCacheManager.packageResolvedHashVersionPrefix))
         #expect(revs1 == ["abc123def456"])
         #expect(SharedCacheManager.workspaceStateCoversRevisions(revs1, in: slotDD.path))
+
+        // Legacy unversioned hash triggers formatChanged once; matching v2 hash skips offline; different v2 hash resolvesChanged
+        #expect(SharedCacheManager.evaluatePackageResolution(
+            args: ["-scheme", "App", "build"],
+            slotDerivedData: slotDD.path,
+            currentResolvedHash: resolvedHash1,
+            currentRevisions: revs1,
+            recordedResolvedHash: "legacyunversionedhash1234",
+            bootstrappedFromXcode: false
+        ) == .formatChanged)
+        #expect(SharedCacheManager.evaluatePackageResolution(
+            args: ["-scheme", "App", "build"],
+            slotDerivedData: slotDD.path,
+            currentResolvedHash: resolvedHash1,
+            currentRevisions: revs1,
+            recordedResolvedHash: resolvedHash1,
+            bootstrappedFromXcode: false
+        ) == .skipOffline)
+        #expect(SharedCacheManager.evaluatePackageResolution(
+            args: ["-scheme", "App", "build"],
+            slotDerivedData: slotDD.path,
+            currentResolvedHash: resolvedHash1,
+            currentRevisions: revs1,
+            recordedResolvedHash: "v2:differenthash",
+            bootstrappedFromXcode: false
+        ) == .resolvedChanged)
+        #expect(SharedCacheManager.evaluatePackageResolution(
+            args: ["-scheme", "App", "build"],
+            slotDerivedData: slotDD.path,
+            currentResolvedHash: resolvedHash1,
+            currentRevisions: revs1,
+            recordedResolvedHash: nil,
+            bootstrappedFromXcode: false
+        ) == .coldSlot)
+        #expect(SharedCacheManager.evaluatePackageResolution(
+            args: ["-resolvePackageDependencies", "-scheme", "App", "build"],
+            slotDerivedData: slotDD.path,
+            currentResolvedHash: resolvedHash1,
+            currentRevisions: revs1,
+            recordedResolvedHash: resolvedHash1,
+            bootstrappedFromXcode: false
+        ) == .callerOverride)
+        #expect(SharedCacheManager.evaluatePackageResolution(
+            args: ["-skipPackageUpdates", "-scheme", "App", "build"],
+            slotDerivedData: slotDD.path,
+            currentResolvedHash: resolvedHash1,
+            currentRevisions: revs1,
+            recordedResolvedHash: nil,
+            bootstrappedFromXcode: false
+        ) == .callerOverride)
 
         // Nested local package with its own extra Package.resolved must NOT affect workspace hash or cover check
         let subPkgDir = slotSrc.appendingPathComponent("Packages/LocalPkg")

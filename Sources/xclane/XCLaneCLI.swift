@@ -231,6 +231,7 @@ struct XCLaneCLI {
                     writeStdoutLine(SuccessEnvelope(data: report, summary: "Prune complete").jsonString())
                 } else {
                     writeStdoutLine("Pruned \(report.removedOrphanRepos.count) orphan repo(s), \(report.expiredSlots.count) slot(s), \(report.rotatedLogs) old log(s), \(report.prunedCacheItems) stale cache item(s), \(report.prunedSimulators.count) simulator(s)")
+                    writeStdoutLine("Compilation cache: \(Housekeeping.formatByteSize(report.compilationCacheBytesBefore)) -> \(Housekeeping.formatByteSize(report.compilationCacheBytesAfter)) (limit: \(coordinator.config.compilationCacheLimitMB) MB/repo)")
                 }
                 return 0
             }
@@ -834,7 +835,9 @@ struct XCLaneCLI {
             }
         }
         if summary.flavorSwitched == true {
-            writeStdoutLine("flavor switched: previous scheme=\(summary.previousFlavor?.scheme ?? "none")")
+            let prevHash = summary.previousFlavor?.keySettingsHash ?? ""
+            let hashSuffix = prevHash.isEmpty ? "" : " settings=\(prevHash)"
+            writeStdoutLine("flavor switched: previous scheme=\(summary.previousFlavor?.scheme ?? "none")\(hashSuffix)")
         }
         if summary.warningCount > 0 {
             writeStdoutLine("warnings: \(summary.warningCount)")
@@ -846,8 +849,9 @@ struct XCLaneCLI {
         }
         if let t = summary.timings {
             writeStdoutLine(String(
-                format: "timings: sync=%.2fs prepare=%.2fs bootstrap=%.2fs cmd=%.2fs writeBack=%.2fs handout=%.2fs",
-                t.syncSeconds, t.prepareSeconds, t.bootstrapSeconds, t.commandSeconds, t.writeBackSeconds, t.handoutSeconds
+                format: "timings: setup=%.2fs acquire=%.2fs checkout=%.2fs sync=%.2fs prepare=%.2fs bootstrap=%.2fs cmd=%.2fs writeBack=%.2fs finalize=%.2fs handout=%.2fs",
+                t.setupSeconds, t.acquireSeconds, t.checkoutSeconds, t.syncSeconds, t.prepareSeconds,
+                t.bootstrapSeconds, t.commandSeconds, t.writeBackSeconds, t.finalizeSeconds, t.handoutSeconds
             ))
         }
         if let logPath = summary.logPath {

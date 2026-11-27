@@ -57,26 +57,38 @@ public struct TestSummary: Codable, Sendable, Equatable {
 }
 
 public struct BuildTimings: Codable, Sendable, Equatable {
+    public let setupSeconds: Double
+    public let acquireSeconds: Double
+    public let checkoutSeconds: Double
     public let syncSeconds: Double
     public let prepareSeconds: Double
     public let bootstrapSeconds: Double
     public let commandSeconds: Double
     public let writeBackSeconds: Double
+    public let finalizeSeconds: Double
     public let handoutSeconds: Double
 
     public init(
+        setupSeconds: Double = 0,
+        acquireSeconds: Double = 0,
+        checkoutSeconds: Double = 0,
         syncSeconds: Double,
         prepareSeconds: Double,
         bootstrapSeconds: Double = 0,
         commandSeconds: Double,
         writeBackSeconds: Double,
+        finalizeSeconds: Double = 0,
         handoutSeconds: Double = 0
     ) {
+        self.setupSeconds = setupSeconds
+        self.acquireSeconds = acquireSeconds
+        self.checkoutSeconds = checkoutSeconds
         self.syncSeconds = syncSeconds
         self.prepareSeconds = prepareSeconds
         self.bootstrapSeconds = bootstrapSeconds
         self.commandSeconds = commandSeconds
         self.writeBackSeconds = writeBackSeconds
+        self.finalizeSeconds = finalizeSeconds
         self.handoutSeconds = handoutSeconds
     }
 }

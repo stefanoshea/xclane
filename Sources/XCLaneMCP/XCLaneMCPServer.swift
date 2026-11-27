@@ -65,7 +65,7 @@ public final class XCLaneMCPServer: @unchecked Sendable {
 
     public init(
         serverName: String = "xclane",
-        serverVersion: String = "0.2.1",
+        serverVersion: String = "0.2.2",
         env: [String: String] = ProcessInfo.processInfo.environment,
         home: String? = nil,
         defaultCwd: String = FileManager.default.currentDirectoryPath,
@@ -630,7 +630,12 @@ public final class XCLaneMCPServer: @unchecked Sendable {
         case "prune":
             let report = Housekeeping.sweepIfDue(root: coordinator.root, config: coordinator.config, force: true)
                 ?? HousekeepingReport()
-            let envelope = SuccessEnvelope(data: report, summary: "Housekeeping sweep complete")
+            let before = Housekeeping.formatByteSize(report.compilationCacheBytesBefore)
+            let after = Housekeeping.formatByteSize(report.compilationCacheBytesAfter)
+            let envelope = SuccessEnvelope(
+                data: report,
+                summary: "Housekeeping sweep complete (compilation cache: \(before) -> \(after))"
+            )
             return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
         default:
             throw XCLaneError(.usageError, "Unknown slots action: \(action) (expected list, remove, or prune)")

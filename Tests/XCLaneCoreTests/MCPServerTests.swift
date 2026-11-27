@@ -282,7 +282,7 @@ struct MCPServerTests {
         #expect(waitEnvelope["data"]?.objectValue?["isError"] == .bool(false))
 
         // Launch a sleeping job and cancel it via xclane_job action=cancel
-        let sleepReq = #"{"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"xclane_run","arguments":{"cwd":"\#(repoArg)","command":["/bin/sleep","10"],"background":true,"noYield":true}}}"#
+        let sleepReq = #"{"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"xclane_run","arguments":{"cwd":"\#(repoArg)","command":["/bin/sleep","60"],"background":true,"noYield":true}}}"#
         let sleepResp = try decodeJSON(try #require(await server.handleLine(sleepReq)))
         let sleepText = try extractContentText(sleepResp)
         let sleepJobId = try #require(try decodeJSON(sleepText)["data"]?.objectValue?["jobId"]?.stringValue)

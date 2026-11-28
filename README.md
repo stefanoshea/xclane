@@ -4,6 +4,8 @@ Native Swift macOS (`macOS 15+`) Xcode build coordinator for **Antigravity, Clau
 
 Inspired by [`xcslot`](https://github.com/ertembiyik/xcslot), rebuilt from the ground up in Swift 6 with zero third-party dependencies.
 
+![How xclane coordinates parallel agents and Xcode](docs/images/xclane-architecture.png)
+
 ## Features
 
 - **Warm build slots (`~/Library/Developer/xclane`, override via `$XCLANE_HOME`)**: Mirrors git worktrees via `clonefile(2)` at fixed paths so Xcode keeps incremental builds across parallel branches and agent worktrees.
@@ -18,9 +20,13 @@ Inspired by [`xcslot`](https://github.com/ertembiyik/xcslot), rebuilt from the g
 - **Stall watchdog**: Detects silent/flat-CPU wedged builds across descendant process trees and terminates them cleanly with `build_stalled` (exit code 116; default `stallTimeoutSeconds: 300`, `0` disables).
 - **Native stdio MCP server & multi-client plugins**: `xclane mcp` exposes `xclane_build`, `xclane_test`, `xclane_run` (each supporting `background: true` for long builds), `xclane_job` (inspect/wait/cancel background jobs), `xclane_status`, `xclane_slots`, `xclane_sim` (list/prune managed simulators), and `xclane_doctor`.
 
+![Xcode 27.3 and xclane solve different layers](docs/images/xclane-vs-xcode273.png)
+
 ## Benchmarks (Xcode 27.2 / Apple M1 Pro)
 
 Measured across 2 git worktrees (`wt-1` and `wt-2` with 1 edited leaf file) on two fixtures: **`WorkApp`** (55-file multi-package `.xcworkspace` with 4 chained local SwiftPM packages, 1 remote dependency, and `WorkSmoke.xctestplan`) and **`BenchApp`** (63-file SwiftUI `.xcodeproj` + unit test target). See [docs/benchmarks.md](docs/benchmarks.md) for full methodology and storage breakdown.
+
+![Cross-worktree build speedups with xclane](docs/images/xclane-benchmarks.png)
 
 | Workload | Result | Highlight |
 | --- | ---: | --- |

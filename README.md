@@ -24,12 +24,14 @@ Inspired by [`xcslot`](https://github.com/ertembiyik/xcslot), rebuilt from the g
 
 ## Benchmarks (Xcode 27.2 / Apple M1 Pro)
 
-Measured across 2 git worktrees (`wt-1` and `wt-2` with 1 edited leaf file) on two fixtures: **`WorkApp`** (55-file multi-package `.xcworkspace` with 4 chained local SwiftPM packages, 1 remote dependency, and `WorkSmoke.xctestplan`) and **`BenchApp`** (63-file SwiftUI `.xcodeproj` + unit test target). See [docs/benchmarks.md](docs/benchmarks.md) for full methodology and storage breakdown.
+Measured on [`Dimillian/IceCubesApp`](https://github.com/Dimillian/IceCubesApp) (`98098b9`, **1,761 compiled Swift files**, 13 local + remote SwiftPM packages) as well as two reproducible fixture suites: **`WorkApp`** (55-file multi-package `.xcworkspace` with 4 chained local SwiftPM packages, 1 remote dependency, and `WorkSmoke.xctestplan`) and **`BenchApp`** (63-file SwiftUI `.xcodeproj` + unit test target). See [docs/benchmarks.md](docs/benchmarks.md) for full methodology and storage breakdown.
 
 ![Cross-worktree build speedups with xclane](docs/images/xclane-benchmarks.png)
 
 | Workload | Result | Highlight |
 | --- | ---: | --- |
+| `IceCubesApp` fresh worktree (`wt-2` in warm Slot 1) | **9.26s** (vs **138.09s** plain cold) | `0` synced files, `0` compiled Swift files (**14.91x faster**; **9.47s** for a 1-file `AppView.swift` edit) |
+| `IceCubesApp` cold Slot 2 **with shared CAS + `SourcePackages` bootstrap** | **100.20s** (vs **138.09s** plain cold) | **1,850 / 2,632 cacheable tasks (70% CAS hits)**, `0.11s` bootstrap (**1.38x faster**) |
 | `WorkApp` `.xcworkspace` cross-worktree SPM edit (`wt-2` in warm Slot 1) | **3.96s** (vs **13.13s** plain cold) | `2` synced files, `3` compiled Swift files (**3.32x faster**) |
 | `WorkApp` `.xcworkspace` cold Slot 2 **with CAS + `SourcePackages` bootstrap** vs **without CAS** | **6.83s** vs **13.17s** | **92 / 138 cacheable tasks (67% hits)** (**1.93x faster**) |
 | `BenchApp` 63-file cross-worktree edit (`wt-2` in warm Slot 1) | **3.53s** (vs **8.22s** plain cold) | `1` synced file, `2` compiled Swift files (**2.33x faster**) |

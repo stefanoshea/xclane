@@ -11,7 +11,38 @@ Real-world timings, LLVM CAS cross-slot hit rates, parallel test isolation, and 
 
 ---
 
-## 1. Multi-Package `.xcworkspace` + SwiftPM (`WorkApp`, 55 Swift Files)
+## 1. Real-World Open-Source App (`Dimillian/IceCubesApp`, 1,761 Compiled Swift Files)
+
+Measured with `xclane 0.2.4` on [`Dimillian/IceCubesApp`](https://github.com/Dimillian/IceCubesApp) at commit [`98098b9`](https://github.com/Dimillian/IceCubesApp/commit/98098b9) (`431` tracked `.swift` files across `IceCubesApp.xcodeproj`, 13 local SwiftPM packages, and remote dependencies -> **`1,761` compiled Swift files** on a cold build) across detached git worktrees (`wt-cold`, `wt-1`, `wt-2`, `wt-3`) with `IceCubesApp.xcconfig` copied from `IceCubesApp.xcconfig.template`:
+
+```sh
+xcodebuild -project IceCubesApp.xcodeproj -scheme IceCubesApp \
+  -destination 'generic/platform=iOS Simulator' \
+  CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO ONLY_ACTIVE_ARCH=YES \
+  -skipMacroValidation -skipPackagePluginValidation build
+```
+
+| Scenario | Wall Time | Synced Files | Compiled Swift | Notes |
+| --- | ---: | ---: | ---: | --- |
+| Plain `xcodebuild` cold (`wt-cold`, isolated `-derivedDataPath`, no CAS) | **138.09s** | — | 1,761 | Baseline fresh worktree cold compile |
+| `xclane` Slot 1 cold (`wt-1`, CAS enabled) | **138.17s** | 1 | 1,761 | Seeds shared LLVM CAS (`sync`: `0.27s`, `setup`: `0.28s`) |
+| `xclane` Slot 1 warm from fresh worktree (`wt-2`, 0 edits, distinct agent env) | **9.26s** | 0 | 0 | **14.91x faster** than plain cold; `TERM_SESSION_ID` & `CLAUDE_CODE_SESSION_ID` stripped (`sync`: `0.09s`) |
+| `xclane` Slot 1 cross-worktree 1-file edit (`wt-2`, `IceCubesApp/App/Main/AppView.swift`) | **9.47s** | 1 | 1 | **14.58x faster** than plain cold; recompiles only the edited SwiftUI file |
+| `xclane` Slot 2 cold **with shared CAS + `SourcePackages` bootstrap** (`wt-3`) | **100.20s** | 1 | 1,761 | **1.38x faster** than plain cold (**1,850 / 2,632 cacheable tasks = 70% hits**, `bootstrap`: `0.11s`) |
+
+Physical APFS allocation measured immediately after building 2 `IceCubesApp` slots (`xclane status --sizes --json`):
+
+| Component | Physical Size | Notes |
+| --- | ---: | --- |
+| Build slots (`slots/1..2`, incl. APFS-cloned repo + `DerivedData` + `SourcePackages`) | **7.70 GiB** (`8.27 GB`) | `3.87 GiB` (Slot 1) + `3.83 GiB` (Slot 2); capped at `slots` (`3`) regardless of worktree count |
+| Shared LLVM compilation cache (`compilation-cache` CAS) | **2.80 GiB** (`3.00 GB`) | Shared across all slots; bounded by `compilationCacheLimitMB` (`10G`) |
+| Shared SwiftPM cache (`package-cache`) | **164.2 MiB** (`172.2 MB`) | Shared across all slots |
+| Build logs | **13.2 MiB** (`13.8 MB`) | Rotated daily (14-day retention) |
+| **Total sandbox footprint** (2 built `IceCubesApp` slots, 0 simulators leased) | **10.67 GiB** (`11.46 GB`) | Managed simulator clones (`~5 GB` each) leased only on `test` runs |
+
+---
+
+## 2. Multi-Package `.xcworkspace` + SwiftPM (`WorkApp`, 55 Swift Files)
 
 Generated multi-package workspace containing `WorkApp.xcworkspace`, `WorkApp` + `WorkAppTests`, `WorkSmoke.xctestplan`, 4 chained local SwiftPM packages (`CoreKit`, `AnalyticsKit`, `FeatureFeed`, `FeatureProfile`), and 1 tagged git SwiftPM dependency (`RemoteDesignTokens`), across 2 git worktrees (`wt-1` and `wt-2` with 1 edited leaf file inside `Packages/FeatureFeed`):
 
@@ -40,7 +71,7 @@ Physical APFS allocation immediately after the 3-slot + 2-simulator `.xcworkspac
 
 ---
 
-## 2. Single-Project SwiftUI iOS App (`BenchApp`, 63 Swift Files)
+## 3. Single-Project SwiftUI iOS App (`BenchApp`, 63 Swift Files)
 
 Generated single-project SwiftUI iOS app (`BenchApp.swift`, `Registry.swift`, 60 `Module*.swift` files, plus `BenchAppTests.swift` with XCTest and Swift Testing) across 2 git worktrees (`wt-1` and `wt-2` with 1 edited leaf file `Module000.swift`):
 

@@ -3,7 +3,7 @@ import Testing
 @testable import XCLaneCore
 @testable import XCLaneMCP
 
-@Suite("XCLaneMCPServer JSON-RPC 2.0")
+@Suite("XCLaneMCPServer JSON-RPC 2.0", .serialized)
 struct MCPServerTests {
     private func makeIsolatedServer() -> (server: XCLaneMCPServer, tempDir: URL) {
         let tempDir = FileManager.default.temporaryDirectory

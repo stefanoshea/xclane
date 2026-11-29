@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import XCLaneCore
 
-@Suite("SlotCoordinator Multi-Worktree Integration")
+@Suite("SlotCoordinator Multi-Worktree Integration", .serialized)
 struct SlotCoordinatorIntegrationTests {
     private func makeMultiWorktreeFixture() throws -> (
         tempDir: URL,

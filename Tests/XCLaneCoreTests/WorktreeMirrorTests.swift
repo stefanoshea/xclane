@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import XCLaneCore
 
-@Suite("GitClient and WorktreeMirror")
+@Suite("GitClient and WorktreeMirror", .serialized)
 struct WorktreeMirrorTests {
     private func makeTempDir(_ label: String) throws -> String {
         let dir = FileManager.default.temporaryDirectory

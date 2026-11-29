@@ -21,7 +21,7 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Resolve release tag and verify version match
         id: meta
@@ -40,7 +40,7 @@ jobs:
         run: python3 scripts/sync-embedded-plugin.py --check
 
       - name: Run Swift unit & integration tests
-        run: swift test
+        run: swift test --no-parallel
 
       - name: Build release binary
         run: swift build -c release
@@ -148,16 +148,39 @@ jobs:
         env:
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
-          if [ -z "${TAP_TOKEN:-}" ]; then
+          TAP_TOKEN="$(printf '%s' "${TAP_TOKEN:-}" | tr -d '[:space:]')"
+          if [ -z "$TAP_TOKEN" ]; then
             echo "HOMEBREW_TAP_TOKEN not configured; skipping Homebrew tap update."
             exit 0
+          fi
+          API_OUT="$(mktemp)"
+          HTTP_CODE="$(curl -sS -o "$API_OUT" -w '%{http_code}' \
+            -H "Authorization: Bearer ${TAP_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/stefanoshea/homebrew-tap")"
+          if [ "$HTTP_CODE" = "401" ]; then
+            echo "::error::HOMEBREW_TAP_TOKEN was rejected by GitHub (HTTP 401 — invalid, expired, or revoked). Rotate it with a PAT that has Contents: Read and write on stefanoshea/homebrew-tap via: gh secret set HOMEBREW_TAP_TOKEN" >&2
+            rm -f "$API_OUT"
+            exit 1
+          elif [ "$HTTP_CODE" != "200" ]; then
+            echo "::error::GitHub API check for stefanoshea/homebrew-tap failed with HTTP ${HTTP_CODE}." >&2
+            rm -f "$API_OUT"
+            exit 1
+          fi
+          CAN_PUSH="$(python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print("true" if (d.get("permissions") or {}).get("push") else "false")' "$API_OUT")"
+          rm -f "$API_OUT"
+          if [ "$CAN_PUSH" != "true" ]; then
+            echo "::error::HOMEBREW_TAP_TOKEN is valid but lacks push permission on stefanoshea/homebrew-tap. Grant Contents: Read and write on stefanoshea/homebrew-tap and update HOMEBREW_TAP_TOKEN." >&2
+            exit 1
           fi
           TAG="${{ steps.meta.outputs.tag }}"
           VERSION="${{ steps.meta.outputs.version }}"
           ARM64_SHA="${{ steps.pkg.outputs.arm64_sha }}"
           SRC_SHA="$(curl -fsSL "https://github.com/stefanoshea/xclane/archive/refs/tags/${TAG}.tar.gz" | shasum -a 256 | awk '{print $1}')"
           TAP_DIR="$(mktemp -d)"
-          git clone "https://x-access-token:${TAP_TOKEN}@github.com/stefanoshea/homebrew-tap.git" "$TAP_DIR"
+          trap 'rm -rf "$TAP_DIR"' EXIT
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TAP_TOKEN" | base64 | tr -d '\n')"
+          git -c credential.helper= -c "http.https://github.com/.extraheader=${AUTH_HEADER}" clone "https://github.com/stefanoshea/homebrew-tap.git" "$TAP_DIR"
           mkdir -p "$TAP_DIR/Formula"
           cat <<EOF | sed 's/^          //' > "$TAP_DIR/Formula/xclane.rb"
           class Xclane < Formula
@@ -206,5 +229,5 @@ jobs:
           git add Formula/xclane.rb
           if ! git diff --cached --quiet; then
             git commit -m "xclane ${VERSION}"
-            git push
+            git -c credential.helper= -c "http.https://github.com/.extraheader=${AUTH_HEADER}" push
           fi

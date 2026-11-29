@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import XCLaneCore
 
-@Suite("Housekeeping and PrepareRunner")
+@Suite("Housekeeping and PrepareRunner", .serialized)
 struct HousekeepingAndPrepareTests {
     private func makeTempDir(_ label: String) throws -> URL {
         let dir = FileManager.default.temporaryDirectory

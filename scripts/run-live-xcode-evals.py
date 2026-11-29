@@ -562,6 +562,118 @@ def eval_live_gui_idle_no_false_positive(xclane_bin: str, sandbox: Path) -> tupl
     return True, "Live host Xcode.app / Xcode Service.app reported idle and yield gate allowed run immediately"
 
 
+def eval_live_slots_warm(xclane_bin: str, sandbox: Path) -> tuple[bool, str]:
+    env = make_sandbox_env(sandbox)
+    _, wt1, wt2 = init_ios_worktree_repo(sandbox, file_count=12)
+
+    # 1. Cold build in Slot 1
+    r1 = run_cmd(
+        [
+            xclane_bin, "xcodebuild", "--from", str(wt1), "--slot", "1", "--no-yield", "--json", "--",
+            "-project", "BenchApp.xcodeproj", "-scheme", "BenchApp", "-destination", "generic/platform=iOS Simulator", "build",
+        ],
+        env=env,
+        timeout=240,
+    )
+    j1 = parse_json_output(r1)
+    if r1.returncode != 0 or not j1.get("ok"):
+        return False, f"Slot 1 initial build failed: {j1}"
+
+    # 2. Pre-warm Slot 2 automatically replaying lastBuildArgs
+    rw = run_cmd([xclane_bin, "slots", "warm", "--from", str(wt1), "--no-yield", "--json"], env=env, timeout=240)
+    jw = parse_json_output(rw)
+    if rw.returncode != 0 or not jw.get("ok"):
+        return False, f"slots warm failed: {jw}"
+    entries = {e["slot"]: e for e in jw["data"].get("entries", [])}
+    if entries.get(2, {}).get("status") != "warmed":
+        return False, f"Expected Slot 2 warmed, got entries={entries}"
+
+    # 3. Cross-worktree build pinned to pre-warmed Slot 2 should compile incrementally (0-1 files)
+    r2 = run_cmd(
+        [
+            xclane_bin, "xcodebuild", "--from", str(wt2), "--slot", "2", "--no-yield", "--json", "--",
+            "-project", "BenchApp.xcodeproj", "-scheme", "BenchApp", "-destination", "generic/platform=iOS Simulator", "build",
+        ],
+        env=env,
+        timeout=240,
+    )
+    j2 = parse_json_output(r2)
+    if r2.returncode != 0 or not j2.get("ok"):
+        return False, f"Pre-warmed Slot 2 follow-up build failed: {j2}"
+    d2 = j2["data"]
+    if d2["compiledSwiftFiles"] > 2:
+        return False, f"Expected incremental compile on pre-warmed Slot 2, compiled {d2['compiledSwiftFiles']}"
+
+    return True, (
+        f"slot1={j1['data']['durationSeconds']:.2f}s, "
+        f"warm_slot2={entries[2]['durationSeconds']:.2f}s, "
+        f"wt2_slot2={d2['durationSeconds']:.2f}s (compiled={d2['compiledSwiftFiles']})"
+    )
+
+
+def eval_live_parallel_test_sharding(xclane_bin: str, sandbox: Path) -> tuple[bool, str]:
+    env = make_sandbox_env(sandbox)
+    baseline_udids = list_all_simulator_udids()
+    _, wt1, _ = init_ios_worktree_repo(sandbox, file_count=4)
+    try:
+        # Inject 6 sleeping tests across 3 suites (both XCTest and Swift Testing)
+        tests_swift = wt1 / "BenchAppTests" / "BenchAppTests.swift"
+        tests_swift.write_text(
+            """import Foundation
+import Testing
+import XCTest
+@testable import BenchApp
+
+final class ShardXCSuiteA: XCTestCase {
+    func testAlpha1() { Thread.sleep(forTimeInterval: 1.5); XCTAssertGreaterThan(BenchRegistry.total, 0) }
+    func testAlpha2() { Thread.sleep(forTimeInterval: 1.5); XCTAssertGreaterThan(BenchRegistry.total, 0) }
+}
+
+final class ShardXCSuiteB: XCTestCase {
+    func testBeta1() { Thread.sleep(forTimeInterval: 1.5); XCTAssertGreaterThan(BenchRegistry.total, 0) }
+    func testBeta2() { Thread.sleep(forTimeInterval: 1.5); XCTAssertGreaterThan(BenchRegistry.total, 0) }
+}
+
+@Suite struct ShardSwiftSuiteC {
+    @Test func gamma1() async throws { try await Task.sleep(for: .milliseconds(1500)); #expect(BenchRegistry.total > 0) }
+    @Test func gamma2() async throws { try await Task.sleep(for: .milliseconds(1500)); #expect(BenchRegistry.total > 0) }
+}
+"""
+        )
+        run_cmd(["git", "add", "."], cwd=wt1).check_returncode()
+        run_cmd(["git", "commit", "-m", "Add multi-suite sharded tests"], cwd=wt1).check_returncode()
+
+        r = run_cmd(
+            [
+                xclane_bin, "xcodebuild", "--from", str(wt1), "--shards", "2", "--no-yield", "--json", "--",
+                "-project", "BenchApp.xcodeproj", "-scheme", "BenchApp", "test",
+            ],
+            env=env,
+            timeout=300,
+        )
+        j = parse_json_output(r)
+        if r.returncode != 0 or not j.get("ok"):
+            return False, f"Sharded test run failed: {j}"
+
+        d = j["data"]
+        tests = d.get("tests") or {}
+        shards = d.get("shards") or []
+        if len(shards) != 2:
+            return False, f"Expected 2 shards, got {len(shards)}: {shards}"
+        if tests.get("passed") != 6 or tests.get("failed") != 0:
+            return False, f"Expected 6 passed / 0 failed across XCTest+SwiftTesting, got {tests}"
+        sims = {s["simulator"] for s in shards}
+        if len(sims) != 2:
+            return False, f"Expected 2 distinct simulator UDIDs, got {sims}"
+
+        return True, (
+            f"total={d['durationSeconds']:.2f}s, shards=2, sims={len(sims)}, "
+            f"passed={tests['passed']}, shardDurations={[round(s['durationSeconds'], 2) for s in shards]}"
+        )
+    finally:
+        cleanup_sandbox_simulators(Path(env["XCLANE_HOME"]), baseline_udids)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run Layer 1 (live Xcode) & Layer 2 (chaos) evals for xclane.")
     repo_root = Path(__file__).resolve().parent.parent
@@ -581,6 +693,8 @@ def main():
         ("live_simctl_parallel_tests_and_explicit_lock", lambda sb: eval_live_simctl_parallel_tests_and_explicit_lock(xclane_bin, sb)),
         ("live_product_handout_and_dsym", lambda sb: eval_live_product_handout_and_dsym(xclane_bin, sb)),
         ("live_xcworkspace_multipackage_spm_and_testplan", lambda sb: eval_live_xcworkspace_multipackage_spm_and_testplan(xclane_bin, sb)),
+        ("live_slots_warm", lambda sb: eval_live_slots_warm(xclane_bin, sb)),
+        ("live_parallel_test_sharding", lambda sb: eval_live_parallel_test_sharding(xclane_bin, sb)),
         ("live_gui_idle_no_false_positive", lambda sb: eval_live_gui_idle_no_false_positive(xclane_bin, sb)),
         ("chaos_sigkill_recovery", lambda sb: eval_chaos_sigkill_recovery(xclane_bin, sb)),
         ("chaos_mcp_eof_cleanup", lambda sb: eval_chaos_mcp_eof_cleanup(xclane_bin, sb)),

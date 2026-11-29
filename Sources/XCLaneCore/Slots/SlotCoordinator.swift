@@ -129,6 +129,117 @@ public struct DoctorReport: Codable, Sendable, Equatable {
     }
 }
 
+public struct SlotWarmRequest: Sendable {
+    public let cwd: String
+    public let slot: Int?
+    public let count: Int?
+    public let all: Bool
+    public let force: Bool
+    public let ifIdle: Bool
+    public let lowPriority: Bool
+    public let waitSeconds: Int?
+    public let noYield: Bool
+    public let noCache: Bool
+    public let forceCache: Bool
+    public let stallTimeoutSeconds: Int?
+    public let explicitArgs: [String]
+    public let rawEnv: [String: String]
+
+    public init(
+        cwd: String,
+        slot: Int? = nil,
+        count: Int? = nil,
+        all: Bool = false,
+        force: Bool = false,
+        ifIdle: Bool = false,
+        lowPriority: Bool = true,
+        waitSeconds: Int? = nil,
+        noYield: Bool = false,
+        noCache: Bool = false,
+        forceCache: Bool = false,
+        stallTimeoutSeconds: Int? = nil,
+        explicitArgs: [String] = [],
+        rawEnv: [String: String] = ProcessInfo.processInfo.environment
+    ) {
+        self.cwd = cwd
+        self.slot = slot
+        self.count = count
+        self.all = all
+        self.force = force
+        self.ifIdle = ifIdle
+        self.lowPriority = lowPriority
+        self.waitSeconds = waitSeconds
+        self.noYield = noYield
+        self.noCache = noCache
+        self.forceCache = forceCache
+        self.stallTimeoutSeconds = stallTimeoutSeconds
+        self.explicitArgs = explicitArgs
+        self.rawEnv = rawEnv
+    }
+}
+
+public struct SlotWarmEntry: Codable, Sendable, Equatable {
+    public let slot: Int
+    public let status: String
+    public let durationSeconds: Double
+    public let compiledSwiftFiles: Int?
+    public let error: String?
+
+    public init(
+        slot: Int,
+        status: String,
+        durationSeconds: Double = 0,
+        compiledSwiftFiles: Int? = nil,
+        error: String? = nil
+    ) {
+        self.slot = slot
+        self.status = status
+        self.durationSeconds = durationSeconds
+        self.compiledSwiftFiles = compiledSwiftFiles
+        self.error = error
+    }
+}
+
+public struct SlotWarmReport: Codable, Sendable, Equatable {
+    public let ok: Bool
+    public let repoWorktree: String
+    public let head: String
+    public let warmArgs: [String]
+    public let lowPriority: Bool
+    public let skippedReason: String?
+    public let entries: [SlotWarmEntry]
+
+    public init(
+        ok: Bool,
+        repoWorktree: String,
+        head: String,
+        warmArgs: [String],
+        lowPriority: Bool,
+        skippedReason: String? = nil,
+        entries: [SlotWarmEntry]
+    ) {
+        self.ok = ok
+        self.repoWorktree = repoWorktree
+        self.head = head
+        self.warmArgs = warmArgs
+        self.lowPriority = lowPriority
+        self.skippedReason = skippedReason
+        self.entries = entries
+    }
+}
+
+public struct WarmSlotCandidate: Sendable, Equatable {
+    public let slotNumber: Int
+    public let state: SlotState
+    public let busy: Bool
+
+    public init(slotNumber: Int, state: SlotState, busy: Bool) {
+        self.slotNumber = slotNumber
+        self.state = state
+        self.busy = busy
+    }
+}
+
 public struct XcodeBuildRunRequest: Sendable {
     public let args: [String]
     public let cwd: String
@@ -140,6 +251,8 @@ public struct XcodeBuildRunRequest: Sendable {
     public let simSlot: Bool?
     public let simDevice: String?
     public let simOS: String?
+    public let shards: Int?
+    public let lowPriority: Bool
     public let productsDir: String?
     public let stallTimeoutSeconds: Int?
     public let rawEnv: [String: String]
@@ -155,6 +268,8 @@ public struct XcodeBuildRunRequest: Sendable {
         simSlot: Bool? = nil,
         simDevice: String? = nil,
         simOS: String? = nil,
+        shards: Int? = nil,
+        lowPriority: Bool = false,
         productsDir: String? = nil,
         stallTimeoutSeconds: Int? = nil,
         rawEnv: [String: String] = ProcessInfo.processInfo.environment
@@ -169,6 +284,8 @@ public struct XcodeBuildRunRequest: Sendable {
         self.simSlot = simSlot
         self.simDevice = simDevice
         self.simOS = simOS
+        self.shards = shards
+        self.lowPriority = lowPriority
         self.productsDir = productsDir
         self.stallTimeoutSeconds = stallTimeoutSeconds
         self.rawEnv = rawEnv
@@ -210,11 +327,18 @@ public struct SlotCoordinator: Sendable {
     public let root: String
     public let config: UserConfig
     public let configPath: String
+    public let simctl: any SimctlRunning
 
-    public init(root: String, config: UserConfig, configPath: String = "") {
+    public init(
+        root: String,
+        config: UserConfig,
+        configPath: String = "",
+        simctl: any SimctlRunning = LiveSimctlClient()
+    ) {
         self.root = root
         self.config = config
         self.configPath = configPath
+        self.simctl = simctl
     }
 
     public static func loadDefault(
@@ -489,6 +613,48 @@ public struct SlotCoordinator: Sendable {
         var simLease: SimulatorLease?
         defer { simLease?.release() }
 
+        let isShardedTest = (request.shards ?? 1) > 1
+            && rewritten.isTestAction
+            && request.simSlot != false
+            && rewritten.explicitSimulatorUDID == nil
+
+        if isShardedTest, let requestedShards = request.shards {
+            return try await runShardedTests(
+                requestedShards: requestedShards,
+                request: request,
+                repo: repo,
+                projectConfig: projectConfig,
+                slotPaths: slotPaths,
+                isWarmSlot: isWarmSlot,
+                initialState: initialState,
+                state: state,
+                syncResult: syncResult,
+                postSyncNs: postSyncNs,
+                rewritten: rewritten,
+                previousFlavor: previousFlavor,
+                finalArgs: finalArgs,
+                env: env,
+                effectiveWait: effectiveWait,
+                startTime: startTime,
+                setupEnd: setupEnd,
+                acquireEnd: acquireEnd,
+                checkoutElapsed: checkoutElapsed,
+                syncElapsed: syncElapsed,
+                prepareEnd: prepareEnd,
+                onStdout: onStdout,
+                onStderr: onStderr,
+                onStatus: onStatus
+            )
+        }
+
+        if (request.shards ?? 1) > 1,
+           rewritten.isTestAction,
+           request.simSlot != false,
+           let explicitUDID = rewritten.explicitSimulatorUDID
+        {
+            onStatus?("Slot \(slotPaths.n): explicit simulator id=\(explicitUDID) specified; running single-simulator test instead of sharding")
+        }
+
         let hasAnyDestination = finalArgs.contains("-destination")
         let wantsSimLease = Self.shouldLeaseSimulator(
             simSlot: request.simSlot,
@@ -500,7 +666,7 @@ public struct SlotCoordinator: Sendable {
         )
 
         if wantsSimLease {
-            let pool = SimulatorPool(root: root, config: config.simPool)
+            let pool = SimulatorPool(root: root, config: config.simPool, simctl: simctl)
             if let simReq = rewritten.simulatorRequest {
                 let explicitDestName = simReq.deviceName.isEmpty ? nil : simReq.deviceName
                 let explicitDestOS = (simReq.osVersion?.isEmpty == false) ? simReq.osVersion : nil
@@ -541,7 +707,7 @@ public struct SlotCoordinator: Sendable {
                   rewritten.isTestAction,
                   let explicitUDID = rewritten.explicitSimulatorUDID
         {
-            let pool = SimulatorPool(root: root, config: config.simPool)
+            let pool = SimulatorPool(root: root, config: config.simPool, simctl: simctl)
             let lease = try await pool.leaseExplicit(
                 udid: explicitUDID,
                 label: "xcodebuild-slot-\(slotPaths.n)",
@@ -555,7 +721,7 @@ public struct SlotCoordinator: Sendable {
         {
             // Disambiguate named simulator destinations for non-test builds without cloning,
             // booting, or locking (prevents xcodebuild exit 70 when multiple baselines match).
-            let pool = SimulatorPool(root: root, config: config.simPool)
+            let pool = SimulatorPool(root: root, config: config.simPool, simctl: simctl)
             let explicitDestOS = (simReq.osVersion?.isEmpty == false) ? simReq.osVersion : nil
             let explicitDestName = simReq.deviceName.isEmpty ? nil : simReq.deviceName
             let deviceName = request.simDevice ?? explicitDestName ?? projectConfig.sim?.deviceName ?? config.simPool.defaultDeviceName
@@ -576,33 +742,37 @@ public struct SlotCoordinator: Sendable {
 
         if rewritten.isTestAction, let lease = simLease, !lease.isBooted {
             let udid = lease.udid
-            let prebootPool = SimulatorPool(root: root, config: config.simPool)
-            Task.detached(priority: .utility) {
+            let prebootPool = SimulatorPool(root: root, config: config.simPool, simctl: simctl)
+            DispatchQueue.global(qos: .utility).async {
                 prebootPool.prebootIfNeeded(udid: udid)
             }
         }
 
         let activePermitCount = Self.activeXcodeBuildPermitCount(root: root, maxConcurrent: config.maxConcurrent)
+        let effectiveConcurrency = request.lowPriority ? max(2, activePermitCount) : activePermitCount
         let (cappedArgs, cappedJobs) = Self.injectConcurrencyJobCapIfNeeded(
             into: finalArgs,
-            activePermitCount: activePermitCount,
+            activePermitCount: effectiveConcurrency,
             processorCount: ProcessInfo.processInfo.activeProcessorCount
         )
         finalArgs = cappedArgs
         if let cappedJobs {
-            onStatus?("Slot \(slotPaths.n): capping -jobs to \(cappedJobs) (\(activePermitCount) concurrent xcodebuild permits active)")
+            onStatus?("Slot \(slotPaths.n): capping -jobs to \(cappedJobs) (\(effectiveConcurrency)x concurrency cap)")
         }
 
         // 7) Run xcodebuild with OutputPathMapper, log tee, env sanitization, and stall watchdog
         let logPath = makeLogPath(in: repo.logsDir, slot: slotPaths.n, label: "xcodebuild")
         let mapper = OutputPathMapper(slotSrc: slotPaths.src, worktree: repo.worktree)
         let stallTimeout = request.stallTimeoutSeconds ?? config.stallTimeoutSeconds
+        let xcodebuildArgv = request.lowPriority
+            ? ProcessRunner.wrapLowPriority(argv: ["xcodebuild"] + finalArgs, env: env)
+            : ["xcodebuild"] + finalArgs
         onStatus?("Slot \(slotPaths.n): running xcodebuild (log: \(logPath))")
         let bootstrapEnd = Date()
 
         let diagnosticAccumulator = DiagnosticParser.StreamAccumulator()
         let processOut = try await ProcessRunner.runStreaming(
-            argv: ["xcodebuild"] + finalArgs,
+            argv: xcodebuildArgv,
             cwd: rewritten.cwd,
             env: env,
             mapper: mapper,
@@ -664,6 +834,14 @@ public struct SlotCoordinator: Sendable {
             }
             if prevFlavorCompiled == nil || parsed.compiledSwiftFiles > (prevFlavorCompiled ?? -1) {
                 state.flavorCompiledCounts[flavorKey] = parsed.compiledSwiftFiles
+                postBuildStateChanged = true
+            }
+            if let canonicalWarm = XcodeBuildArgs.canonicalWarmArgs(
+                from: request.args,
+                cwd: request.cwd,
+                worktree: repo.worktree
+            ), state.lastBuildArgs != canonicalWarm {
+                state.lastBuildArgs = canonicalWarm
                 postBuildStateChanged = true
             }
             SharedCacheManager.refreshSourcePackagesSnapshotIfNeeded(
@@ -963,7 +1141,7 @@ public struct SlotCoordinator: Sendable {
             slots = []
         }
 
-        let simPool = SimulatorPool(root: root, config: config.simPool)
+        let simPool = SimulatorPool(root: root, config: config.simPool, simctl: simctl)
         let sims = (try? simPool.list()) ?? []
 
         let storage: StorageBreakdown?
@@ -1068,6 +1246,256 @@ public struct SlotCoordinator: Sendable {
             throw XCLaneError(.slotNotFound, "Slot \(slotNumber) does not exist for this repository")
         }
         return [slotNumber]
+    }
+
+    public static func selectSlotsToWarm(
+        candidates: [WarmSlotCandidate],
+        targetSlot: Int?,
+        count: Int?,
+        all: Bool,
+        force: Bool,
+        currentHead: String,
+        targetFlavor: BuildFlavor?
+    ) -> (toWarm: [Int], skipped: [SlotWarmEntry]) {
+        func isAlreadyWarm(_ c: WarmSlotCandidate) -> Bool {
+            guard let slotHead = c.state.head, slotHead == currentHead else { return false }
+            if let targetFlavor, let slotFlavor = c.state.buildFlavor {
+                return slotFlavor == targetFlavor
+            }
+            return targetFlavor == nil && c.state.buildFlavor == nil
+        }
+
+        if let targetSlot {
+            guard let candidate = candidates.first(where: { $0.slotNumber == targetSlot }) else {
+                return ([targetSlot], [])
+            }
+            if candidate.busy {
+                return ([], [SlotWarmEntry(slot: targetSlot, status: "skipped_busy")])
+            }
+            if !force && isAlreadyWarm(candidate) {
+                return ([], [SlotWarmEntry(slot: targetSlot, status: "already_warm")])
+            }
+            return ([targetSlot], [])
+        }
+
+        var skipped: [SlotWarmEntry] = []
+        var eligible: [WarmSlotCandidate] = []
+        for candidate in candidates.sorted(by: { $0.slotNumber < $1.slotNumber }) {
+            if candidate.busy {
+                skipped.append(SlotWarmEntry(slot: candidate.slotNumber, status: "skipped_busy"))
+                continue
+            }
+            if !force && isAlreadyWarm(candidate) {
+                skipped.append(SlotWarmEntry(slot: candidate.slotNumber, status: "already_warm"))
+                continue
+            }
+            eligible.append(candidate)
+        }
+
+        // Order cold slots first (lowest slot number first), then stale warm slots (oldest usedAt first)
+        eligible.sort { lhs, rhs in
+            let lCold = lhs.state.head == nil
+            let rCold = rhs.state.head == nil
+            if lCold != rCold {
+                return lCold
+            }
+            if lCold {
+                return lhs.slotNumber < rhs.slotNumber
+            }
+            let lUsed = lhs.state.usedAtEpochMs ?? 0
+            let rUsed = rhs.state.usedAtEpochMs ?? 0
+            if lUsed != rUsed {
+                return lUsed < rUsed
+            }
+            return lhs.slotNumber < rhs.slotNumber
+        }
+
+        let limit = all ? eligible.count : max(1, count ?? 1)
+        let toWarm = Array(eligible.prefix(limit).map(\.slotNumber))
+        return (toWarm, skipped)
+    }
+
+    public func warmSlots(
+        _ request: SlotWarmRequest,
+        onStatus: (@Sendable (String) -> Void)? = nil
+    ) async throws -> SlotWarmReport {
+        let setup = try await Self.resolveRepoHeadAndStatus(cwd: request.cwd, root: root)
+        let repo = setup.repo
+        let head = setup.head
+
+        func checkIdleSkipReason() async -> String? {
+            guard request.ifIdle else { return nil }
+            let active = PermitPool.activeHolders(root: root, maxConcurrent: config.maxConcurrent)
+            if !active.isEmpty {
+                return "active_builds"
+            }
+            if !request.noYield {
+                let watcher = XcodeGUIWatcher(root: root, config: config)
+                let gui = await watcher.status(sampleProcessCPU: true)
+                if gui.busy {
+                    return "xcode_gui_busy"
+                }
+            }
+            return nil
+        }
+
+        // Resolve args cleanly first so `--if-idle` callers still validate or skip appropriately,
+        // OR check idle right away if no explicit args or stored args are checked.
+        let slotNumbers = Array(1...max(1, config.slots))
+        let metadataList: [(slotNumber: Int, state: SlotState)] = slotNumbers.map { n in
+            (n, SlotState.loadMetadata(from: repo.slotPaths(n).state))
+        }
+
+        let rawWarmArgs: [String]
+        if !request.explicitArgs.isEmpty {
+            rawWarmArgs = request.explicitArgs
+        } else {
+            let newest = metadataList
+                .filter { !($0.state.lastBuildArgs ?? []).isEmpty }
+                .sorted { ($0.state.usedAtEpochMs ?? 0) > ($1.state.usedAtEpochMs ?? 0) }
+                .first
+            guard let foundArgs = newest?.state.lastBuildArgs, !foundArgs.isEmpty else {
+                throw XCLaneError(
+                    .usageError,
+                    "No previous build found to replay for repository \(repo.worktree)",
+                    hint: "Pass xcodebuild arguments after `--`, e.g. `xclane slots warm -- -scheme App -destination 'generic/platform=iOS Simulator' build`."
+                )
+            }
+            rawWarmArgs = foundArgs
+        }
+
+        let argsWithCache = SharedCacheManager.injectCacheArgs(
+            into: rawWarmArgs,
+            repo: repo,
+            config: config,
+            disableCache: request.noCache,
+            forceCache: request.forceCache,
+            createDirectories: false
+        )
+        let previewRewritten = XcodeBuildArgs.rewrite(
+            args: argsWithCache,
+            cwd: request.cwd,
+            worktree: repo.worktree,
+            slotSrc: repo.worktree,
+            slotDerivedData: "/tmp/xclane-warm-preview"
+        )
+
+        if let skipReason = await checkIdleSkipReason() {
+            onStatus?("Skipping slot pre-warming (\(skipReason))")
+            return SlotWarmReport(
+                ok: true,
+                repoWorktree: repo.worktree,
+                head: head,
+                warmArgs: rawWarmArgs,
+                lowPriority: request.lowPriority,
+                skippedReason: skipReason,
+                entries: []
+            )
+        }
+
+        let candidates: [WarmSlotCandidate] = metadataList.map { item in
+            let paths = repo.slotPaths(item.slotNumber)
+            let busy = KernelLock.isHeld(lockPath: paths.lock)
+            return WarmSlotCandidate(slotNumber: item.slotNumber, state: item.state, busy: busy)
+        }
+
+        let selection = Self.selectSlotsToWarm(
+            candidates: candidates,
+            targetSlot: request.slot,
+            count: request.count,
+            all: request.all,
+            force: request.force,
+            currentHead: head,
+            targetFlavor: previewRewritten.flavor
+        )
+
+        var entries = selection.skipped
+        if selection.toWarm.isEmpty {
+            onStatus?("No slots require warming")
+            return SlotWarmReport(
+                ok: true,
+                repoWorktree: repo.worktree,
+                head: head,
+                warmArgs: rawWarmArgs,
+                lowPriority: request.lowPriority,
+                skippedReason: nil,
+                entries: entries
+            )
+        }
+
+        var overallOK = true
+        var stopReason: String?
+
+        for targetSlot in selection.toWarm {
+            if let skipReason = await checkIdleSkipReason() {
+                onStatus?("Stopping slot pre-warming before slot \(targetSlot) (\(skipReason))")
+                stopReason = skipReason
+                entries.append(SlotWarmEntry(slot: targetSlot, status: "skipped_idle"))
+                break
+            }
+
+            onStatus?("Pre-warming slot \(targetSlot)\(request.lowPriority ? " (low-priority utility QoS)" : "")...")
+            let warmStart = Date()
+            do {
+                let summary = try await runXcodebuild(
+                    XcodeBuildRunRequest(
+                        args: rawWarmArgs,
+                        cwd: request.cwd,
+                        requestedSlot: targetSlot,
+                        waitSeconds: request.ifIdle ? 0 : request.waitSeconds,
+                        noYield: request.noYield,
+                        noCache: request.noCache,
+                        forceCache: request.forceCache,
+                        simSlot: false,
+                        lowPriority: request.lowPriority,
+                        stallTimeoutSeconds: request.stallTimeoutSeconds,
+                        rawEnv: request.rawEnv
+                    ),
+                    onStdout: { _ in },
+                    onStderr: { _ in },
+                    onStatus: onStatus
+                )
+                let entryStatus = summary.ok ? "warmed" : "failed"
+                if !summary.ok {
+                    overallOK = false
+                }
+                entries.append(
+                    SlotWarmEntry(
+                        slot: targetSlot,
+                        status: entryStatus,
+                        durationSeconds: summary.durationSeconds,
+                        compiledSwiftFiles: summary.compiledSwiftFiles,
+                        error: summary.ok ? nil : "xcodebuild exited with code \(summary.exitCode)"
+                    )
+                )
+            } catch let err as XCLaneError {
+                if request.ifIdle && (err.code == .slotsBusy || err.code == .xcodeGUIBusy) {
+                    stopReason = err.code == .xcodeGUIBusy ? "xcode_gui_busy" : "slots_busy"
+                    entries.append(SlotWarmEntry(slot: targetSlot, status: "skipped_idle", durationSeconds: Date().timeIntervalSince(warmStart)))
+                    break
+                }
+                overallOK = false
+                entries.append(
+                    SlotWarmEntry(
+                        slot: targetSlot,
+                        status: "failed",
+                        durationSeconds: Date().timeIntervalSince(warmStart),
+                        error: err.message
+                    )
+                )
+            }
+        }
+
+        entries.sort { $0.slot < $1.slot }
+        return SlotWarmReport(
+            ok: overallOK,
+            repoWorktree: repo.worktree,
+            head: head,
+            warmArgs: rawWarmArgs,
+            lowPriority: request.lowPriority,
+            skippedReason: stopReason,
+            entries: entries
+        )
     }
 
     public func doctor(
@@ -1345,6 +1773,448 @@ public struct SlotCoordinator: Sendable {
     }
 
     // MARK: - Private Helpers
+
+    private func runShardedTests(
+        requestedShards: Int,
+        request: XcodeBuildRunRequest,
+        repo: RepoIdentity,
+        projectConfig: ProjectConfig,
+        slotPaths: SlotPaths,
+        isWarmSlot: Bool,
+        initialState: SlotState,
+        state initialMutState: SlotState,
+        syncResult: SyncResult,
+        postSyncNs: Int64,
+        rewritten: RewrittenXcodeBuildArgs,
+        previousFlavor: BuildFlavor?,
+        finalArgs: [String],
+        env: [String: String],
+        effectiveWait: Int,
+        startTime: Date,
+        setupEnd: Date,
+        acquireEnd: Date,
+        checkoutElapsed: Double,
+        syncElapsed: Double,
+        prepareEnd: Date,
+        onStdout: @escaping @Sendable (Data) -> Void,
+        onStderr: @escaping @Sendable (Data) -> Void,
+        onStatus: (@Sendable (String) -> Void)?
+    ) async throws -> BuildSummary {
+        var state = initialMutState
+        let pool = SimulatorPool(root: root, config: config.simPool, simctl: simctl)
+        let destPlatform = rewritten.simulatorRequest?.platform
+            ?? XcodeBuildArgs.extractDestinationPlatform(from: finalArgs)
+            ?? "iOS Simulator"
+        let explicitDestName = rewritten.simulatorRequest.flatMap { $0.deviceName.isEmpty ? nil : $0.deviceName }
+        let explicitDestOS = rewritten.simulatorRequest.flatMap { ($0.osVersion?.isEmpty == false) ? $0.osVersion : nil }
+        let deviceName = request.simDevice ?? explicitDestName ?? projectConfig.sim?.deviceName ?? config.simPool.defaultDeviceName
+        let osVersion = request.simOS ?? explicitDestOS ?? projectConfig.sim?.osVersion
+
+        let cappedShards = min(requestedShards, config.simPool.maxClones)
+        if requestedShards > config.simPool.maxClones {
+            onStatus?(
+                "Slot \(slotPaths.n): requested \(requestedShards) shards capped to simPool.maxClones (\(config.simPool.maxClones))"
+            )
+        }
+
+        let shardLeases = try await pool.leaseMultiple(
+            count: cappedShards,
+            deviceName: deviceName,
+            osVersion: osVersion,
+            platform: destPlatform,
+            label: "xcodebuild-slot-\(slotPaths.n)-shard",
+            worktree: repo.worktree,
+            waitSeconds: effectiveWait
+        )
+        defer {
+            for lease in shardLeases {
+                lease.release()
+            }
+        }
+
+        onStatus?(
+            "Slot \(slotPaths.n): leased \(shardLeases.count) simulator(s) for parallel sharding: \(shardLeases.map { "\($0.name) (\($0.udid))" }.joined(separator: ", "))"
+        )
+        pool.prebootAll(shardLeases)
+
+        // Phase 1: build-for-testing once on primary leased destination
+        var buildArgs = finalArgs
+        if let simReq = rewritten.simulatorRequest {
+            buildArgs = XcodeBuildArgs.replacingDestination(
+                in: buildArgs,
+                at: simReq.argIndex,
+                platform: destPlatform,
+                udid: shardLeases[0].udid
+            )
+        } else if let destIdx = buildArgs.firstIndex(of: "-destination"), destIdx + 1 < buildArgs.count {
+            buildArgs[destIdx + 1] = "platform=\(destPlatform),id=\(shardLeases[0].udid)"
+        } else {
+            buildArgs.append(contentsOf: ["-destination", "platform=\(destPlatform),id=\(shardLeases[0].udid)"])
+        }
+        buildArgs = TestSharder.buildForTestingArgs(from: buildArgs)
+
+        let activePermitCount = Self.activeXcodeBuildPermitCount(root: root, maxConcurrent: config.maxConcurrent)
+        let effectiveConcurrency = request.lowPriority ? max(2, activePermitCount) : activePermitCount
+        let (cappedBuildArgs, cappedJobs) = Self.injectConcurrencyJobCapIfNeeded(
+            into: buildArgs,
+            activePermitCount: effectiveConcurrency,
+            processorCount: ProcessInfo.processInfo.activeProcessorCount
+        )
+        buildArgs = cappedBuildArgs
+        if let cappedJobs {
+            onStatus?("Slot \(slotPaths.n): capping -jobs to \(cappedJobs) (\(effectiveConcurrency)x concurrency cap)")
+        }
+
+        let mapper = OutputPathMapper(slotSrc: slotPaths.src, worktree: repo.worktree)
+        let stallTimeout = request.stallTimeoutSeconds ?? config.stallTimeoutSeconds
+        let buildLogPath = makeLogPath(in: repo.logsDir, slot: slotPaths.n, label: "xcodebuild")
+        let buildArgv = request.lowPriority
+            ? ProcessRunner.wrapLowPriority(argv: ["xcodebuild"] + buildArgs, env: env)
+            : ["xcodebuild"] + buildArgs
+        onStatus?("Slot \(slotPaths.n): shard phase 1/3 build-for-testing (log: \(buildLogPath))")
+        let bootstrapEnd = Date()
+
+        let buildAccumulator = DiagnosticParser.StreamAccumulator()
+        let buildOut = try await ProcessRunner.runStreaming(
+            argv: buildArgv,
+            cwd: rewritten.cwd,
+            env: env,
+            mapper: mapper,
+            logPath: buildLogPath,
+            stallTimeoutSeconds: stallTimeout,
+            collectOutput: false,
+            onMappedLine: { buildAccumulator.consume(line: $0) },
+            onStdout: onStdout,
+            onStderr: onStderr
+        )
+        let buildParsed = buildAccumulator.finish()
+
+        if buildOut.exitCode != 0 {
+            let commandEnd = Date()
+            let wb = (try? WorktreeMirror.writeBack(
+                slotSrc: slotPaths.src,
+                worktree: repo.worktree,
+                files: &state.files,
+                terminatedBySignal: buildOut.terminatedBySignal,
+                submodules: syncResult.submodules,
+                untrackedSinceNs: postSyncNs
+            )) ?? WriteBackResult()
+            let writeBackEnd = Date()
+            let flavorKey = rewritten.flavor.cacheKey
+            let buildMeta = Self.evaluateBuildMetadata(
+                isWarmSlot: isWarmSlot,
+                actionClass: rewritten.flavor.actionClass,
+                previousFlavor: previousFlavor,
+                currentFlavor: rewritten.flavor,
+                previousFlavorCompiledCount: initialState.flavorCompiledCounts[flavorKey],
+                compiledSwiftFiles: buildParsed.compiledSwiftFiles
+            )
+            if !wb.returned.isEmpty || !wb.deleted.isEmpty || wb.manifestMutated {
+                try? SlotState.saveManifest(state.files, to: slotPaths.manifest)
+            }
+            if !wb.returned.isEmpty || !wb.deleted.isEmpty {
+                state.usedAtEpochMs = Int64(Date().timeIntervalSince1970 * 1000)
+                try? state.saveMetadata(to: slotPaths.state)
+            }
+            let endTime = Date()
+            return BuildSummary(
+                ok: false,
+                exitCode: buildOut.exitCode,
+                slot: slotPaths.n,
+                durationSeconds: endTime.timeIntervalSince(startTime),
+                syncedFiles: syncResult.copied,
+                compiledSwiftFiles: buildParsed.compiledSwiftFiles,
+                simulator: shardLeases.first.map { "\($0.name) (\($0.udid))" },
+                errors: buildParsed.errors,
+                warnings: buildParsed.warnings,
+                warningsComplete: buildMeta.warningsComplete,
+                flavorSwitched: buildMeta.flavorSwitched,
+                previousFlavor: buildMeta.previousFlavor,
+                cacheWarnings: buildParsed.cacheWarnings,
+                timings: BuildTimings(
+                    setupSeconds: setupEnd.timeIntervalSince(startTime),
+                    acquireSeconds: acquireEnd.timeIntervalSince(setupEnd),
+                    checkoutSeconds: checkoutElapsed,
+                    syncSeconds: syncElapsed,
+                    prepareSeconds: prepareEnd.timeIntervalSince(acquireEnd) - checkoutElapsed - syncElapsed,
+                    bootstrapSeconds: bootstrapEnd.timeIntervalSince(prepareEnd),
+                    commandSeconds: commandEnd.timeIntervalSince(bootstrapEnd),
+                    writeBackSeconds: writeBackEnd.timeIntervalSince(commandEnd),
+                    finalizeSeconds: endTime.timeIntervalSince(writeBackEnd),
+                    handoutSeconds: 0
+                ),
+                tests: buildParsed.tests,
+                logPath: buildLogPath
+            )
+        }
+
+        // Phase 2: Locate .xctestrun and enumerate tests
+        let explicitXCTestRun: String? = {
+            if let idx = finalArgs.firstIndex(of: "-xctestrun"), idx + 1 < finalArgs.count {
+                return finalArgs[idx + 1]
+            }
+            return nil
+        }()
+        let testPlan = XcodeBuildArgs.extractTestPlan(from: finalArgs)
+        guard let xctestrunPath = explicitXCTestRun ?? TestSharder.locateXCTestRun(
+            in: slotPaths.derivedData,
+            scheme: rewritten.flavor.scheme,
+            testPlan: testPlan,
+            modifiedAfter: bootstrapEnd
+        ) else {
+            throw XCLaneError(
+                .internalError,
+                "Could not locate generated .xctestrun bundle in \(slotPaths.derivedData)/Build/Products after build-for-testing"
+            )
+        }
+
+        let shardRunDir = URL(fileURLWithPath: slotPaths.derivedData)
+            .appendingPathComponent("xclane-shards")
+            .appendingPathComponent("run-\(Int64(Date().timeIntervalSince1970 * 1000))-\(UUID().uuidString.prefix(6))")
+            .path
+        try FileManager.default.createDirectory(atPath: shardRunDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: shardRunDir) }
+
+        let enumOutPath = URL(fileURLWithPath: shardRunDir).appendingPathComponent("enumerated-tests.json").path
+        let enumArgs = TestSharder.enumerationArgs(
+            xctestrunPath: xctestrunPath,
+            destinationPlatform: destPlatform,
+            simulatorUDID: shardLeases[0].udid,
+            outputPath: enumOutPath,
+            originalArgs: finalArgs
+        )
+        let enumLogPath = makeLogPath(in: repo.logsDir, slot: slotPaths.n, label: "xcodebuild-enum")
+        onStatus?("Slot \(slotPaths.n): shard phase 2/3 enumerating tests (log: \(enumLogPath))")
+        let enumOut = try await ProcessRunner.runStreaming(
+            argv: ["xcodebuild"] + enumArgs,
+            cwd: rewritten.cwd,
+            env: env,
+            mapper: mapper,
+            logPath: enumLogPath,
+            stallTimeoutSeconds: stallTimeout,
+            collectOutput: true,
+            onStdout: { _ in },
+            onStderr: { _ in }
+        )
+        guard enumOut.exitCode == 0,
+              FileManager.default.fileExists(atPath: enumOutPath),
+              let enumData = try? Data(contentsOf: URL(fileURLWithPath: enumOutPath))
+        else {
+            throw XCLaneError(
+                .internalError,
+                "Failed to enumerate tests (exit \(enumOut.exitCode)); inspect \(enumLogPath)",
+                details: ["logPath": enumLogPath]
+            )
+        }
+
+        let enumeratedTests = try TestSharder.parseEnumeratedTests(from: enumData)
+        let shardPlans = TestSharder.partition(tests: enumeratedTests, shardCount: shardLeases.count)
+
+        var shardSummaries: [TestShardSummary] = []
+        if shardPlans.isEmpty {
+            onStatus?("Slot \(slotPaths.n): enumeration found 0 enabled tests; skipping shard workers")
+        } else {
+            if shardPlans.count < shardLeases.count {
+                for idx in shardPlans.count..<shardLeases.count {
+                    shardLeases[idx].release()
+                }
+            }
+
+            onStatus?(
+                "Slot \(slotPaths.n): shard phase 3/3 running \(enumeratedTests.count) test(s) across \(shardPlans.count) simulator shard(s)..."
+            )
+
+            var responseFiles: [String] = []
+            responseFiles.reserveCapacity(shardPlans.count)
+            for plan in shardPlans {
+                let respPath = URL(fileURLWithPath: shardRunDir)
+                    .appendingPathComponent("shard-\(plan.shardIndex).txt")
+                    .path
+                try Data((plan.tests.joined(separator: "\n") + "\n").utf8).write(to: URL(fileURLWithPath: respPath))
+                responseFiles.append(respPath)
+            }
+
+            shardSummaries = try await withThrowingTaskGroup(of: TestShardSummary.self) { group in
+                for (idx, plan) in shardPlans.enumerated() {
+                    let lease = shardLeases[idx]
+                    let responseFilePath = responseFiles[idx]
+                    let workerArgs = TestSharder.shardWorkerArgs(
+                        xctestrunPath: xctestrunPath,
+                        destinationPlatform: destPlatform,
+                        simulatorUDID: lease.udid,
+                        responseFilePath: responseFilePath,
+                        shardIndex: plan.shardIndex,
+                        originalArgs: finalArgs
+                    )
+                    let workerArgv = request.lowPriority
+                        ? ProcessRunner.wrapLowPriority(argv: ["xcodebuild"] + workerArgs, env: env)
+                        : ["xcodebuild"] + workerArgs
+                    let shardLogPath = makeLogPath(
+                        in: repo.logsDir,
+                        slot: slotPaths.n,
+                        label: "xcodebuild-shard\(plan.shardIndex)"
+                    )
+
+                    group.addTask {
+                        let shardStart = Date()
+                        let acc = DiagnosticParser.StreamAccumulator()
+                        let out = try await ProcessRunner.runStreaming(
+                            argv: workerArgv,
+                            cwd: rewritten.cwd,
+                            env: env,
+                            mapper: mapper,
+                            logPath: shardLogPath,
+                            stallTimeoutSeconds: stallTimeout,
+                            collectOutput: false,
+                            onMappedLine: { acc.consume(line: $0) },
+                            onStdout: onStdout,
+                            onStderr: onStderr
+                        )
+                        let parsed = acc.finish()
+                        return TestShardSummary(
+                            shard: plan.shardIndex,
+                            simulator: lease.udid,
+                            simulatorName: lease.name,
+                            testCount: plan.tests.count,
+                            passed: parsed.tests?.passed ?? 0,
+                            failed: parsed.tests?.failed ?? 0,
+                            skipped: parsed.tests?.skipped ?? 0,
+                            exitCode: out.exitCode,
+                            durationSeconds: Date().timeIntervalSince(shardStart),
+                            logPath: shardLogPath,
+                            failures: parsed.tests?.failures ?? []
+                        )
+                    }
+                }
+
+                var collected: [TestShardSummary] = []
+                for try await item in group {
+                    collected.append(item)
+                }
+                return collected.sorted { $0.shard < $1.shard }
+            }
+        }
+
+        let commandEnd = Date()
+
+        // Finalize write-back, slot state, and product handouts
+        let writeBackResult = (try? WorktreeMirror.writeBack(
+            slotSrc: slotPaths.src,
+            worktree: repo.worktree,
+            files: &state.files,
+            terminatedBySignal: nil,
+            submodules: syncResult.submodules,
+            untrackedSinceNs: postSyncNs
+        )) ?? WriteBackResult()
+        if !writeBackResult.returned.isEmpty || !writeBackResult.deleted.isEmpty || !writeBackResult.conflicts.isEmpty {
+            onStatus?(
+                "Slot \(slotPaths.n): write-back returned=\(writeBackResult.returned.count) deleted=\(writeBackResult.deleted.count) conflicts=\(writeBackResult.conflicts.count)"
+            )
+        }
+        let writeBackEnd = Date()
+
+        let allShardsOK = shardSummaries.allSatisfy { $0.exitCode == 0 }
+        let flavorKey = rewritten.flavor.cacheKey
+        let prevFlavorCompiled = initialState.flavorCompiledCounts[flavorKey]
+        let buildMeta = Self.evaluateBuildMetadata(
+            isWarmSlot: isWarmSlot,
+            actionClass: rewritten.flavor.actionClass,
+            previousFlavor: previousFlavor,
+            currentFlavor: rewritten.flavor,
+            previousFlavorCompiledCount: prevFlavorCompiled,
+            compiledSwiftFiles: buildParsed.compiledSwiftFiles
+        )
+
+        if !writeBackResult.returned.isEmpty || !writeBackResult.deleted.isEmpty || writeBackResult.manifestMutated {
+            try? SlotState.saveManifest(state.files, to: slotPaths.manifest)
+        }
+
+        var postBuildStateChanged = !writeBackResult.returned.isEmpty || !writeBackResult.deleted.isEmpty
+        if allShardsOK {
+            let postPkg = SharedCacheManager.computePackageResolvedHash(
+                in: slotPaths.src,
+                containerRelPath: rewritten.containerRelativePath,
+                slotCwd: rewritten.cwd
+            )
+            if let postHash = postPkg.hash, state.packageResolvedHash != postHash {
+                state.packageResolvedHash = postHash
+                postBuildStateChanged = true
+            }
+            if prevFlavorCompiled == nil || buildParsed.compiledSwiftFiles > (prevFlavorCompiled ?? -1) {
+                state.flavorCompiledCounts[flavorKey] = buildParsed.compiledSwiftFiles
+                postBuildStateChanged = true
+            }
+            if let canonicalWarm = XcodeBuildArgs.canonicalWarmArgs(
+                from: request.args,
+                cwd: request.cwd,
+                worktree: repo.worktree
+            ), state.lastBuildArgs != canonicalWarm {
+                state.lastBuildArgs = canonicalWarm
+                postBuildStateChanged = true
+            }
+            SharedCacheManager.refreshSourcePackagesSnapshotIfNeeded(
+                repo: repo,
+                sourceSlot: slotPaths,
+                packageResolvedHash: postPkg.hash
+            )
+        }
+        if postBuildStateChanged {
+            state.usedAtEpochMs = Int64(Date().timeIntervalSince1970 * 1000)
+            try? state.saveMetadata(to: slotPaths.state)
+        }
+        let finalizeEnd = Date()
+
+        var handedOutProducts: [String] = []
+        if allShardsOK, let productsDir = request.productsDir {
+            let dest = resolvePath(productsDir, against: request.cwd)
+            if let cloned = try? ProductHandout.cloneProducts(derivedData: slotPaths.derivedData, destination: dest) {
+                handedOutProducts.append(contentsOf: cloned)
+                ProductHandout.embedDebugSymbols(
+                    productsDir: dest,
+                    slotSrc: slotPaths.src,
+                    worktree: repo.worktree,
+                    dsymCacheDir: repo.dsymCacheDir
+                )
+            }
+        }
+        let endTime = Date()
+
+        let baseSummary = BuildSummary(
+            ok: true,
+            exitCode: 0,
+            slot: slotPaths.n,
+            durationSeconds: endTime.timeIntervalSince(startTime),
+            syncedFiles: syncResult.copied,
+            compiledSwiftFiles: buildParsed.compiledSwiftFiles,
+            simulator: shardLeases.first.map { "\($0.name) (\($0.udid))" },
+            errors: buildParsed.errors,
+            warnings: buildParsed.warnings,
+            warningsComplete: buildMeta.warningsComplete,
+            flavorSwitched: buildMeta.flavorSwitched,
+            previousFlavor: buildMeta.previousFlavor,
+            cacheWarnings: buildParsed.cacheWarnings,
+            timings: BuildTimings(
+                setupSeconds: setupEnd.timeIntervalSince(startTime),
+                acquireSeconds: acquireEnd.timeIntervalSince(setupEnd),
+                checkoutSeconds: checkoutElapsed,
+                syncSeconds: syncElapsed,
+                prepareSeconds: prepareEnd.timeIntervalSince(acquireEnd) - checkoutElapsed - syncElapsed,
+                bootstrapSeconds: bootstrapEnd.timeIntervalSince(prepareEnd),
+                commandSeconds: commandEnd.timeIntervalSince(bootstrapEnd),
+                writeBackSeconds: writeBackEnd.timeIntervalSince(commandEnd),
+                finalizeSeconds: finalizeEnd.timeIntervalSince(writeBackEnd),
+                handoutSeconds: endTime.timeIntervalSince(finalizeEnd)
+            ),
+            products: handedOutProducts,
+            logPath: buildLogPath
+        )
+
+        return TestSharder.aggregate(
+            buildSummary: baseSummary,
+            shardSummaries: shardSummaries,
+            totalDuration: endTime.timeIntervalSince(startTime)
+        )
+    }
 
     private func acquireSlot(
         repo: RepoIdentity,

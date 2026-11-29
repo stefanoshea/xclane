@@ -108,3 +108,28 @@ Physical APFS storage breakdown after the 63-file `BenchApp` run (`xclane status
 | Build logs | **0.8 MB** | Rotated daily (14-day retention) |
 | Managed simulator clones (2 × `iPhone 18 Pro`) | **9.95 GB** | `simPool.maxClones` + `simPool.idleDays` (`xclane sim prune`) |
 | **Total sandbox footprint** | **10.32 GB** | All managed clones auto-pruned once idle past `idleDays` |
+
+---
+
+## 4. `v0.4.0`: Parallel Test Sharding (`--shards N`) & Slot Pre-Warming (`xclane slots warm`)
+
+### Parallel Test Sharding (`BenchApp`, 12 Tests Across 6 XCTest + Swift Testing Suites)
+
+Measured in steady state on a warm Slot 1 with pre-booted `xclane-*` simulator clones (`12` tests across `4` XCTest suites + `2` Swift Testing `@Suite`s, `2.0s` workload per test = `24.0s` serial test payload):
+
+| Mode | Total Wall Time | Phase 1+2+3 `commandSeconds` | Shard Worker Durations | Passed | End-to-End Speedup |
+| --- | ---: | ---: | --- | ---: | ---: |
+| `--shards 1` (single simulator, `-parallel-testing-enabled NO`) | **28.88s** | `28.08s` | — | `12/12` | 1.00x |
+| `--shards 2` (2 isolated simulator clones) | **21.35s** | `20.07s` | `[15.51s, 15.51s]` | `12/12` | **1.35x** (`1.81x` shard time) |
+| `--shards 3` (3 isolated simulator clones) | **18.61s** | `17.18s` | `[12.26s, 12.42s, 12.56s]` | `12/12` | **1.55x** (**2.24x** shard time) |
+
+### Background Slot Pre-Warming (`WorkApp`, 55-File `.xcworkspace` + 4 Local SPM Packages + 1 Remote SPM Package)
+
+Compares Agent 2 starting a fresh cross-worktree build (`wt-2`, 1 edited Swift file) when Slot 2 is cold vs pre-warmed via `xclane slots warm`:
+
+| Step | Wall Time | Synced / Compiled | Notes |
+| --- | ---: | ---: | --- |
+| Agent 1 cold Slot 1 (`wt-1`) | **14.65s** | — / `66` | Persists portable `lastBuildArgs` into `state.json` |
+| Agent 2 hitting un-warmed cold Slot 3 (`wt-2`) | **13.08s** | — / `66` | Cold `DerivedData` full build |
+| `xclane slots warm --slot 2` (utility QoS replay) | **14.79s** | — | Replays `lastBuildArgs` with `taskpolicy -c utility -d throttle` |
+| Agent 2 hitting pre-warmed Slot 2 (`wt-2`) | **3.99s** | `2` / `2` | **3.28x faster** vs cold Slot 3 (recompiles only changed package leaf + app) |

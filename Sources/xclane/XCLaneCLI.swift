@@ -60,7 +60,7 @@ struct XCLaneCLI {
                 CommandInfo(name: "run", summary: "Run an arbitrary command inside a warm build slot"),
                 CommandInfo(name: "mcp", summary: "Start the built-in stdio MCP JSON-RPC 2.0 server"),
                 CommandInfo(name: "status", summary: "Inspect active permits, Xcode GUI status, slots, and simulators"),
-                CommandInfo(name: "slots", summary: "Manage repository build slots (list, remove, prune)"),
+                CommandInfo(name: "slots", summary: "Manage repository build slots (list, remove, prune, warm)"),
                 CommandInfo(name: "sim", summary: "Manage isolated simulator clones (list, lease, release, prune)"),
                 CommandInfo(name: "gui-lock", summary: "Acquire, release, or inspect Xcode GUI yield leases"),
                 CommandInfo(name: "doctor", summary: "Check toolchain, config, and environment stability"),
@@ -95,6 +95,7 @@ struct XCLaneCLI {
                 simSlot: opts.simSlot,
                 simDevice: opts.simDevice,
                 simOS: opts.simOS,
+                shards: opts.shards,
                 productsDir: opts.productsDir,
                 stallTimeoutSeconds: opts.stallTimeoutSeconds,
                 rawEnv: env
@@ -235,6 +236,122 @@ struct XCLaneCLI {
                     writeStdoutLine("Compilation cache: \(Housekeeping.formatByteSize(report.compilationCacheBytesBefore)) -> \(Housekeeping.formatByteSize(report.compilationCacheBytesAfter)) (limit: \(coordinator.config.compilationCacheLimitMB) MB/repo)")
                 }
                 return 0
+            case .warm(let opts):
+                let effectiveCwd = resolveDir(opts.fromDir, against: cwd)
+                if opts.background {
+                    let repo = try GitClient.resolveRepo(from: effectiveCwd, root: coordinator.root)
+                    try FileManager.default.createDirectory(atPath: repo.logsDir, withIntermediateDirectories: true)
+                    let ts = Int64(Date().timeIntervalSince1970 * 1000)
+                    let logPath = URL(fileURLWithPath: repo.logsDir)
+                        .appendingPathComponent("\(ts)-warm.log")
+                        .path
+                    FileManager.default.createFile(atPath: logPath, contents: nil)
+                    guard let logHandle = FileHandle(forWritingAtPath: logPath) else {
+                        throw XCLaneError(.internalError, "Could not open background warm log at \(logPath)")
+                    }
+                    defer { try? logHandle.close() }
+
+                    var childArgs = ["slots", "warm", "--from", effectiveCwd]
+                    if let slot = opts.slot { childArgs += ["--slot", "\(slot)"] }
+                    if let count = opts.count { childArgs += ["--count", "\(count)"] }
+                    if opts.all { childArgs.append("--all") }
+                    if opts.force { childArgs.append("--force") }
+                    if opts.ifIdle { childArgs.append("--if-idle") }
+                    childArgs.append(opts.lowPriority ? "--low-priority" : "--normal-priority")
+                    if opts.forceCache { childArgs.append("--cache") }
+                    if opts.noCache { childArgs.append("--no-cache") }
+                    if let wait = opts.waitSeconds { childArgs += ["--wait", "\(wait)"] }
+                    if opts.noYield { childArgs.append("--no-yield") }
+                    if let stall = opts.stallTimeoutSeconds { childArgs += ["--stall-timeout", "\(stall)"] }
+                    if opts.quiet { childArgs.append("--quiet") }
+                    if !opts.xcodebuildArgs.isEmpty {
+                        childArgs.append("--")
+                        childArgs.append(contentsOf: opts.xcodebuildArgs)
+                    }
+
+                    let proc = Process()
+                    proc.executableURL = URL(fileURLWithPath: resolveCurrentExecutablePath(env: env))
+                    proc.arguments = childArgs
+                    proc.currentDirectoryURL = URL(fileURLWithPath: effectiveCwd)
+                    proc.environment = env
+                    proc.standardInput = FileHandle.nullDevice
+                    proc.standardOutput = logHandle
+                    proc.standardError = logHandle
+                    try proc.run()
+
+                    struct BackgroundWarmInfo: Codable, Sendable {
+                        let background: Bool
+                        let pid: Int32
+                        let logPath: String
+                    }
+                    let info = BackgroundWarmInfo(
+                        background: true,
+                        pid: proc.processIdentifier,
+                        logPath: logPath
+                    )
+                    if opts.json {
+                        writeStdoutLine(
+                            SuccessEnvelope(
+                                data: info,
+                                summary: "Started background slot warming (pid \(info.pid))"
+                            ).jsonString()
+                        )
+                    } else {
+                        writeStdoutLine("Started background slot warming (pid=\(info.pid), log=\(logPath))")
+                    }
+                    return 0
+                }
+
+                let warmReq = SlotWarmRequest(
+                    cwd: effectiveCwd,
+                    slot: opts.slot,
+                    count: opts.count,
+                    all: opts.all,
+                    force: opts.force,
+                    ifIdle: opts.ifIdle,
+                    lowPriority: opts.lowPriority,
+                    waitSeconds: opts.waitSeconds,
+                    noYield: opts.noYield,
+                    noCache: opts.noCache,
+                    forceCache: opts.forceCache,
+                    stallTimeoutSeconds: opts.stallTimeoutSeconds,
+                    explicitArgs: opts.xcodebuildArgs,
+                    rawEnv: env
+                )
+                let report = try await coordinator.warmSlots(
+                    warmReq,
+                    onStatus: { msg in
+                        if !opts.quiet { writeStderrLine("[xclane] \(msg)") }
+                    }
+                )
+                if opts.json {
+                    let summaryText: String
+                    if let skipped = report.skippedReason, report.entries.isEmpty {
+                        summaryText = "Slot warming skipped (\(skipped))"
+                    } else {
+                        let warmedCount = report.entries.filter { $0.status == "warmed" }.count
+                        summaryText = report.ok
+                            ? "Warmed \(warmedCount) slot(s)"
+                            : "Slot warming finished with errors"
+                    }
+                    writeStdoutLine(
+                        SuccessEnvelope(
+                            ok: report.ok,
+                            data: report,
+                            summary: summaryText
+                        ).jsonString()
+                    )
+                } else {
+                    if let skipped = report.skippedReason, report.entries.isEmpty {
+                        writeStdoutLine("Slot warming skipped (\(skipped))")
+                    } else {
+                        for entry in report.entries {
+                            let errSuffix = entry.error.map { " error=\($0)" } ?? ""
+                            writeStdoutLine("slot \(entry.slot): \(entry.status) (\(String(format: "%.2fs", entry.durationSeconds)))\(errSuffix)")
+                        }
+                    }
+                }
+                return report.ok ? 0 : 1
             }
 
         case .sim(let sub):
@@ -1118,6 +1235,13 @@ struct XCLaneCLI {
             for failure in tests.failures.prefix(10) {
                 let loc = failure.file.map { "\($0):\(failure.line ?? 0): " } ?? ""
                 writeStdoutLine("  [FAIL] \(failure.testName): \(loc)\(failure.message)")
+            }
+        }
+        if let shards = summary.shards, !shards.isEmpty {
+            writeStdoutLine("shards (\(shards.count)):")
+            for shard in shards {
+                let simDesc = shard.simulatorName ?? shard.simulator
+                writeStdoutLine("  shard \(shard.shard) [\(simDesc)]: tests=\(shard.testCount) passed=\(shard.passed) failed=\(shard.failed) (\(String(format: "%.2fs", shard.durationSeconds)))")
             }
         }
         if !summary.errors.isEmpty {

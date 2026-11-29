@@ -151,6 +151,7 @@ public enum XcodeBuildArgs {
         "-exportPath",
         "-xctestrun",
         "-testProductsPath",
+        "-test-enumeration-output-path",
         "-localizationPath",
         "-codesizeProfileOutputDir",
         "-importPath",
@@ -187,6 +188,9 @@ public enum XcodeBuildArgs {
         "-xctestrun",
         "-testProductsPath",
         "-testPlan",
+        "-test-enumeration-style",
+        "-test-enumeration-format",
+        "-test-enumeration-output-path",
         "-localizationPath",
         "-codesizeProfileOutputDir",
         "-importPath",
@@ -490,6 +494,185 @@ public enum XcodeBuildArgs {
         var updated = args
         updated[index] = "platform=\(platform),id=\(udid)"
         return updated
+    }
+
+    public static func extractDestinationPlatform(from args: [String]) -> String? {
+        var i = 0
+        while i < args.count {
+            if args[i] == "-destination", i + 1 < args.count {
+                let raw = args[i + 1]
+                let parsed = parseDestination(raw)
+                if let platform = parsed["platform"], !platform.isEmpty {
+                    return platform
+                }
+                if let generic = parsed["generic/platform"], !generic.isEmpty {
+                    return generic
+                }
+            }
+            i += 1
+        }
+        return nil
+    }
+
+    public static func extractTestPlan(from args: [String]) -> String? {
+        var i = 0
+        while i < args.count {
+            if args[i] == "-testPlan", i + 1 < args.count {
+                return args[i + 1]
+            }
+            i += 1
+        }
+        return nil
+    }
+
+    /// Normalizes a previous `xcodebuild` argument list into a portable replay command
+    /// suitable for warming another build slot in the background (`xclane slots warm`).
+    public static func canonicalWarmArgs(
+        from rawArgs: [String],
+        cwd: String,
+        worktree: String
+    ) -> [String]? {
+        guard !rawArgs.isEmpty, !needsNoProject(rawArgs) else {
+            return nil
+        }
+
+        let normCwd = normalizePath(cwd)
+        let normWorktree = normalizePath(worktree)
+
+        let strippedValueFlags: Set<String> = [
+            "-derivedDataPath",
+            "-resultBundlePath",
+            "-resultStreamPath",
+            "-only-testing",
+            "-skip-testing",
+            "-xctestrun",
+            "-test-enumeration-style",
+            "-test-enumeration-format",
+            "-test-enumeration-output-path",
+            "-jobs",
+            "-parallel-testing-worker-count",
+            "-maximum-parallel-testing-workers",
+            "-maximum-concurrent-test-simulator-destinations",
+        ]
+        let strippedSingleFlags: Set<String> = [
+            "-enumerate-tests",
+            "-parallel-testing-enabled",
+        ]
+        let strippedSettingPrefixes = [
+            "COMPILATION_CACHE_ENABLE_CACHING=",
+            "COMPILATION_CACHE_ENABLE_PLUGIN=",
+            "COMPILATION_CACHE_REMOTE_SERVICE_PATH=",
+            "COMPILATION_CACHE_PATH=",
+            "SWIFT_OTHER_PREFIX_MAPPINGS=",
+            "CLANG_OTHER_PREFIX_MAPPINGS=",
+        ]
+
+        var normalized: [String] = []
+        var actions: [String] = []
+        var sawBuildForTesting = false
+        var i = 0
+
+        while i < rawArgs.count {
+            let arg = rawArgs[i]
+
+            if arg == "-parallel-testing-enabled", i + 1 < rawArgs.count {
+                i += 2
+                continue
+            }
+            if strippedSingleFlags.contains(arg) {
+                i += 1
+                continue
+            }
+            if arg.hasPrefix("-only-testing:") || arg.hasPrefix("-skip-testing:") {
+                i += 1
+                continue
+            }
+            if strippedValueFlags.contains(arg) {
+                i += (i + 1 < rawArgs.count) ? 2 : 1
+                continue
+            }
+            if strippedSettingPrefixes.contains(where: { arg.hasPrefix($0) }) {
+                i += 1
+                continue
+            }
+
+            if (arg == "-project" || arg == "-workspace" || arg == "-xcconfig"), i + 1 < rawArgs.count {
+                let rawVal = rawArgs[i + 1]
+                let resolved = resolvePath(rawVal, against: normCwd)
+                let portable: String
+                if let mappedInWt = relativeToWorktreeIfInside(resolved, worktree: normWorktree) {
+                    portable = mappedInWt
+                } else {
+                    portable = resolved
+                }
+                normalized.append(arg)
+                normalized.append(portable)
+                i += 2
+                continue
+            }
+
+            if arg == "-destination", i + 1 < rawArgs.count {
+                let rawDest = rawArgs[i + 1]
+                let parsed = parseDestination(rawDest)
+                normalized.append(arg)
+                if let platform = parsed["platform"],
+                   platform.localizedCaseInsensitiveContains("Simulator"),
+                   let id = parsed["id"], !id.isEmpty
+                {
+                    normalized.append("generic/platform=\(platform)")
+                } else {
+                    normalized.append(rawDest)
+                }
+                i += 2
+                continue
+            }
+
+            if valueTakingFlags.contains(arg), i + 1 < rawArgs.count {
+                normalized.append(arg)
+                normalized.append(rawArgs[i + 1])
+                i += 2
+                continue
+            }
+
+            if !arg.hasPrefix("-"), !arg.contains("=") {
+                actions.append(arg)
+                if arg == "clean" || arg == "archive" || arg == "install" {
+                    return nil
+                }
+                if arg == "test" || arg == "test-without-building" {
+                    if !sawBuildForTesting {
+                        normalized.append("build-for-testing")
+                        sawBuildForTesting = true
+                    }
+                    i += 1
+                    continue
+                }
+                if arg == "build-for-testing" {
+                    sawBuildForTesting = true
+                }
+            }
+
+            normalized.append(arg)
+            i += 1
+        }
+
+        if actions.contains("clean") || actions.contains("archive") {
+            return nil
+        }
+        return normalized.isEmpty ? nil : normalized
+    }
+
+    private static func relativeToWorktreeIfInside(_ absolutePath: String, worktree: String) -> String? {
+        for wtVariant in privatePathVariants(worktree) {
+            if absolutePath == wtVariant {
+                return "."
+            }
+            let prefix = wtVariant == "/" ? "/" : wtVariant + "/"
+            if absolutePath.hasPrefix(prefix) {
+                return String(absolutePath.dropFirst(prefix.count))
+            }
+        }
+        return nil
     }
 
     // MARK: - Helpers

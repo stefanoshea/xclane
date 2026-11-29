@@ -558,4 +558,41 @@ struct SimulatorPoolTests {
         #expect(result.isEmpty)
         #expect(mock.listDevicesCallCount == 0)
     }
+
+    @Test("leaseMultiple acquires N distinct clones capped to maxClones and handles partial contention non-blockingly")
+    func leaseMultipleAcquiresDistinctClonesAndHandlesContention() async throws {
+        let (root, mock, pool) = makeFixture(maxClones: 2)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // Request 3 when maxClones == 2 -> returns 2 distinct UDIDs
+        let leases = try await pool.leaseMultiple(
+            count: 3,
+            deviceName: "iPhone 18 Pro",
+            platform: "iOS Simulator",
+            waitSeconds: 0
+        )
+        #expect(leases.count == 2)
+        #expect(Set(leases.map(\.udid)).count == 2)
+
+        pool.prebootAll(leases)
+        let deadline = Date().addingTimeInterval(2.0)
+        while Set(mock.bootedUDIDs) != Set(leases.map(\.udid)) && Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(Set(mock.bootedUDIDs) == Set(leases.map(\.udid)))
+
+        // Release 1 clone while keeping the other held -> partial leaseMultiple gets remaining 1 non-blockingly
+        leases[0].release()
+        let partial = try await pool.leaseMultiple(
+            count: 2,
+            deviceName: "iPhone 18 Pro",
+            platform: "iOS Simulator",
+            waitSeconds: 0
+        )
+        #expect(partial.count == 1)
+        #expect(partial[0].udid == leases[0].udid)
+
+        partial[0].release()
+        leases[1].release()
+    }
 }

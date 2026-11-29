@@ -110,6 +110,7 @@ public struct BuildSummary: Codable, Sendable, Equatable {
     public let cacheWarnings: [String]
     public let timings: BuildTimings?
     public let tests: TestSummary?
+    public let shards: [TestShardSummary]?
     public let products: [String]
     public let logPath: String?
 
@@ -130,6 +131,7 @@ public struct BuildSummary: Codable, Sendable, Equatable {
         cacheWarnings: [String] = [],
         timings: BuildTimings? = nil,
         tests: TestSummary? = nil,
+        shards: [TestShardSummary]? = nil,
         products: [String] = [],
         logPath: String? = nil
     ) {
@@ -149,6 +151,7 @@ public struct BuildSummary: Codable, Sendable, Equatable {
         self.cacheWarnings = cacheWarnings
         self.timings = timings
         self.tests = tests
+        self.shards = shards
         self.products = products
         self.logPath = logPath
     }

@@ -52,6 +52,13 @@ public enum ProcessRunner {
         return nil
     }
 
+    public static func wrapLowPriority(argv: [String], env: [String: String]) -> [String] {
+        guard let taskpolicy = resolveExecutable("/usr/sbin/taskpolicy", env: env) else {
+            return argv
+        }
+        return [taskpolicy, "-c", "utility", "-d", "throttle"] + argv
+    }
+
     public static func runSync(
         executable: String,
         arguments: [String],

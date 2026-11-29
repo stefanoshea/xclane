@@ -78,6 +78,7 @@ def eval_cli_surface(xclane_bin: str, sandbox: Path) -> tuple[bool, str]:
         ["run", "--help"],
         ["sim", "--help"],
         ["slots", "--help"],
+        ["slots", "warm", "--help"],
         ["gui-lock", "--help"],
         ["plugin", "--help"],
     ]
@@ -87,6 +88,10 @@ def eval_cli_surface(xclane_bin: str, sandbox: Path) -> tuple[bool, str]:
             return False, f"Command {args} failed (exit={res.returncode}): {res.stderr}"
         if args == ["plugin", "--help"] and "uninstall" not in res.stdout:
             return False, f"plugin --help missing uninstall subcommand: {res.stdout}"
+        if args == ["xcodebuild", "--help"] and "--shards" not in res.stdout:
+            return False, f"xcodebuild --help missing --shards option: {res.stdout}"
+        if args == ["slots", "warm", "--help"] and "--if-idle" not in res.stdout:
+            return False, f"slots warm --help missing --if-idle option: {res.stdout}"
 
     cmds_res = run([xclane_bin, "commands", "--json"], env=env)
     if cmds_res.returncode != 0:

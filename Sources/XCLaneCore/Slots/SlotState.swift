@@ -11,6 +11,7 @@ public struct SlotState: Codable, Sendable, Equatable {
     public var packageResolvedHash: String?
     public var flavorCompiledCounts: [String: Int]
     public var prepared: [String: [String]]
+    public var lastBuildArgs: [String]?
     public var files: [String: MirroredFileState]
 
     public init(
@@ -22,6 +23,7 @@ public struct SlotState: Codable, Sendable, Equatable {
         packageResolvedHash: String? = nil,
         flavorCompiledCounts: [String: Int] = [:],
         prepared: [String: [String]] = [:],
+        lastBuildArgs: [String]? = nil,
         files: [String: MirroredFileState] = [:]
     ) {
         self.source = source
@@ -32,6 +34,7 @@ public struct SlotState: Codable, Sendable, Equatable {
         self.packageResolvedHash = packageResolvedHash
         self.flavorCompiledCounts = flavorCompiledCounts
         self.prepared = prepared
+        self.lastBuildArgs = lastBuildArgs
         self.files = files
     }
 
@@ -44,6 +47,7 @@ public struct SlotState: Codable, Sendable, Equatable {
         case packageResolvedHash
         case flavorCompiledCounts
         case prepared
+        case lastBuildArgs
         case files
     }
 
@@ -57,6 +61,7 @@ public struct SlotState: Codable, Sendable, Equatable {
         self.packageResolvedHash = try c.decodeIfPresent(String.self, forKey: .packageResolvedHash)
         self.flavorCompiledCounts = try c.decodeIfPresent([String: Int].self, forKey: .flavorCompiledCounts) ?? [:]
         self.prepared = try c.decodeIfPresent([String: [String]].self, forKey: .prepared) ?? [:]
+        self.lastBuildArgs = try c.decodeIfPresent([String].self, forKey: .lastBuildArgs)
         self.files = try c.decodeIfPresent([String: MirroredFileState].self, forKey: .files) ?? [:]
     }
 
@@ -69,6 +74,7 @@ public struct SlotState: Codable, Sendable, Equatable {
         let packageResolvedHash: String?
         let flavorCompiledCounts: [String: Int]
         let prepared: [String: [String]]
+        let lastBuildArgs: [String]?
 
         init(fromDecoder decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -80,6 +86,7 @@ public struct SlotState: Codable, Sendable, Equatable {
             self.packageResolvedHash = try c.decodeIfPresent(String.self, forKey: .packageResolvedHash)
             self.flavorCompiledCounts = try c.decodeIfPresent([String: Int].self, forKey: .flavorCompiledCounts) ?? [:]
             self.prepared = try c.decodeIfPresent([String: [String]].self, forKey: .prepared) ?? [:]
+            self.lastBuildArgs = try c.decodeIfPresent([String].self, forKey: .lastBuildArgs)
         }
 
         init(from decoder: Decoder) throws {
@@ -95,6 +102,7 @@ public struct SlotState: Codable, Sendable, Equatable {
             self.packageResolvedHash = state.packageResolvedHash
             self.flavorCompiledCounts = state.flavorCompiledCounts
             self.prepared = state.prepared
+            self.lastBuildArgs = state.lastBuildArgs
         }
 
         private enum CodingKeys: String, CodingKey {
@@ -106,6 +114,7 @@ public struct SlotState: Codable, Sendable, Equatable {
             case packageResolvedHash
             case flavorCompiledCounts
             case prepared
+            case lastBuildArgs
         }
     }
 
@@ -137,6 +146,7 @@ public struct SlotState: Codable, Sendable, Equatable {
             packageResolvedHash: meta.packageResolvedHash,
             flavorCompiledCounts: meta.flavorCompiledCounts,
             prepared: meta.prepared,
+            lastBuildArgs: meta.lastBuildArgs,
             files: [:]
         )
     }

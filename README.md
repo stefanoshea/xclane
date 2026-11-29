@@ -16,9 +16,10 @@ Inspired by [`xcslot`](https://github.com/ertembiyik/xcslot), rebuilt from the g
 - **Shared repo caches & multi-package workspaces**: Supports `.xcworkspace`, local & remote SwiftPM dependencies, and `-testPlan`; reuses the user's shared SwiftPM cache (`~/Library/Caches/org.swift.swiftpm` via `-packageCachePath`); maintains a repo-level APFS `SourcePackages` snapshot (and reads Xcode's existing `~/Library/Developer/Xcode/DerivedData` read-only) so Cold Slot 2 bootstraps offline even while Slot 1 is held busy; skips redundant network fetches (`-skipPackageUpdates -onlyUsePackageVersionsFromResolvedFile`) when `Package.resolved` matches; supports opt-in shared LLVM CAS (`--cache` or `"enableCompilationCache": true`, `10G` cap via `COMPILATION_CACHE_LIMIT_SIZE`) with slot-root prefix mapping (`SWIFT_OTHER_PREFIX_MAPPINGS` / `CLANG_OTHER_PREFIX_MAPPINGS`, hitting up to **100%** cross-slot compile tasks); and, when product handouts are requested (`--products-to`, `-derivedDataPath`, or `SYMROOT`/`DSTROOT`/`BUILD_DIR`/`BUILD_ROOT`/`CONFIGURATION_BUILD_DIR`), provides UUID-cached `dsymutil` handouts with `<App>.dSYM/Contents/Resources/<UUID>.plist` `DBGSourcePathRemapping`.
 - **Workspace hygiene**: Ignores ephemeral Xcode user state (`xcuserdata`, `.DS_Store`) on untracked sync and write-back while preserving genuine generated files like `Package.resolved`.
 - **Bounded storage & physical size reporting**: Caps active per-repo slots (`1..slots`), expires dormant slots idle longer than `slotIdleDays` (default `30` days), runs lazy daily housekeeping (at most once every 24h during `xclane` invocations, or on demand via `xclane slots prune` — no background daemon) to prune stale `.dSYM`s, old logs, oversized CAS, and idle simulators, and reports physical APFS allocation via `xclane status --sizes`.
-- **Managed simulator pool & async pre-boot**: Lazily clones matching `Shutdown` baseline simulators into `xclane-<Device>-<n>` devices (falling back to `simctl create` when matching baselines are `Booted`; created devices are tracked in the same pool and pruned when idle) for test runs, starts background `simctl boot` immediately when leased to overlap simulator boot with compilation, prefers already-`Booted` clones on subsequent runs, disambiguates multi-baseline named destinations on builds without booting or locking, locks explicit `-destination id=<UDID>` test runs with `flock(2)`, and prunes idle clones.
+- **Managed simulator pool, async pre-boot & parallel test sharding (`--shards N`)**: Lazily clones matching `Shutdown` baseline simulators into `xclane-<Device>-<n>` devices (falling back to `simctl create` when matching baselines are `Booted`; created devices are tracked in the same pool and pruned when idle) for test runs, starts background `simctl boot` immediately when leased to overlap simulator boot with compilation, prefers already-`Booted` clones on subsequent runs, disambiguates multi-baseline named destinations on builds without booting or locking, locks explicit `-destination id=<UDID>` test runs with `flock(2)`, and prunes idle clones. With `--shards N` (or `shards: N` in `xclane_test`), `xclane` builds once (`build-for-testing`), enumerates tests (`-enumerate-tests` supporting both XCTest and Swift Testing), balances suites via LPT bin packing (falling back to test-level round-robin when suites `< shards`), and fans `test-without-building` across up to `N` isolated simulator clones concurrently via deadlock-free `leaseMultiple`.
+- **Background slot pre-warming (`xclane slots warm`)**: Automatically persists portable replay args (`lastBuildArgs`) after successful builds so idle spare slots can be pre-warmed ahead of parallel agent work (`xclane slots warm --if-idle --background` or MCP `xclane_slots` `action: "warm"`). Skips busy or already-warm slots at `HEAD`, throttles CPU/I/O with `taskpolicy -c utility -d throttle` (`--low-priority`), and stops automatically if an active build or Xcode GUI session starts.
 - **Stall watchdog**: Detects silent/flat-CPU wedged builds across descendant process trees and terminates them cleanly with `build_stalled` (exit code 116; default `stallTimeoutSeconds: 300`, `0` disables).
-- **Native stdio MCP server & multi-client plugins**: `xclane mcp` exposes `xclane_build`, `xclane_test`, `xclane_run` (each supporting `background: true` for long builds), `xclane_job` (inspect/wait/cancel background jobs), `xclane_status`, `xclane_slots`, `xclane_sim` (list/prune managed simulators), and `xclane_doctor`.
+- **Native stdio MCP server & multi-client plugins**: `xclane mcp` exposes `xclane_build`, `xclane_test` (with `shards`), `xclane_run` (each supporting `background: true` for long builds), `xclane_job` (inspect/wait/cancel background jobs), `xclane_status`, `xclane_slots` (`list`, `remove`, `prune`, `warm`), `xclane_sim` (list/prune managed simulators), and `xclane_doctor`.
 
 ![Xcode 27.3 and xclane solve different layers](docs/images/xclane-vs-xcode273.png)
 
@@ -37,6 +38,8 @@ Measured on [`mastodon/mastodon-ios`](https://github.com/mastodon/mastodon-ios) 
 | `WorkApp` `.xcworkspace` cold Slot 2 **with opt-in `--cache` CAS** | **6.58s** vs **13.83s** | **128 / 138 cacheable tasks (93% hits)** (**2.10x faster**) |
 | `BenchApp` 63-file cross-worktree edit (`wt-2` in warm Slot 1) | **3.53s** (vs **8.22s** plain cold) | `1` synced file, `2` compiled Swift files (**2.33x faster**) |
 | `BenchApp` 63-file cold Slot 2 **with opt-in `--cache` CAS** | **4.25s** vs **8.53s** | **64 / 74 cacheable tasks (86% CAS hit rate)** (**2.01x faster**) |
+| `BenchApp` 12-test / 6-suite sharded test run (`--shards 3` vs `--shards 1`) | **18.61s** vs **28.88s** (`12/12` passed) | Shard execution `[12.26s, 12.42s, 12.56s]` (**2.24x** faster shard time; **1.55x** faster end-to-end) |
+| `WorkApp` `.xcworkspace` Agent 2 hitting `xclane slots warm` Slot 2 | **3.99s** (vs **13.08s** cold Slot 3) | Pre-warmed Slot 2 at utility QoS; `2` synced / `2` compiled (**3.28x faster**) |
 | 2 parallel worktree `WorkApp` `.xcworkspace` `-testPlan` test runs | **87.88s** wall clock | Distinct slots `3` & `2` + distinct pre-booted `xclane-*` simulator clones; `2/2` tests passed in each |
 
 ## Install
@@ -93,6 +96,12 @@ xclane xcodebuild -workspace App.xcworkspace -scheme App -destination 'generic/p
 
 # Run tests on an automatically cloned & locked simulator
 xclane xcodebuild -workspace App.xcworkspace -scheme App -testPlan UnitSmoke -destination 'platform=iOS Simulator,name=iPhone 18 Pro' test
+
+# Build once (build-for-testing) and fan tests across 3 isolated simulator clones in parallel
+xclane xcodebuild --shards 3 -workspace App.xcworkspace -scheme App -destination 'platform=iOS Simulator,name=iPhone 18 Pro' test
+
+# Pre-warm Slot 2 in the background while idle using low-priority utility QoS
+xclane slots warm --if-idle --background
 
 # Run an arbitrary command inside a synced warm slot (with write-back)
 xclane run -- swift test

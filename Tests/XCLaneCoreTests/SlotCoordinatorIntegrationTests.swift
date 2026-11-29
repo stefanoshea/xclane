@@ -280,4 +280,255 @@ struct SlotCoordinatorIntegrationTests {
         #expect(recordedLines[1].contains("COMPILATION_CACHE_ENABLE_CACHING=YES"))
         #expect(recordedLines[2].contains("COMPILATION_CACHE_ENABLE_CACHING=YES"))
     }
+
+    @Test("slots warm auto-replays lastBuildArgs into cold slot 2, skips already_warm, and honors ifIdle")
+    func slotsWarmAutoReplaysAndRespectsIfIdle() async throws {
+        let (tempDir, rootDir, wtA, _, coordinator) = try makeMultiWorktreeFixture()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let binDir = tempDir.appendingPathComponent("stub-bin")
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+        let argsLog = tempDir.appendingPathComponent("warm-args.log")
+        let stubPath = binDir.appendingPathComponent("xcodebuild")
+        let stubScript = """
+        #!/bin/sh
+        printf '%s|%s\\n' "${XCLANE_SLOT:-0}" "$*" >> "\(argsLog.path)"
+        echo "** BUILD SUCCEEDED **"
+        exit 0
+        """
+        try Data(stubScript.utf8).write(to: stubPath)
+        _ = Darwin.chmod(stubPath.path, 0o755)
+
+        var rawEnv = ProcessInfo.processInfo.environment
+        rawEnv["PATH"] = "\(binDir.path):\(rawEnv["PATH"] ?? "/usr/bin:/bin")"
+
+        let r1 = try await coordinator.runXcodebuild(
+            XcodeBuildRunRequest(
+                args: ["-workspace", "App.xcworkspace", "-scheme", "App", "build"],
+                cwd: wtA.path,
+                noYield: true,
+                rawEnv: rawEnv
+            ),
+            onStdout: { _ in },
+            onStderr: { _ in }
+        )
+        #expect(r1.ok)
+        #expect(r1.slot == 1)
+
+        let warm1 = try await coordinator.warmSlots(
+            SlotWarmRequest(cwd: wtA.path, noYield: true, rawEnv: rawEnv)
+        )
+        #expect(warm1.ok)
+        #expect(warm1.skippedReason == nil)
+        #expect(warm1.warmArgs == ["-workspace", "App.xcworkspace", "-scheme", "App", "build"])
+        let e1 = try #require(warm1.entries.first(where: { $0.slot == 1 }))
+        let e2 = try #require(warm1.entries.first(where: { $0.slot == 2 }))
+        #expect(e1.status == "already_warm")
+        #expect(e2.status == "warmed")
+
+        let lease = try XcodeGUIWatcher.acquireLease(root: rootDir.path, reason: "GUI busy", timeoutSeconds: 30)
+        defer { _ = try? XcodeGUIWatcher.releaseLease(root: rootDir.path, id: lease.id) }
+        let warmIdle = try await coordinator.warmSlots(
+            SlotWarmRequest(cwd: wtA.path, ifIdle: true, noYield: false, rawEnv: rawEnv)
+        )
+        #expect(warmIdle.ok)
+        #expect(warmIdle.skippedReason == "xcode_gui_busy")
+        #expect(warmIdle.entries.isEmpty)
+    }
+
+    @Test("sharded runXcodebuild builds once, enumerates tests, and fans out across two isolated simulators")
+    func shardedTestBuildsOnceEnumeratesAndFansOutAcrossTwoSimulators() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xclane-shard-int-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let rootDir = tempDir.appendingPathComponent("xclane-root")
+        let repoMain = tempDir.appendingPathComponent("repo-main")
+        try FileManager.default.createDirectory(at: repoMain.appendingPathComponent("Sources"), withIntermediateDirectories: true)
+        try Data("let a = 1\n".utf8).write(to: repoMain.appendingPathComponent("Sources/A.swift"))
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["init", "-b", "main"], cwd: repoMain.path)
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["config", "user.email", "test@example.com"], cwd: repoMain.path)
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["config", "user.name", "Test"], cwd: repoMain.path)
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["add", "."], cwd: repoMain.path)
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["commit", "-m", "initial"], cwd: repoMain.path)
+
+        let binDir = tempDir.appendingPathComponent("stub-bin")
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+        let invokeLog = tempDir.appendingPathComponent("shard-invocations.log")
+        let stubPath = binDir.appendingPathComponent("xcodebuild")
+        let stubScript = """
+        #!/bin/sh
+        printf '%s\\n' "$*" >> "\(invokeLog.path)"
+        DD=""
+        OUT_ENUM=""
+        ONLY_FILE=""
+        PREV=""
+        for arg in "$@"; do
+          case "$PREV" in
+            -derivedDataPath) DD="$arg" ;;
+            -test-enumeration-output-path) OUT_ENUM="$arg" ;;
+          esac
+          case "$arg" in
+            -only-testing:@*) ONLY_FILE="${arg#-only-testing:@}" ;;
+          esac
+          PREV="$arg"
+        done
+
+        case "$*" in
+          *"-enumerate-tests"*)
+            cat <<'EOF' > "$OUT_ENUM"
+        {
+          "errors": [],
+          "values": [
+            {
+              "testPlan": "App",
+              "enabledTests": [
+                {"identifier": "AppTests/SuiteAlpha/testOne()"},
+                {"identifier": "AppTests/SuiteAlpha/testTwo()"},
+                {"identifier": "AppTests/SuiteBeta/testThree()"},
+                {"identifier": "AppTests/SuiteBeta/testFour()"}
+              ]
+            }
+          ]
+        }
+        EOF
+            exit 0
+            ;;
+          *"build-for-testing"*)
+            mkdir -p "$DD/Build/Products"
+            touch "$DD/Build/Products/App_iphonesimulator27.2-arm64.xctestrun"
+            echo "** BUILD SUCCEEDED **"
+            exit 0
+            ;;
+          *"test-without-building"*)
+            while IFS= read -r tid; do
+              [ -n "$tid" ] && echo "✔ Test \\"$tid\\" passed after 0.010 seconds."
+            done < "$ONLY_FILE"
+            echo "** TEST SUCCEEDED **"
+            exit 0
+            ;;
+        esac
+        exit 0
+        """
+        try Data(stubScript.utf8).write(to: stubPath)
+        _ = Darwin.chmod(stubPath.path, 0o755)
+
+        var rawEnv = ProcessInfo.processInfo.environment
+        rawEnv["PATH"] = "\(binDir.path):\(rawEnv["PATH"] ?? "/usr/bin:/bin")"
+
+        let mockSimctl = ShardIntegrationMockSimctl()
+        let config = UserConfig(
+            slots: 2,
+            maxConcurrent: 2,
+            yieldToXcodeGUI: false,
+            simPool: SimPoolConfig(autoLease: true, maxClones: 3, idleDays: 7)
+        )
+        let coordinator = SlotCoordinator(
+            root: rootDir.path,
+            config: config,
+            configPath: tempDir.appendingPathComponent("config.json").path,
+            simctl: mockSimctl
+        )
+
+        let summary = try await coordinator.runXcodebuild(
+            XcodeBuildRunRequest(
+                args: ["-project", "App.xcodeproj", "-scheme", "App", "-destination", "platform=iOS Simulator,name=iPhone 18 Pro", "test"],
+                cwd: repoMain.path,
+                noYield: true,
+                shards: 2,
+                rawEnv: rawEnv
+            ),
+            onStdout: { _ in },
+            onStderr: { _ in }
+        )
+
+        #expect(summary.ok)
+        #expect(summary.tests?.passed == 4)
+        #expect(summary.tests?.failed == 0)
+        #expect(summary.shards?.count == 2)
+        let shardUDIDs = Set(summary.shards?.map(\.simulator) ?? [])
+        #expect(shardUDIDs == ["CLONE-UDID-1", "CLONE-UDID-2"])
+
+        let lines = try String(contentsOf: invokeLog, encoding: .utf8)
+            .split(whereSeparator: \.isNewline)
+            .map(String.init)
+        #expect(lines.count == 4)
+        #expect(lines.filter { $0.contains("build-for-testing") }.count == 1)
+        #expect(lines.filter { $0.contains("-enumerate-tests") }.count == 1)
+        #expect(lines.filter { $0.contains("-only-testing:@") && $0.contains("test-without-building") }.count == 2)
+    }
+}
+
+private final class ShardIntegrationMockSimctl: SimctlRunning, @unchecked Sendable {
+    private let lock = NSLock()
+    private var devices: [SimctlDevice] = [
+        SimctlDevice(
+            udid: "BASELINE-PRO",
+            name: "iPhone 18 Pro",
+            state: "Shutdown",
+            isAvailable: true,
+            runtimeIdentifier: "com.apple.CoreSimulator.SimRuntime.iOS-27-2",
+            deviceTypeIdentifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro"
+        )
+    ]
+    private var cloneSeq = 0
+
+    func listDevices() throws(XCLaneError) -> [SimctlDevice] {
+        lock.lock()
+        defer { lock.unlock() }
+        return devices
+    }
+
+    func listRuntimes() throws(XCLaneError) -> [SimctlRuntime] {
+        [
+            SimctlRuntime(
+                identifier: "com.apple.CoreSimulator.SimRuntime.iOS-27-2",
+                name: "iOS 27.2",
+                version: "27.2",
+                platform: "iOS",
+                isAvailable: true
+            )
+        ]
+    }
+
+    func clone(udid: String, newName: String) throws(XCLaneError) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        cloneSeq += 1
+        let clonedUDID = "CLONE-UDID-\(cloneSeq)"
+        devices.append(
+            SimctlDevice(
+                udid: clonedUDID,
+                name: newName,
+                state: "Shutdown",
+                isAvailable: true,
+                runtimeIdentifier: "com.apple.CoreSimulator.SimRuntime.iOS-27-2",
+                deviceTypeIdentifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro"
+            )
+        )
+        return clonedUDID
+    }
+
+    func create(name: String, deviceTypeIdentifier: String, runtimeIdentifier: String) throws(XCLaneError) -> String {
+        try clone(udid: "BASELINE-PRO", newName: name)
+    }
+
+    func boot(udid: String) throws(XCLaneError) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let idx = devices.firstIndex(where: { $0.udid == udid }) {
+            let old = devices[idx]
+            devices[idx] = SimctlDevice(
+                udid: old.udid,
+                name: old.name,
+                state: "Booted",
+                isAvailable: old.isAvailable,
+                runtimeIdentifier: old.runtimeIdentifier,
+                deviceTypeIdentifier: old.deviceTypeIdentifier
+            )
+        }
+    }
+
+    func shutdown(udid: String) throws(XCLaneError) {}
+    func delete(udid: String) throws(XCLaneError) {}
 }

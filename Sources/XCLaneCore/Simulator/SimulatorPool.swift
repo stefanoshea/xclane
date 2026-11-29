@@ -158,6 +158,61 @@ public struct SimulatorPool: Sendable {
         }
     }
 
+    public func leaseMultiple(
+        count: Int,
+        deviceName: String? = nil,
+        osVersion: String? = nil,
+        platform: String = "iOS Simulator",
+        label: String = "xcodebuild-shard",
+        worktree: String? = nil,
+        waitSeconds: Int = 3600,
+        nowEpochMs: @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
+    ) async throws(XCLaneError) -> [SimulatorLease] {
+        let targetCount = max(1, min(count, config.maxClones))
+        let firstLease = try await lease(
+            deviceName: deviceName,
+            platform: platform,
+            osVersion: osVersion,
+            label: label,
+            worktree: worktree,
+            waitSeconds: waitSeconds,
+            nowEpochMs: nowEpochMs
+        )
+        guard targetCount > 1 else {
+            return [firstLease]
+        }
+
+        var leases: [SimulatorLease] = [firstLease]
+        do {
+            let baseline = try resolveBaselineDevice(
+                deviceName: deviceName,
+                platform: platform,
+                osVersion: osVersion
+            )
+            for _ in 1..<targetCount {
+                let nowMs = nowEpochMs()
+                let extra = try await tryAcquireOrClone(
+                    baseline: baseline,
+                    label: label,
+                    worktree: worktree,
+                    nowMs: nowMs,
+                    lockDeadlineMs: nowMs + 30_000,
+                    nowEpochMs: nowEpochMs
+                )
+                guard let extra else {
+                    break
+                }
+                leases.append(extra)
+            }
+            return leases
+        } catch {
+            for lease in leases {
+                lease.release()
+            }
+            throw error
+        }
+    }
+
     public static func validateUDID(_ udid: String) throws(XCLaneError) {
         guard !udid.isEmpty,
               udid.count <= 64,
@@ -238,6 +293,16 @@ public struct SimulatorPool: Sendable {
 
     public func prebootIfNeeded(udid: String) {
         try? simctl.boot(udid: udid)
+    }
+
+    public func prebootAll(_ leases: [SimulatorLease]) {
+        for lease in leases where !lease.isBooted {
+            let udid = lease.udid
+            let pool = self
+            DispatchQueue.global(qos: .utility).async {
+                pool.prebootIfNeeded(udid: udid)
+            }
+        }
     }
 
     public func list() throws(XCLaneError) -> [ManagedSimulatorInfo] {

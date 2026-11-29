@@ -167,9 +167,17 @@ struct MCPServerTests {
         #expect(testProps["testPlan"] != nil)
         #expect(testProps["onlyTesting"] != nil)
         #expect(testProps["skipTesting"] != nil)
+        #expect(testProps["shards"] != nil)
         #expect(testProps["waitSeconds"] != nil)
         #expect(testProps["stallTimeoutSeconds"] != nil)
         #expect(testProps["background"] != nil)
+
+        let slotsProps = try #require(byName["xclane_slots"]?["inputSchema"]?.objectValue?["properties"]?.objectValue)
+        #expect(slotsProps["count"] != nil)
+        #expect(slotsProps["force"] != nil)
+        #expect(slotsProps["ifIdle"] != nil)
+        #expect(slotsProps["lowPriority"] != nil)
+        #expect(slotsProps["background"] != nil)
 
         let runProps = try #require(byName["xclane_run"]?["inputSchema"]?.objectValue?["properties"]?.objectValue)
         #expect(runProps["background"] != nil)
@@ -292,5 +300,37 @@ struct MCPServerTests {
         let cancelText = try extractContentText(cancelResp)
         let cancelEnvelope = try decodeJSON(cancelText)
         #expect(cancelEnvelope["data"]?.objectValue?["state"] == .string("cancelled"))
+    }
+
+    @Test("xclane_slots action=warm supports ifIdle and background job execution")
+    func slotsWarmToolSupportsIfIdleAndBackground() async throws {
+        let (server, tempDir) = makeIsolatedServer()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let repoDir = tempDir.appendingPathComponent("repo")
+        try FileManager.default.createDirectory(at: repoDir, withIntermediateDirectories: true)
+        try Data("let x = 1\n".utf8).write(to: repoDir.appendingPathComponent("App.swift"))
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["init", "-b", "main"], cwd: repoDir.path)
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["config", "user.email", "test@example.com"], cwd: repoDir.path)
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["config", "user.name", "Test"], cwd: repoDir.path)
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["add", "."], cwd: repoDir.path)
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["commit", "-m", "init"], cwd: repoDir.path)
+
+        let homeRoot = tempDir.appendingPathComponent("home").path
+        let lease = try XcodeGUIWatcher.acquireLease(root: homeRoot, reason: "MCP warm skip", timeoutSeconds: 30)
+        defer { _ = try? XcodeGUIWatcher.releaseLease(root: homeRoot, id: lease.id) }
+
+        let warmReq = #"{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"xclane_slots","arguments":{"action":"warm","cwd":"\#(repoDir.path)","scheme":"App","ifIdle":true,"background":true}}}"#
+        let warmResp = try decodeJSON(try #require(await server.handleLine(warmReq)))
+        let warmEnvelope = try decodeJSON(try extractContentText(warmResp))
+        let jobId = try #require(warmEnvelope["data"]?.objectValue?["jobId"]?.stringValue)
+
+        let waitReq = #"{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"xclane_job","arguments":{"action":"wait","jobId":"\#(jobId)","timeoutSeconds":30}}}"#
+        let waitResp = try decodeJSON(try #require(await server.handleLine(waitReq)))
+        let waitEnvelope = try decodeJSON(try extractContentText(waitResp))
+        #expect(waitEnvelope["data"]?.objectValue?["state"] == .string("completed"))
+        let resultText = try #require(waitEnvelope["data"]?.objectValue?["resultText"]?.stringValue)
+        let inner = try decodeJSON(resultText)
+        #expect(inner["data"]?.objectValue?["skippedReason"] == .string("xcode_gui_busy"))
     }
 }

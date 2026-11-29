@@ -11,6 +11,7 @@ public struct XcodeBuildCommandOptions: Sendable, Equatable {
     public var simSlot: Bool?
     public var simDevice: String?
     public var simOS: String?
+    public var shards: Int?
     public var productsDir: String?
     public var json: Bool
     public var summary: Bool
@@ -28,6 +29,7 @@ public struct XcodeBuildCommandOptions: Sendable, Equatable {
         simSlot: Bool? = nil,
         simDevice: String? = nil,
         simOS: String? = nil,
+        shards: Int? = nil,
         productsDir: String? = nil,
         json: Bool = false,
         summary: Bool = false,
@@ -44,6 +46,7 @@ public struct XcodeBuildCommandOptions: Sendable, Equatable {
         self.simSlot = simSlot
         self.simDevice = simDevice
         self.simOS = simOS
+        self.shards = shards
         self.productsDir = productsDir
         self.json = json
         self.summary = summary
@@ -87,10 +90,66 @@ public struct RunCommandOptions: Sendable, Equatable {
     }
 }
 
+public struct SlotsWarmOptions: Sendable, Equatable {
+    public var fromDir: String?
+    public var slot: Int?
+    public var count: Int?
+    public var all: Bool
+    public var force: Bool
+    public var ifIdle: Bool
+    public var lowPriority: Bool
+    public var background: Bool
+    public var noCache: Bool
+    public var forceCache: Bool
+    public var waitSeconds: Int?
+    public var noYield: Bool
+    public var stallTimeoutSeconds: Int?
+    public var json: Bool
+    public var quiet: Bool
+    public var xcodebuildArgs: [String]
+
+    public init(
+        fromDir: String? = nil,
+        slot: Int? = nil,
+        count: Int? = nil,
+        all: Bool = false,
+        force: Bool = false,
+        ifIdle: Bool = false,
+        lowPriority: Bool = true,
+        background: Bool = false,
+        noCache: Bool = false,
+        forceCache: Bool = false,
+        waitSeconds: Int? = nil,
+        noYield: Bool = false,
+        stallTimeoutSeconds: Int? = nil,
+        json: Bool = false,
+        quiet: Bool = false,
+        xcodebuildArgs: [String] = []
+    ) {
+        self.fromDir = fromDir
+        self.slot = slot
+        self.count = count
+        self.all = all
+        self.force = force
+        self.ifIdle = ifIdle
+        self.lowPriority = lowPriority
+        self.background = background
+        self.noCache = noCache
+        self.forceCache = forceCache
+        self.waitSeconds = waitSeconds
+        self.noYield = noYield
+        self.stallTimeoutSeconds = stallTimeoutSeconds
+        self.json = json
+        self.quiet = quiet
+        self.xcodebuildArgs = xcodebuildArgs
+    }
+}
+
 public enum SlotsSubcommand: Sendable, Equatable {
     case list(fromDir: String?, json: Bool, sizes: Bool)
     case remove(fromDir: String?, slotNumber: Int?, all: Bool, yes: Bool, json: Bool)
     case prune(json: Bool)
+    case warm(SlotsWarmOptions)
 }
 
 public enum SimSubcommand: Sendable, Equatable {
@@ -147,7 +206,7 @@ public enum CLICommand: Sendable, Equatable {
 }
 
 public enum CLIParser {
-    public static let versionString = "0.3.0"
+    public static let versionString = "0.4.0"
 
     public static func parse(_ argv: [String]) throws(XCLaneError) -> CLICommand {
         let args = Array(argv.dropFirst())
@@ -165,7 +224,7 @@ public enum CLIParser {
             if wantsHelpBeforePassthrough(
                 rest,
                 valueFlags: [
-                    "--from", "--slot", "--wait", "--sim-device", "--sim-os",
+                    "--from", "--slot", "--wait", "--sim-device", "--sim-os", "--shards",
                     "--products", "--products-to", "--stall-timeout",
                 ],
                 boolFlags: [
@@ -211,7 +270,20 @@ public enum CLIParser {
             }
             return .status(fromDir: fromDir, json: json, sizes: sizes)
         case "slots":
-            if rest.contains("--help") || rest.contains("-h") {
+            if let sub = rest.first, sub == "warm" {
+                let warmRest = Array(rest.dropFirst())
+                if wantsHelpBeforePassthrough(
+                    warmRest,
+                    valueFlags: ["--from", "--slot", "--count", "--wait", "--stall-timeout"],
+                    boolFlags: [
+                        "--all", "--force", "--if-idle", "--low-priority", "--normal-priority",
+                        "--background", "--cache", "--no-cache", "--no-wait", "--no-yield",
+                        "--json", "--quiet",
+                    ]
+                ) {
+                    return .help(topic: "slots")
+                }
+            } else if rest.contains("--help") || rest.contains("-h") {
                 return .help(topic: "slots")
             }
             return .slots(try parseSlots(rest))
@@ -307,6 +379,8 @@ public enum CLIParser {
                 opts.simDevice = try parseStringValue(args: args, index: &i, flag: "--sim-device")
             case "--sim-os":
                 opts.simOS = try parseStringValue(args: args, index: &i, flag: "--sim-os")
+            case "--shards":
+                opts.shards = try parseIntValue(args: args, index: &i, flag: "--shards", min: 1, max: 16)
             case "--products", "--products-to":
                 opts.productsDir = try parseStringValue(args: args, index: &i, flag: arg)
             case "--json":
@@ -437,8 +511,60 @@ public enum CLIParser {
                 }
             }
             return .prune(json: json)
+        case "warm":
+            var opts = SlotsWarmOptions()
+            var i = 0
+            while i < rest.count {
+                let arg = rest[i]
+                if arg == "--" {
+                    opts.xcodebuildArgs.append(contentsOf: rest[(i + 1)...])
+                    break
+                }
+                switch arg {
+                case "--from":
+                    opts.fromDir = try parseStringValue(args: rest, index: &i, flag: "--from")
+                case "--slot":
+                    opts.slot = try parseIntValue(args: rest, index: &i, flag: "--slot", min: 1, max: 16)
+                case "--count":
+                    opts.count = try parseIntValue(args: rest, index: &i, flag: "--count", min: 1, max: 16)
+                case "--all":
+                    opts.all = true
+                case "--force":
+                    opts.force = true
+                case "--if-idle":
+                    opts.ifIdle = true
+                case "--low-priority":
+                    opts.lowPriority = true
+                case "--normal-priority":
+                    opts.lowPriority = false
+                case "--background":
+                    opts.background = true
+                case "--cache":
+                    opts.forceCache = true
+                    opts.noCache = false
+                case "--no-cache":
+                    opts.noCache = true
+                    opts.forceCache = false
+                case "--wait":
+                    opts.waitSeconds = try parseIntValue(args: rest, index: &i, flag: "--wait", min: 0)
+                case "--no-wait":
+                    opts.waitSeconds = 0
+                case "--no-yield":
+                    opts.noYield = true
+                case "--stall-timeout":
+                    opts.stallTimeoutSeconds = try parseIntValue(args: rest, index: &i, flag: "--stall-timeout", min: 0)
+                case "--json":
+                    opts.json = true
+                case "--quiet":
+                    opts.quiet = true
+                default:
+                    throw XCLaneError(.usageError, "Unknown option for `slots warm`: \(arg)")
+                }
+                i += 1
+            }
+            return .warm(opts)
         default:
-            throw XCLaneError(.usageError, "Unknown slots subcommand: \(sub)", hint: "Use list, remove, or prune.")
+            throw XCLaneError(.usageError, "Unknown slots subcommand: \(sub)", hint: "Use list, remove, prune, or warm.")
         }
     }
 
@@ -695,14 +821,16 @@ public enum CLIParser {
         args: [String],
         index: inout Int,
         flag: String,
-        min: Int
+        min: Int,
+        max: Int? = nil
     ) throws(XCLaneError) -> Int {
         guard index + 1 < args.count else {
             throw XCLaneError(.usageError, "\(flag) requires an integer value")
         }
         index += 1
-        guard let val = Int(args[index]), val >= min else {
-            throw XCLaneError(.usageError, "\(flag) must be an integer >= \(min) (got \(args[index]))")
+        guard let val = Int(args[index]), val >= min, (max == nil || val <= max!) else {
+            let rangeDesc = max.map { "\(min)...\($0)" } ?? ">= \(min)"
+            throw XCLaneError(.usageError, "\(flag) must be an integer \(rangeDesc) (got \(args[index]))")
         }
         return val
     }
@@ -764,6 +892,7 @@ public enum CLIParser {
               --no-sim-slot           Disable automatic simulator clone leasing
               --sim-device <name>     Override simulator device name
               --sim-os <version>      Override simulator OS version
+              --shards <n>            Build once (build-for-testing) and fan tests across N simulators
               --products-to <dir>     Clone built products and remapped dSYMs to <dir>
               --stall-timeout <secs>  Kill stalled build after N idle seconds (0 disables)
               --summary               Print compact build summary instead of raw xcodebuild logs
@@ -795,6 +924,19 @@ public enum CLIParser {
               list [--from <dir>] [--sizes] [--json]
               remove <n>|--all [--from <dir>] [--yes] [--json]
               prune [--json]
+              warm [options] [-- <xcodebuild args...>]
+                --from <dir>          Worktree directory (defaults to current directory)
+                --slot <n>            Warm a specific slot number
+                --count <n>           Maximum slots to warm (default: 1)
+                --all                 Warm all idle non-warm slots
+                --force               Re-warm slots even if already warm at HEAD
+                --if-idle             Skip warming if any build or Xcode GUI is active
+                --low-priority        Throttle CPU/I/O with utility QoS (default)
+                --normal-priority     Run warming without utility QoS throttling
+                --background          Detach warming into a background process and return PID
+                --cache / --no-cache  Override shared CAS compilation cache
+                --wait <secs> / --no-wait / --no-yield / --stall-timeout <secs>
+                --json / --quiet
             """
         case "sim":
             return """
@@ -844,7 +986,7 @@ public enum CLIParser {
               xclane run [opts] -- <cmd...>
               xclane mcp
               xclane status [--json] [--sizes]
-              xclane slots list|remove|prune
+              xclane slots list|remove|prune|warm
               xclane sim list|lease|release|prune
               xclane gui-lock acquire|release|status
               xclane doctor [--json] [--env]

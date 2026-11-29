@@ -203,6 +203,21 @@ public enum SharedCacheManager {
         "analyze",
     ]
 
+    private static let queryOnlyFlags: Set<String> = [
+        "-list",
+        "-showBuildSettings",
+        "-showDestinations",
+    ]
+
+    private static func sharedSDKCacheSpecs(root: String) -> [(key: String, path: String)] {
+        let sharedRoot = URL(fileURLWithPath: XCLaneLayout.sharedSDKCachesDir(root: root))
+        return [
+            ("MODULE_CACHE_DIR", sharedRoot.appendingPathComponent("ModuleCache.noindex").path),
+            ("SDK_STAT_CACHE_DIR", sharedRoot.appendingPathComponent("SDKStatCaches").path),
+            ("SDK_EXPLICIT_MODULES_OUTPUT_PATH", sharedRoot.appendingPathComponent("SDKExplicitPrecompiledModules").path),
+        ]
+    }
+
     public static func injectOptimizationArgs(
         into args: [String],
         root: String,
@@ -212,7 +227,7 @@ public enum SharedCacheManager {
         fastAgent: Bool? = nil,
         createDirectories: Bool = true
     ) -> [String] {
-        if XcodeBuildArgs.needsNoProject(args) {
+        if XcodeBuildArgs.needsNoProject(args) || args.contains(where: { queryOnlyFlags.contains($0) }) {
             return args
         }
         let actions = XcodeBuildArgs.extractActions(from: args)
@@ -234,13 +249,9 @@ public enum SharedCacheManager {
         }
 
         if !disableSharedSDKCaches && config.shareSDKCaches {
-            let sharedRoot = URL(fileURLWithPath: XCLaneLayout.sharedSDKCachesDir(root: root))
-            appendSettingIfMissing("MODULE_CACHE_DIR", value: sharedRoot.appendingPathComponent("ModuleCache.noindex").path)
-            appendSettingIfMissing("SDK_STAT_CACHE_DIR", value: sharedRoot.appendingPathComponent("SDKStatCaches").path)
-            appendSettingIfMissing(
-                "SDK_EXPLICIT_MODULES_OUTPUT_PATH",
-                value: sharedRoot.appendingPathComponent("SDKExplicitPrecompiledModules").path
-            )
+            for (key, dirPath) in sharedSDKCacheSpecs(root: root) {
+                appendSettingIfMissing(key, value: dirPath)
+            }
         }
 
         #if arch(arm64)
@@ -277,13 +288,7 @@ public enum SharedCacheManager {
     ) {
         guard !disableSharedSDKCaches && config.shareSDKCaches else { return }
         let fm = FileManager.default
-        let sharedRoot = URL(fileURLWithPath: XCLaneLayout.sharedSDKCachesDir(root: root))
-        let specs: [(key: String, path: String)] = [
-            ("MODULE_CACHE_DIR", sharedRoot.appendingPathComponent("ModuleCache.noindex").path),
-            ("SDK_STAT_CACHE_DIR", sharedRoot.appendingPathComponent("SDKStatCaches").path),
-            ("SDK_EXPLICIT_MODULES_OUTPUT_PATH", sharedRoot.appendingPathComponent("SDKExplicitPrecompiledModules").path),
-        ]
-        for (key, dirPath) in specs where args.contains("\(key)=\(dirPath)") {
+        for (key, dirPath) in sharedSDKCacheSpecs(root: root) where args.contains("\(key)=\(dirPath)") {
             try? fm.createDirectory(atPath: dirPath, withIntermediateDirectories: true)
         }
     }

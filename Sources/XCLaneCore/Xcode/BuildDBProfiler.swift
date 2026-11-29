@@ -78,6 +78,7 @@ public enum BuildDBProfiler {
             return nil
         }
         defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 500)
 
         let iteration = queryInt64(db: db, sql: "SELECT iteration FROM info LIMIT 1") ?? 0
         let totalRules = Int(queryInt64(db: db, sql: "SELECT COUNT(*) FROM rule_results") ?? 0)

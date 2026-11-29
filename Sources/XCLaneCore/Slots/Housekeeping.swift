@@ -159,23 +159,25 @@ public enum Housekeeping {
                 prunedCacheItems += casMetrics.pruned
                 totalCacheBefore += casMetrics.beforeBytes
                 totalCacheAfter += casMetrics.afterBytes
-                for n in existingSlotNumbers(in: repoIdentity) {
-                    let xcbd = pruneStaleXCBuildData(in: repoIdentity.slotPaths(n).derivedData)
-                    prunedXCBuildDataCount += xcbd.prunedCount
-                    reclaimedXCBuildDataBytes += xcbd.reclaimedBytes
-                }
             } else {
                 let currentCasBytes = directoryPhysicalSizeBytes(at: repoIdentity.compilationCacheDir) ?? 0
                 totalCacheBefore += currentCasBytes
                 totalCacheAfter += currentCasBytes
-                for n in existingSlotNumbers(in: repoIdentity) {
-                    let paths = repoIdentity.slotPaths(n)
-                    if !KernelLock.isHeld(lockPath: paths.lock) {
-                        let xcbd = pruneStaleXCBuildData(in: paths.derivedData)
-                        prunedXCBuildDataCount += xcbd.prunedCount
-                        reclaimedXCBuildDataBytes += xcbd.reclaimedBytes
-                    }
+            }
+
+            for n in existingSlotNumbers(in: repoIdentity) {
+                let paths = repoIdentity.slotPaths(n)
+                guard let held = KernelLock.tryAcquire(
+                    lockPath: paths.lock,
+                    ownerPath: paths.owner,
+                    label: "xclane-housekeeping-xcbd"
+                ) else {
+                    continue
                 }
+                defer { held.release() }
+                let xcbd = pruneStaleXCBuildData(in: paths.derivedData)
+                prunedXCBuildDataCount += xcbd.prunedCount
+                reclaimedXCBuildDataBytes += xcbd.reclaimedBytes
             }
 
             // Rotate logs (keep newest 20)
@@ -220,6 +222,20 @@ public enum Housekeeping {
         if let raw = try? String(contentsOf: priorURL, encoding: .utf8) {
             for candidateHash in raw.split(whereSeparator: \.isNewline).reversed() {
                 let candidateName = "\(candidateHash.trimmingCharacters(in: .whitespacesAndNewlines)).xcbuilddata"
+                if dirNames.contains(candidateName) {
+                    return candidateName
+                }
+            }
+        }
+
+        let statePlistURL = xcbdURL.appendingPathComponent("build-state.plist")
+        if let plistData = try? Data(contentsOf: statePlistURL),
+           let plist = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any],
+           let activeID = plist["lastBuildDescriptionID"] as? String
+        {
+            let trimmed = activeID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                let candidateName = trimmed.hasSuffix(".xcbuilddata") ? trimmed : "\(trimmed).xcbuilddata"
                 if dirNames.contains(candidateName) {
                     return candidateName
                 }

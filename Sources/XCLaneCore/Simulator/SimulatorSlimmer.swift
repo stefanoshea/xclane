@@ -137,7 +137,12 @@ public enum SimulatorSlimmer {
         simctl: any SimctlRunning
     ) throws(XCLaneError) -> SimulatorSlimResult {
         try simctl.boot(udid: udid)
-        defer { try? simctl.shutdown(udid: udid) }
+        var shutdownDone = false
+        defer {
+            if !shutdownDone {
+                try? simctl.shutdown(udid: udid)
+            }
+        }
 
         try simctl.bootStatus(udid: udid)
         let services = try simctl.listServices(udid: udid)
@@ -154,6 +159,7 @@ public enum SimulatorSlimmer {
             }
         }
 
+        shutdownDone = true
         try simctl.shutdown(udid: udid)
         return SimulatorSlimResult(
             udid: udid,

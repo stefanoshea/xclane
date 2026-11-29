@@ -268,6 +268,7 @@ struct XCLaneCLI {
                     if let idx = opts.enableIndexStore {
                         childArgs.append(idx ? "--index-store" : "--no-index-store")
                     }
+                    if opts.noSharedSDKCaches { childArgs.append("--no-shared-sdk-caches") }
                     if let fast = opts.fastAgent {
                         childArgs.append(fast ? "--fast-agent" : "--no-fast-agent")
                     }
@@ -326,6 +327,7 @@ struct XCLaneCLI {
                     noCache: opts.noCache,
                     forceCache: opts.forceCache,
                     enableIndexStore: opts.enableIndexStore,
+                    noSharedSDKCaches: opts.noSharedSDKCaches,
                     fastAgent: opts.fastAgent,
                     stallTimeoutSeconds: opts.stallTimeoutSeconds,
                     explicitArgs: opts.xcodebuildArgs,

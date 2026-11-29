@@ -220,24 +220,30 @@ public enum GitClient {
         return Set(splitNUL(out.stdout).filter { !$0.isEmpty })
     }
 
-    /// Returns changed repository-relative paths for diff-aware testing (`--affected`).
-    /// - If `baseRef` is given: `git diff --name-only -z <baseRef>...HEAD` (falling back to `<baseRef>`) union `currentDirty`.
-    /// - Else if `currentDirty` is non-empty: `currentDirty`.
-    /// - Else: `git diff --name-only -z HEAD~1 HEAD` (returning empty on initial commit).
+    /// Returns changed repository-relative paths for diff-aware testing (`--affected`),
+    /// or `nil` when no prior commit exists to compare against (signaling full-test fallback).
     public static func changedPaths(
         in repoPath: String,
         baseRef: String?,
         currentDirty: Set<String>
-    ) -> Set<String> {
+    ) throws(XCLaneError) -> Set<String>? {
         if let baseRef, !baseRef.isEmpty {
+            guard !baseRef.hasPrefix("-"),
+                  !baseRef.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 })
+            else {
+                throw XCLaneError(
+                    .usageError,
+                    "Invalid --affected-base git ref '\(baseRef)'",
+                    hint: "Pass a branch name, tag, or commit SHA (must not start with '-')."
+                )
+            }
             var changed = currentDirty
-            if let out = try? runGit(["diff", "--name-only", "-z", "\(baseRef)...HEAD"], in: repoPath, noOptionalLocks: true) {
+            if let out = try? runGit(["diff", "--name-only", "-z", "--end-of-options", "\(baseRef)...HEAD", "--"], in: repoPath, noOptionalLocks: true) {
                 changed.formUnion(splitNUL(out.stdout).filter { !$0.isEmpty })
                 return changed
             }
-            if let out = try? runGit(["diff", "--name-only", "-z", baseRef], in: repoPath, noOptionalLocks: true) {
-                changed.formUnion(splitNUL(out.stdout).filter { !$0.isEmpty })
-            }
+            let out = try runGit(["diff", "--name-only", "-z", "--end-of-options", baseRef, "--"], in: repoPath, noOptionalLocks: true)
+            changed.formUnion(splitNUL(out.stdout).filter { !$0.isEmpty })
             return changed
         }
 
@@ -245,10 +251,10 @@ public enum GitClient {
             return currentDirty
         }
 
-        if let out = try? runGit(["diff", "--name-only", "-z", "HEAD~1", "HEAD"], in: repoPath, noOptionalLocks: true) {
-            return Set(splitNUL(out.stdout).filter { !$0.isEmpty })
+        guard let out = try? runGit(["diff", "--name-only", "-z", "--end-of-options", "HEAD~1", "HEAD", "--"], in: repoPath, noOptionalLocks: true) else {
+            return nil
         }
-        return []
+        return Set(splitNUL(out.stdout).filter { !$0.isEmpty })
     }
 
     /// Lists untracked non-ignored files in the top-level repository (excluding `xcuserdata` and `.DS_Store`).

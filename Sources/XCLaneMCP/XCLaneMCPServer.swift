@@ -541,6 +541,8 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             }
         }
 
+        let affectedBase = arguments["affectedBase"]?.stringValue
+        let affected = (arguments["affected"]?.boolValue ?? false) || (affectedBase?.isEmpty == false)
         let request = XcodeBuildRunRequest(
             args: args,
             cwd: cwd,
@@ -552,8 +554,8 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             enableIndexStore: arguments["indexStore"]?.boolValue,
             noSharedSDKCaches: arguments["noSharedSDKCaches"]?.boolValue ?? false,
             fastAgent: arguments["fastAgent"]?.boolValue,
-            affected: arguments["affected"]?.boolValue ?? false,
-            affectedBase: arguments["affectedBase"]?.stringValue,
+            affected: affected,
+            affectedBase: affectedBase,
             simSlot: arguments["simSlot"]?.boolValue,
             simDevice: arguments["simDevice"]?.stringValue,
             simOS: arguments["simOS"]?.stringValue,
@@ -691,6 +693,7 @@ public final class XCLaneMCPServer: @unchecked Sendable {
                 noCache: arguments["noCache"]?.boolValue ?? false,
                 forceCache: arguments["cache"]?.boolValue ?? false,
                 enableIndexStore: arguments["indexStore"]?.boolValue,
+                noSharedSDKCaches: arguments["noSharedSDKCaches"]?.boolValue ?? false,
                 fastAgent: arguments["fastAgent"]?.boolValue,
                 stallTimeoutSeconds: arguments["stallTimeoutSeconds"]?.intValue,
                 explicitArgs: explicitArgs,
@@ -1064,6 +1067,7 @@ public final class XCLaneMCPServer: @unchecked Sendable {
                     "cache": prop("boolean", "Enable shared LLVM compilation cache (CAS) (action=warm)"),
                     "noCache": prop("boolean", "Force-disable compilation cache (action=warm)"),
                     "indexStore": prop("boolean", "Keep compiler index store enabled when warming (action=warm)"),
+                    "noSharedSDKCaches": prop("boolean", "Disable shared Apple SDK module and stat caches when warming (action=warm)"),
                     "fastAgent": prop("boolean", "Enable fast-agent build settings when warming (action=warm)"),
                     "project": prop("string", "Optional .xcodeproj path when overriding replay args (action=warm)"),
                     "workspace": prop("string", "Optional .xcworkspace path when overriding replay args (action=warm)"),

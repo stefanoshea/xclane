@@ -117,6 +117,7 @@ public struct SlotsWarmOptions: Sendable, Equatable {
     public var noCache: Bool
     public var forceCache: Bool
     public var enableIndexStore: Bool?
+    public var noSharedSDKCaches: Bool
     public var fastAgent: Bool?
     public var waitSeconds: Int?
     public var noYield: Bool
@@ -137,6 +138,7 @@ public struct SlotsWarmOptions: Sendable, Equatable {
         noCache: Bool = false,
         forceCache: Bool = false,
         enableIndexStore: Bool? = nil,
+        noSharedSDKCaches: Bool = false,
         fastAgent: Bool? = nil,
         waitSeconds: Int? = nil,
         noYield: Bool = false,
@@ -156,6 +158,7 @@ public struct SlotsWarmOptions: Sendable, Equatable {
         self.noCache = noCache
         self.forceCache = forceCache
         self.enableIndexStore = enableIndexStore
+        self.noSharedSDKCaches = noSharedSDKCaches
         self.fastAgent = fastAgent
         self.waitSeconds = waitSeconds
         self.noYield = noYield
@@ -302,7 +305,7 @@ public enum CLIParser {
                     boolFlags: [
                         "--all", "--force", "--if-idle", "--low-priority", "--normal-priority",
                         "--background", "--cache", "--no-cache",
-                        "--index-store", "--no-index-store", "--fast-agent", "--no-fast-agent",
+                        "--index-store", "--no-index-store", "--no-shared-sdk-caches", "--fast-agent", "--no-fast-agent",
                         "--no-wait", "--no-yield", "--json", "--quiet",
                     ]
                 ) {
@@ -591,6 +594,8 @@ public enum CLIParser {
                     opts.enableIndexStore = true
                 case "--no-index-store":
                     opts.enableIndexStore = false
+                case "--no-shared-sdk-caches":
+                    opts.noSharedSDKCaches = true
                 case "--fast-agent":
                     opts.fastAgent = true
                 case "--no-fast-agent":
@@ -720,6 +725,12 @@ public enum CLIParser {
                     }
                 }
                 i += 1
+            }
+            if all && udid != nil {
+                throw XCLaneError(
+                    .usageError,
+                    "Specify either a simulator UDID or `--all`, not both."
+                )
             }
             if !all && (udid == nil || udid?.isEmpty == true) {
                 throw XCLaneError(
@@ -1023,7 +1034,7 @@ public enum CLIParser {
                 --normal-priority     Run warming without utility QoS throttling
                 --background          Detach warming into a background process and return PID
                 --cache / --no-cache  Override shared CAS compilation cache
-                --index-store / --no-index-store
+                --index-store / --no-index-store / --no-shared-sdk-caches
                 --fast-agent / --no-fast-agent
                 --wait <secs> / --no-wait / --no-yield / --stall-timeout <secs>
                 --json / --quiet

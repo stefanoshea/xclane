@@ -177,8 +177,8 @@ struct V05FeaturesTests {
         #expect(!respectedOut.contains("ARCHS=arm64"))
         #expect(!respectedOut.contains("ONLY_ACTIVE_ARCH=YES"))
 
-        // Release/maintenance actions must be left completely untouched
-        for action in ["archive", "install", "exportArchive", "clean", "analyze"] {
+        // Release/maintenance/query actions must be left completely untouched
+        for action in ["archive", "install", "exportArchive", "clean", "analyze", "-list", "-showBuildSettings"] {
             let untouched = SharedCacheManager.injectOptimizationArgs(
                 into: ["-scheme", "App", action],
                 root: root.path,
@@ -332,9 +332,11 @@ struct V05FeaturesTests {
         #expect(pbxImpact.requiresFullTestFallback)
         let newSwiftImpact = graph.affectedTargets(forChangedPaths: ["Core/BrandNewFile.swift"])
         #expect(newSwiftImpact.requiresFullTestFallback)
+        let entitlementsImpact = graph.affectedTargets(forChangedPaths: ["App/App.entitlements"])
+        #expect(entitlementsImpact.requiresFullTestFallback)
     }
 
-    @Test("GitClient.changedPaths captures dirty changes and baseRef diffs")
+    @Test("GitClient.changedPaths captures dirty changes, baseRef diffs, initial commit nil fallback, and blocks flag injection")
     func gitClientChangedPaths() throws {
         let repo = try makeTempDir("git-changed")
         defer { try? FileManager.default.removeItem(at: repo) }
@@ -347,17 +349,34 @@ struct V05FeaturesTests {
         _ = try ProcessRunner.runSync(executable: "git", arguments: ["add", "."], cwd: repo.path)
         _ = try ProcessRunner.runSync(executable: "git", arguments: ["commit", "-m", "initial"], cwd: repo.path)
 
+        // Single-commit repo without baseRef or dirty files returns nil (full-test fallback)
+        #expect(try GitClient.changedPaths(in: repo.path, baseRef: nil, currentDirty: []) == nil)
+
         let baseHead = try GitClient.headCommit(in: repo.path)
         try Data("a2\n".utf8).write(to: repo.appendingPathComponent("A.swift"))
         _ = try ProcessRunner.runSync(executable: "git", arguments: ["add", "A.swift"], cwd: repo.path)
         _ = try ProcessRunner.runSync(executable: "git", arguments: ["commit", "-m", "edit A"], cwd: repo.path)
 
-        let paths = GitClient.changedPaths(
+        let paths = try GitClient.changedPaths(
             in: repo.path,
             baseRef: baseHead,
             currentDirty: ["C.swift"]
         )
         #expect(paths == Set(["A.swift", "C.swift"]))
+
+        // Reject option-like refs and fail loudly on nonexistent baseRef instead of silently returning []
+        do {
+            _ = try GitClient.changedPaths(in: repo.path, baseRef: "--output=/tmp/pwn", currentDirty: [])
+            Issue.record("Expected flag-like baseRef rejection")
+        } catch {
+            #expect(error.code == .usageError)
+        }
+        do {
+            _ = try GitClient.changedPaths(in: repo.path, baseRef: "nonexistent-ref-xyz", currentDirty: [])
+            Issue.record("Expected error for invalid baseRef")
+        } catch {
+            #expect(error.code == .syncFailed)
+        }
     }
 
     @Test("DiagnosticParser extracts suite durations, TestTimingsStore applies EMA, and TestSharder balances by duration")
@@ -423,16 +442,19 @@ struct V05FeaturesTests {
         """
         var errMsg: UnsafeMutablePointer<CChar>?
         let execRC = sqlite3_exec(db, schemaSQL, nil, nil, &errMsg)
+        if let errMsg { sqlite3_free(errMsg) }
         sqlite3_close(db)
         #expect(execRC == SQLITE_OK)
 
-        // Create two .xcbuilddata dirs (old + active referenced in build-state.plist)
+        // Create two .xcbuilddata dirs; make active older on disk so build-state.plist must be what protects it
         let oldXCBD = xcbd.appendingPathComponent("old-hash.xcbuilddata")
         let activeXCBD = xcbd.appendingPathComponent("active-hash.xcbuilddata")
-        try FileManager.default.createDirectory(at: oldXCBD, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: activeXCBD, withIntermediateDirectories: true)
-        try Data(repeating: 0xAA, count: 8192).write(to: oldXCBD.appendingPathComponent("manifest.bin"))
+        try FileManager.default.createDirectory(at: oldXCBD, withIntermediateDirectories: true)
         try Data(repeating: 0xBB, count: 4096).write(to: activeXCBD.appendingPathComponent("manifest.bin"))
+        try Data(repeating: 0xAA, count: 8192).write(to: oldXCBD.appendingPathComponent("manifest.bin"))
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_000_000)], ofItemAtPath: activeXCBD.path)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 2_000_000)], ofItemAtPath: oldXCBD.path)
         let plistData = try PropertyListSerialization.data(
             fromPropertyList: ["lastBuildDescriptionID": "active-hash"],
             format: .xml,

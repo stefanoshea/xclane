@@ -148,6 +148,7 @@ public struct SlotWarmRequest: Sendable {
     public let noCache: Bool
     public let forceCache: Bool
     public let enableIndexStore: Bool?
+    public let noSharedSDKCaches: Bool
     public let fastAgent: Bool?
     public let stallTimeoutSeconds: Int?
     public let explicitArgs: [String]
@@ -166,6 +167,7 @@ public struct SlotWarmRequest: Sendable {
         noCache: Bool = false,
         forceCache: Bool = false,
         enableIndexStore: Bool? = nil,
+        noSharedSDKCaches: Bool = false,
         fastAgent: Bool? = nil,
         stallTimeoutSeconds: Int? = nil,
         explicitArgs: [String] = [],
@@ -183,6 +185,7 @@ public struct SlotWarmRequest: Sendable {
         self.noCache = noCache
         self.forceCache = forceCache
         self.enableIndexStore = enableIndexStore
+        self.noSharedSDKCaches = noSharedSDKCaches
         self.fastAgent = fastAgent
         self.stallTimeoutSeconds = stallTimeoutSeconds
         self.explicitArgs = explicitArgs
@@ -634,58 +637,61 @@ public struct SlotCoordinator: Sendable {
         var resolvedAffectedTargets: [String]? = nil
         let callerSpecifiedOnlyTesting = finalArgs.contains(where: { $0 == "-only-testing" || $0.hasPrefix("-only-testing:") })
         if request.affected && rewritten.isTestAction && !callerSpecifiedOnlyTesting {
-            let changed = GitClient.changedPaths(
+            if let changed = try GitClient.changedPaths(
                 in: repo.worktree,
                 baseRef: request.affectedBase,
                 currentDirty: currentDirty
-            )
-            if let graph = loadPIFGraphForRepo(repo: repo, primarySlot: slotPaths, currentHead: head) {
-                let impact = graph.affectedTargets(forChangedPaths: changed)
-                if !impact.requiresFullTestFallback {
-                    resolvedAffectedTargets = impact.affectedTestTargets
-                    if impact.affectedTestTargets.isEmpty {
+            ) {
+                if let graph = loadPIFGraphForRepo(repo: repo, primarySlot: slotPaths, currentHead: head) {
+                    let impact = graph.affectedTargets(forChangedPaths: changed)
+                    if !impact.requiresFullTestFallback {
+                        resolvedAffectedTargets = impact.affectedTestTargets
+                        if impact.affectedTestTargets.isEmpty {
+                            onStatus?(
+                                "Slot \(slotPaths.n): --affected found 0 impacted test target(s) across \(changed.count) changed file(s); skipping test execution"
+                            )
+                            let endTime = Date()
+                            let emptyTimings = BuildTimings(
+                                setupSeconds: setupEnd.timeIntervalSince(startTime),
+                                acquireSeconds: acquireEnd.timeIntervalSince(setupEnd),
+                                checkoutSeconds: checkoutElapsed,
+                                syncSeconds: syncElapsed,
+                                prepareSeconds: prepareEnd.timeIntervalSince(acquireEnd) - checkoutElapsed - syncElapsed,
+                                bootstrapSeconds: endTime.timeIntervalSince(prepareEnd),
+                                commandSeconds: 0,
+                                writeBackSeconds: 0,
+                                finalizeSeconds: 0,
+                                handoutSeconds: 0
+                            )
+                            return BuildSummary(
+                                ok: true,
+                                exitCode: 0,
+                                slot: slotPaths.n,
+                                durationSeconds: endTime.timeIntervalSince(startTime),
+                                syncedFiles: syncResult.copied,
+                                compiledSwiftFiles: 0,
+                                warningsComplete: true,
+                                timings: emptyTimings,
+                                tests: TestSummary(passed: 0, failed: 0, skipped: 0, failures: []),
+                                affectedTargets: []
+                            )
+                        }
+                        for target in impact.affectedTestTargets {
+                            finalArgs.append("-only-testing:\(target)")
+                        }
                         onStatus?(
-                            "Slot \(slotPaths.n): --affected found 0 impacted test target(s) across \(changed.count) changed file(s); skipping test execution"
+                            "Slot \(slotPaths.n): --affected running \(impact.affectedTestTargets.count) impacted test target(s): \(impact.affectedTestTargets.joined(separator: ", "))"
                         )
-                        let endTime = Date()
-                        let emptyTimings = BuildTimings(
-                            setupSeconds: setupEnd.timeIntervalSince(startTime),
-                            acquireSeconds: acquireEnd.timeIntervalSince(setupEnd),
-                            checkoutSeconds: checkoutElapsed,
-                            syncSeconds: syncElapsed,
-                            prepareSeconds: prepareEnd.timeIntervalSince(acquireEnd) - checkoutElapsed - syncElapsed,
-                            bootstrapSeconds: endTime.timeIntervalSince(prepareEnd),
-                            commandSeconds: 0,
-                            writeBackSeconds: 0,
-                            finalizeSeconds: 0,
-                            handoutSeconds: 0
-                        )
-                        return BuildSummary(
-                            ok: true,
-                            exitCode: 0,
-                            slot: slotPaths.n,
-                            durationSeconds: endTime.timeIntervalSince(startTime),
-                            syncedFiles: syncResult.copied,
-                            compiledSwiftFiles: 0,
-                            warningsComplete: true,
-                            timings: emptyTimings,
-                            tests: TestSummary(passed: 0, failed: 0, skipped: 0, failures: []),
-                            affectedTargets: []
+                    } else {
+                        onStatus?(
+                            "Slot \(slotPaths.n): --affected falling back to full tests (\(impact.fallbackReason ?? "graph unavailable"))"
                         )
                     }
-                    for target in impact.affectedTestTargets {
-                        finalArgs.append("-only-testing:\(target)")
-                    }
-                    onStatus?(
-                        "Slot \(slotPaths.n): --affected running \(impact.affectedTestTargets.count) impacted test target(s): \(impact.affectedTestTargets.joined(separator: ", "))"
-                    )
                 } else {
-                    onStatus?(
-                        "Slot \(slotPaths.n): --affected falling back to full tests (\(impact.fallbackReason ?? "graph unavailable"))"
-                    )
+                    onStatus?("Slot \(slotPaths.n): --affected found no PIFCache yet; running full test suite")
                 }
             } else {
-                onStatus?("Slot \(slotPaths.n): --affected found no PIFCache yet; running full test suite")
+                onStatus?("Slot \(slotPaths.n): --affected falling back to full tests (no previous commit for HEAD~1)")
             }
         }
 
@@ -1486,6 +1492,7 @@ public struct SlotCoordinator: Sendable {
             root: root,
             config: config,
             enableIndexStore: request.enableIndexStore,
+            disableSharedSDKCaches: request.noSharedSDKCaches,
             fastAgent: request.fastAgent,
             createDirectories: false
         )
@@ -1564,6 +1571,7 @@ public struct SlotCoordinator: Sendable {
                         noCache: request.noCache,
                         forceCache: request.forceCache,
                         enableIndexStore: request.enableIndexStore,
+                        noSharedSDKCaches: request.noSharedSDKCaches,
                         fastAgent: request.fastAgent,
                         simSlot: false,
                         lowPriority: request.lowPriority,

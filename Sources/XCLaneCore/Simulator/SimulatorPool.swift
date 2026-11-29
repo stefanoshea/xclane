@@ -405,7 +405,10 @@ public struct SimulatorPool: Sendable {
         lockDeadlineMs: Int64,
         nowEpochMs: @Sendable () -> Int64
     ) async throws(XCLaneError) -> SimulatorLease? {
-        try await withRegistryLockAsync(deadlineMs: lockDeadlineMs, nowEpochMs: nowEpochMs) { () throws(XCLaneError) -> SimulatorLease? in
+        let acquired: (lease: SimulatorLease, pendingSlim: (udid: String, name: String)?)? = try await withRegistryLockAsync(
+            deadlineMs: lockDeadlineMs,
+            nowEpochMs: nowEpochMs
+        ) { () throws(XCLaneError) -> (SimulatorLease, (String, String)?)? in
             let liveDevices = try simctl.listDevices()
             let stateByUDID = Dictionary(
                 liveDevices.map { ($0.udid, $0.state) },
@@ -447,12 +450,15 @@ public struct SimulatorPool: Sendable {
                         registry.simulators[idx].lastUsedEpochMs = nowMs
                     }
                     saveRegistry(registry)
-                    return SimulatorLease(
-                        udid: entry.udid,
-                        name: entry.name,
-                        runtimeIdentifier: entry.runtimeIdentifier,
-                        isBooted: isBooted(entry.udid),
-                        lock: held
+                    return (
+                        SimulatorLease(
+                            udid: entry.udid,
+                            name: entry.name,
+                            runtimeIdentifier: entry.runtimeIdentifier,
+                            isBooted: isBooted(entry.udid),
+                            lock: held
+                        ),
+                        nil
                     )
                 }
             }
@@ -490,18 +496,30 @@ public struct SimulatorPool: Sendable {
                 registry.simulators.append(newEntry)
                 saveRegistry(registry)
 
-                return SimulatorLease(
+                let lease = SimulatorLease(
                     udid: newUDID,
                     name: cloneName,
                     runtimeIdentifier: baseline.runtimeIdentifier,
                     isBooted: false,
                     lock: held
                 )
+                return (lease, config.slimClones ? (newUDID, cloneName) : nil)
             }
 
             saveRegistry(registry)
             return nil
         }
+
+        if let slimTarget = acquired?.pendingSlim {
+            let client = simctl
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    _ = try? SimulatorSlimmer.slim(udid: slimTarget.udid, name: slimTarget.name, simctl: client)
+                    cont.resume()
+                }
+            }
+        }
+        return acquired?.lease
     }
 
     private func provisionManagedSimulator(
@@ -536,9 +554,6 @@ public struct SimulatorPool: Sendable {
             newUDID = try simctl.clone(udid: baseline.udid, newName: name)
         }
 
-        if config.slimClones {
-            _ = try? SimulatorSlimmer.slim(udid: newUDID, name: name, simctl: simctl)
-        }
         return newUDID
     }
 

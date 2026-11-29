@@ -90,6 +90,7 @@ public struct PIFGraph: Sendable {
         var fileGUIDToRelPath: [String: String] = [:]
         var rawTargets: [(guid: String, dict: [String: Any])] = []
         var projectFilesCache: [String]? = nil
+        var targetFilesCache: [String]? = nil
 
         for projRef in projectRefs {
             guard let projFileURL = resolvePIFFile(ref: projRef, in: projDir, cachedListing: &projectFilesCache, fm: fm),
@@ -113,8 +114,8 @@ public struct PIFGraph: Sendable {
             }
 
             for targetRef in (pObj["targets"] as? [String]) ?? [] {
-                let tfURL = targetDir.appendingPathComponent("\(targetRef)-json")
-                guard let tdata = try? Data(contentsOf: tfURL),
+                guard let tfURL = resolvePIFFile(ref: targetRef, in: targetDir, cachedListing: &targetFilesCache, fm: fm),
+                      let tdata = try? Data(contentsOf: tfURL),
                       let tObj = try? JSONSerialization.jsonObject(with: tdata) as? [String: Any],
                       let guid = tObj["guid"] as? String
                 else {
@@ -262,7 +263,7 @@ public struct PIFGraph: Sendable {
             return true
         }
         let ext = URL(fileURLWithPath: relPath).pathExtension.lowercased()
-        return ext == "xcconfig" || ext == "xctestplan" || ext == "xcscheme"
+        return ext == "xcconfig" || ext == "xctestplan" || ext == "xcscheme" || ext == "entitlements"
     }
 
     private static func resolvePIFFile(

@@ -100,7 +100,6 @@ xclane xcodebuild -workspace App.xcworkspace -scheme App -destination 'generic/p
 # Run tests on an automatically cloned & locked simulator
 xclane xcodebuild -workspace App.xcworkspace -scheme App -testPlan UnitSmoke -destination 'platform=iOS Simulator,name=iPhone 18 Pro' test
 
-# Build once (build-for-testing) and fan tests across 3 isolated simulator clones in parallel
 # Run fast agent verification (skips dSYMs/debug dylibs/validation)
 xclane xcodebuild --fast-agent -workspace App.xcworkspace -scheme App -destination 'generic/platform=iOS Simulator' build
 

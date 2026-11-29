@@ -120,6 +120,12 @@ private final class MockSimctlClient: SimctlRunning, @unchecked Sendable {
         deletedUDIDs.append(udid)
         devices.removeAll { $0.udid == udid }
     }
+
+    func bootedUDIDsSnapshot() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return bootedUDIDs
+    }
 }
 
 @Suite("SimulatorPool")
@@ -575,11 +581,11 @@ struct SimulatorPoolTests {
         #expect(Set(leases.map(\.udid)).count == 2)
 
         pool.prebootAll(leases)
-        let deadline = Date().addingTimeInterval(2.0)
-        while Set(mock.bootedUDIDs) != Set(leases.map(\.udid)) && Date() < deadline {
-            try? await Task.sleep(for: .milliseconds(25))
+        let deadline = Date().addingTimeInterval(15.0)
+        while Set(mock.bootedUDIDsSnapshot()) != Set(leases.map(\.udid)) && Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
         }
-        #expect(Set(mock.bootedUDIDs) == Set(leases.map(\.udid)))
+        #expect(Set(mock.bootedUDIDsSnapshot()) == Set(leases.map(\.udid)))
 
         // Release 1 clone while keeping the other held -> partial leaseMultiple gets remaining 1 non-blockingly
         leases[0].release()

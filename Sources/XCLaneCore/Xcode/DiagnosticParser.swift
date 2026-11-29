@@ -581,6 +581,7 @@ public enum DiagnosticParser {
         if value.hasPrefix("/") || value.hasPrefix("~/") || value.hasPrefix("./") || value.hasPrefix("../") {
             return true
         }
+        guard !value.contains(" ") else { return false }
         let ext = URL(fileURLWithPath: value).pathExtension.lowercased()
         return diagnosticPathExtensions.contains(ext)
     }

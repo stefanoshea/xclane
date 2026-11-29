@@ -195,20 +195,6 @@ public enum SharedCacheManager {
         return result
     }
 
-    private static let nonOptimizedActions: Set<String> = [
-        "archive",
-        "install",
-        "exportArchive",
-        "clean",
-        "analyze",
-    ]
-
-    private static let queryOnlyFlags: Set<String> = [
-        "-list",
-        "-showBuildSettings",
-        "-showDestinations",
-    ]
-
     private static func sharedSDKCacheSpecs(root: String) -> [(key: String, path: String)] {
         let sharedRoot = URL(fileURLWithPath: XCLaneLayout.sharedSDKCachesDir(root: root))
         return [
@@ -228,11 +214,7 @@ public enum SharedCacheManager {
         willAutoLeaseSimulator: Bool = false,
         createDirectories: Bool = true
     ) -> [String] {
-        if XcodeBuildArgs.needsNoProject(args) || args.contains(where: { queryOnlyFlags.contains($0) }) {
-            return args
-        }
-        let actions = XcodeBuildArgs.extractActions(from: args)
-        if actions.contains(where: { nonOptimizedActions.contains($0) }) {
+        if XcodeBuildArgs.isQueryOrNonBuildInvocation(args) {
             return args
         }
 
@@ -298,8 +280,11 @@ public enum SharedCacheManager {
         var i = 0
         while i < args.count {
             if args[i] == "-destination", i + 1 < args.count {
-                let dest = args[i + 1]
-                if dest.localizedCaseInsensitiveContains("Simulator") {
+                if args[i + 1].localizedCaseInsensitiveContains("Simulator") {
+                    return true
+                }
+            } else if args[i] == "-sdk", i + 1 < args.count {
+                if args[i + 1].localizedCaseInsensitiveContains("simulator") {
                     return true
                 }
             }

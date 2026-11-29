@@ -39,6 +39,9 @@ jobs:
       - name: Verify embedded plugin assets are in sync
         run: python3 scripts/sync-embedded-plugin.py --check
 
+      - name: Run PII, secret & metadata security audit
+        run: python3 scripts/security-audit.py
+
       - name: Run Swift unit & integration tests
         run: swift test --no-parallel
 

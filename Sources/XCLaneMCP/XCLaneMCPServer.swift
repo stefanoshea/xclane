@@ -426,7 +426,10 @@ public final class XCLaneMCPServer: @unchecked Sendable {
                     return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
                 }
 
-                let syncTimeout = max(0, arguments["syncTimeoutSeconds"]?.intValue ?? defaultSyncTimeoutSeconds)
+                let syncTimeout = min(
+                    max(0, arguments["syncTimeoutSeconds"]?.intValue ?? defaultSyncTimeoutSeconds),
+                    86_400
+                )
                 if explicitBackground == nil && syncTimeout > 0 {
                     return await runWithAutoBackground(
                         name: name,
@@ -444,49 +447,15 @@ public final class XCLaneMCPServer: @unchecked Sendable {
                 self?.writeStderrLine("[xclane] \(msg)")
                 statusObserver?(msg)
                 if let progressToken {
-                    let step = tracker.next()
-                    let notif = JSONRPCNotification(
-                        method: "notifications/progress",
-                        params: .object([
-                            "progressToken": progressToken,
-                            "progress": .int(step),
-                            "message": .string(msg),
-                        ])
-                    )
-                    self?.emitNotification(MCPProtocol.encodeNotification(notif))
+                    self?.emitProgressNotification(progressToken: progressToken, tracker: tracker, message: msg)
                 }
             }
 
-            let startedAt = ContinuousClock.now
-            let shouldHeartbeat = progressToken != nil
-                && (name == "xclane_build" || name == "xclane_test" || name == "xclane_run")
-            let heartbeatTask: Task<Void, Never>?
-            if shouldHeartbeat, let progressToken {
-                let interval = progressHeartbeatInterval
-                heartbeatTask = Task.detached { [weak self] in
-                    while !Task.isCancelled {
-                        try? await Task.sleep(for: interval)
-                        if Task.isCancelled { break }
-                        if let sinceLast = tracker.timeSinceLastEmission(), sinceLast < interval {
-                            continue
-                        }
-                        let elapsed = ContinuousClock.now - startedAt
-                        let elapsedSec = Int(elapsed.components.seconds)
-                        let step = tracker.next()
-                        let notif = JSONRPCNotification(
-                            method: "notifications/progress",
-                            params: .object([
-                                "progressToken": progressToken,
-                                "progress": .int(step),
-                                "message": .string("Still running \(name) (\(elapsedSec)s)..."),
-                            ])
-                        )
-                        self?.emitNotification(MCPProtocol.encodeNotification(notif))
-                    }
-                }
-            } else {
-                heartbeatTask = nil
-            }
+            let heartbeatTask = startHeartbeatTask(
+                toolName: name,
+                progressToken: progressToken,
+                tracker: tracker
+            )
             defer { heartbeatTask?.cancel() }
 
             switch name {
@@ -847,43 +816,48 @@ public final class XCLaneMCPServer: @unchecked Sendable {
                 .resolvingSymlinksInPath()
                 .standardizedFileURL
                 .path
-            let canonicalLogPath = URL(fileURLWithPath: rawLogPath)
+            let canonicalLogURL = URL(fileURLWithPath: rawLogPath)
                 .resolvingSymlinksInPath()
                 .standardizedFileURL
-                .path
-            let rootPrefix = canonicalRoot == "/" ? "/" : canonicalRoot + "/"
-            guard canonicalLogPath.hasPrefix(rootPrefix) else {
+            let canonicalLogPath = canonicalLogURL.path
+            guard canonicalRoot != "/",
+                  canonicalLogPath.hasPrefix(canonicalRoot + "/")
+            else {
                 throw XCLaneError(.usageError, "Job log path is outside xclane root")
             }
-            let data: Data
-            do {
-                data = try Data(contentsOf: URL(fileURLWithPath: canonicalLogPath))
-            } catch {
-                throw XCLaneError(.usageError, "Could not read log file at \(canonicalLogPath): \(error.localizedDescription)")
+            let relativeComponents = canonicalLogPath
+                .dropFirst(canonicalRoot.count + 1)
+                .split(separator: "/")
+            guard relativeComponents.count == 3,
+                  relativeComponents[1] == "logs",
+                  relativeComponents[2].hasSuffix(".log")
+            else {
+                throw XCLaneError(.usageError, "Job log path must point to a log file under xclane repo logs/")
             }
-            let content = String(decoding: data, as: UTF8.self)
-            var lines = content.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
-            if lines.last?.isEmpty == true {
-                lines.removeLast()
+            let resourceValues = try? URL(fileURLWithPath: canonicalLogPath)
+                .resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard resourceValues?.isSymbolicLink != true,
+                  resourceValues?.isRegularFile == true
+            else {
+                throw XCLaneError(.usageError, "Job log path must be a regular file at \(canonicalLogPath)")
             }
-            let totalLines = lines.count
-            if let grep = arguments["grep"]?.stringValue, !grep.isEmpty {
-                lines = lines.filter { $0.localizedCaseInsensitiveContains(grep) }
-            }
+            let grep = arguments["grep"]?.stringValue
             let tailLimit = min(max(arguments["tailLines"]?.intValue ?? 80, 1), 500)
-            if lines.count > tailLimit {
-                lines = Array(lines.suffix(tailLimit))
-            }
+            let streamed = try Self.readTailLines(
+                atPath: canonicalLogPath,
+                grep: grep,
+                tailLimit: tailLimit
+            )
             let result = JobLogResult(
                 jobId: jobId,
                 logPath: canonicalLogPath,
-                totalLines: totalLines,
-                returnedLines: lines.count,
-                lines: lines
+                totalLines: streamed.totalLines,
+                returnedLines: streamed.lines.count,
+                lines: streamed.lines
             )
             let envelope = SuccessEnvelope(
                 data: result,
-                summary: "Job \(jobId) log: \(lines.count) line(s) returned (of \(totalLines))"
+                summary: "Job \(jobId) log: \(streamed.lines.count) line(s) returned (of \(streamed.totalLines))"
             )
             return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
         case "wait":
@@ -925,6 +899,57 @@ public final class XCLaneMCPServer: @unchecked Sendable {
         }
     }
 
+    private enum JobWaitStatus {
+        case running
+        case completed(JSONValue)
+        case cancelled
+    }
+
+    private func emitProgressNotification(
+        progressToken: JSONValue,
+        tracker: ProgressTracker,
+        message: String
+    ) {
+        let step = tracker.next()
+        let notif = JSONRPCNotification(
+            method: "notifications/progress",
+            params: .object([
+                "progressToken": progressToken,
+                "progress": .int(step),
+                "message": .string(message),
+            ])
+        )
+        emitNotification(MCPProtocol.encodeNotification(notif))
+    }
+
+    private func startHeartbeatTask(
+        toolName: String,
+        progressToken: JSONValue?,
+        tracker: ProgressTracker,
+        attachState: ForegroundAttachState? = nil
+    ) -> Task<Void, Never>? {
+        let shouldHeartbeat = progressToken != nil
+            && (toolName == "xclane_build" || toolName == "xclane_test" || toolName == "xclane_run")
+        guard shouldHeartbeat, let progressToken else { return nil }
+        let startedAt = ContinuousClock.now
+        let interval = progressHeartbeatInterval
+        return Task.detached { [weak self] in
+            while !Task.isCancelled && !(attachState?.isDetached() ?? false) {
+                try? await Task.sleep(for: interval)
+                if Task.isCancelled || (attachState?.isDetached() ?? false) { break }
+                if let sinceLast = tracker.timeSinceLastEmission(), sinceLast < interval {
+                    continue
+                }
+                let elapsedSec = Int((ContinuousClock.now - startedAt).components.seconds)
+                self?.emitProgressNotification(
+                    progressToken: progressToken,
+                    tracker: tracker,
+                    message: "Still running \(toolName) (\(elapsedSec)s)..."
+                )
+            }
+        }
+    }
+
     private func runWithAutoBackground(
         name: String,
         cwd: String,
@@ -934,34 +959,15 @@ public final class XCLaneMCPServer: @unchecked Sendable {
     ) async -> JSONValue {
         let attachState = ForegroundAttachState()
         let tracker = ProgressTracker()
-        let startedAt = ContinuousClock.now
-        let shouldHeartbeat = progressToken != nil
-            && (name == "xclane_build" || name == "xclane_test" || name == "xclane_run")
-        let heartbeatTask: Task<Void, Never>?
-        if shouldHeartbeat, let progressToken {
-            let interval = progressHeartbeatInterval
-            heartbeatTask = Task.detached { [weak self] in
-                while !Task.isCancelled && !attachState.isDetached() {
-                    try? await Task.sleep(for: interval)
-                    if Task.isCancelled || attachState.isDetached() { break }
-                    if let sinceLast = tracker.timeSinceLastEmission(), sinceLast < interval {
-                        continue
-                    }
-                    let elapsedSec = Int((ContinuousClock.now - startedAt).components.seconds)
-                    let step = tracker.next()
-                    let notif = JSONRPCNotification(
-                        method: "notifications/progress",
-                        params: .object([
-                            "progressToken": progressToken,
-                            "progress": .int(step),
-                            "message": .string("Still running \(name) (\(elapsedSec)s)..."),
-                        ])
-                    )
-                    self?.emitNotification(MCPProtocol.encodeNotification(notif))
-                }
-            }
-        } else {
-            heartbeatTask = nil
+        let heartbeatTask = startHeartbeatTask(
+            toolName: name,
+            progressToken: progressToken,
+            tracker: tracker,
+            attachState: attachState
+        )
+        defer {
+            attachState.detach()
+            heartbeatTask?.cancel()
         }
 
         let snapshot = startBackgroundJob(
@@ -970,56 +976,41 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             arguments: arguments,
             statusForwarder: { [weak self] msg in
                 guard !attachState.isDetached(), let progressToken else { return }
-                let step = tracker.next()
-                let notif = JSONRPCNotification(
-                    method: "notifications/progress",
-                    params: .object([
-                        "progressToken": progressToken,
-                        "progress": .int(step),
-                        "message": .string(msg),
-                    ])
-                )
-                self?.emitNotification(MCPProtocol.encodeNotification(notif))
+                self?.emitProgressNotification(progressToken: progressToken, tracker: tracker, message: msg)
             }
         )
 
-        let deadline = ContinuousClock.now + .seconds(syncTimeoutSeconds)
-        while ContinuousClock.now < deadline {
+        let clampedTimeout = min(max(1, syncTimeoutSeconds), 86_400)
+        let deadline = ContinuousClock.now + .seconds(clampedTimeout)
+        while true {
             if Task.isCancelled {
-                attachState.detach()
-                heartbeatTask?.cancel()
                 _ = cancelJob(jobId: snapshot.jobId)
                 return MCPProtocol.toolResult(
                     text: XCLaneError(.internalError, "Tool call cancelled").jsonEnvelope(),
                     isError: true
                 )
             }
-            if let completed = getCompletedJobResult(jobId: snapshot.jobId) {
-                attachState.detach()
-                heartbeatTask?.cancel()
-                return completed
+            switch getJobWaitStatus(jobId: snapshot.jobId) {
+            case .completed(let result):
+                return result
+            case .cancelled:
+                return MCPProtocol.toolResult(
+                    text: XCLaneError(.internalError, "Background job \(snapshot.jobId) was cancelled").jsonEnvelope(),
+                    isError: true
+                )
+            case .running:
+                break
+            }
+            if ContinuousClock.now >= deadline {
+                break
             }
             try? await Task.sleep(for: .milliseconds(100))
-        }
-
-        attachState.detach()
-        heartbeatTask?.cancel()
-
-        if Task.isCancelled {
-            _ = cancelJob(jobId: snapshot.jobId)
-            return MCPProtocol.toolResult(
-                text: XCLaneError(.internalError, "Tool call cancelled").jsonEnvelope(),
-                isError: true
-            )
-        }
-        if let completed = getCompletedJobResult(jobId: snapshot.jobId) {
-            return completed
         }
 
         let current = getJobSnapshot(jobId: snapshot.jobId) ?? snapshot
         let envelope = SuccessEnvelope(
             data: current,
-            summary: "Still running after \(syncTimeoutSeconds)s — moved to background job \(snapshot.jobId); poll with xclane_job(action: \"wait\", jobId: \"\(snapshot.jobId)\")"
+            summary: "Still running after \(clampedTimeout)s — moved to background job \(snapshot.jobId); poll with xclane_job(action: \"wait\", jobId: \"\(snapshot.jobId)\")"
         )
         return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
     }
@@ -1113,11 +1104,20 @@ public final class XCLaneMCPServer: @unchecked Sendable {
         jobsLock.unlock()
     }
 
-    private func getCompletedJobResult(jobId: String) -> JSONValue? {
+    private func getJobWaitStatus(jobId: String) -> JobWaitStatus {
         jobsLock.lock()
         defer { jobsLock.unlock() }
-        guard let rec = jobs[jobId], rec.state != "running" else { return nil }
-        return rec.rawResult
+        guard let rec = jobs[jobId] else { return .cancelled }
+        if rec.state == "running" {
+            return .running
+        }
+        if let result = rec.rawResult {
+            return .completed(result)
+        }
+        if rec.state == "cancelled" {
+            return .cancelled
+        }
+        return .running
     }
 
     private func getJobSnapshot(jobId: String) -> BackgroundJobSnapshot? {
@@ -1163,10 +1163,82 @@ public final class XCLaneMCPServer: @unchecked Sendable {
         }
     }
 
+    private static func readTailLines(
+        atPath path: String,
+        grep: String?,
+        tailLimit: Int
+    ) throws(XCLaneError) -> (totalLines: Int, lines: [String]) {
+        guard let handle = FileHandle(forReadingAtPath: path) else {
+            throw XCLaneError(.usageError, "Could not open log file at \(path)")
+        }
+        defer { try? handle.close() }
+
+        let activeGrep = (grep?.isEmpty == false) ? grep : nil
+        var totalLines = 0
+        var ring: [String] = []
+        ring.reserveCapacity(tailLimit + 1)
+        var pendingBytes = Data()
+        let newline: UInt8 = 0x0A
+        let carriageReturn: UInt8 = 0x0D
+
+        func processLineBytes(_ lineData: Data) {
+            totalLines += 1
+            var slice = lineData
+            if slice.last == carriageReturn {
+                slice = slice.dropLast()
+            }
+            let line = String(decoding: slice, as: UTF8.self)
+            if let activeGrep, !line.localizedCaseInsensitiveContains(activeGrep) {
+                return
+            }
+            ring.append(line)
+            if ring.count > tailLimit {
+                ring.removeFirst(ring.count - tailLimit)
+            }
+        }
+
+        while true {
+            let chunk: Data
+            do {
+                chunk = try handle.read(upToCount: 65_536) ?? Data()
+            } catch {
+                throw XCLaneError(.usageError, "Could not read log file at \(path): \(error.localizedDescription)")
+            }
+            if chunk.isEmpty {
+                break
+            }
+            pendingBytes.append(chunk)
+            var searchStart = pendingBytes.startIndex
+            while let nlIndex = pendingBytes[searchStart...].firstIndex(of: newline) {
+                processLineBytes(pendingBytes[searchStart..<nlIndex])
+                searchStart = pendingBytes.index(after: nlIndex)
+            }
+            if searchStart > pendingBytes.startIndex {
+                pendingBytes.removeSubrange(pendingBytes.startIndex..<searchStart)
+            }
+        }
+        if !pendingBytes.isEmpty {
+            processLineBytes(pendingBytes)
+        }
+        return (totalLines, ring)
+    }
+
     private static func extractLogPath(fromStatusMessage message: String) -> String? {
-        guard let start = message.range(of: "(log: ") else { return nil }
+        let matchedPrefix: String?
+        if message.contains(": running xcodebuild (log: ") {
+            matchedPrefix = ": running xcodebuild (log: "
+        } else if message.contains(": running command (log: ") {
+            matchedPrefix = ": running command (log: "
+        } else {
+            matchedPrefix = nil
+        }
+        guard let prefix = matchedPrefix,
+              let start = message.range(of: prefix)
+        else {
+            return nil
+        }
         let rest = message[start.upperBound...]
-        guard let end = rest.firstIndex(of: ")") else { return nil }
+        guard let end = rest.lastIndex(of: ")") else { return nil }
         let path = String(rest[..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
         return path.isEmpty ? nil : path
     }
@@ -1202,6 +1274,7 @@ public final class XCLaneMCPServer: @unchecked Sendable {
         }
         rec.task = nil
         jobs[jobId] = rec
+        pruneFinishedJobsLocked()
         let snapshot = makeJobSnapshot(rec, nowMs: nowMs)
         jobsLock.unlock()
         task?.cancel()

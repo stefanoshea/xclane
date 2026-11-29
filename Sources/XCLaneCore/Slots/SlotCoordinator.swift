@@ -406,6 +406,9 @@ public struct SlotCoordinator: Sendable {
                 onStderr: onStderr
             )
             let parsed = DiagnosticParser.parse(output: out.stdout + "\n" + out.stderr)
+            let failureTail: [String]? = (out.exitCode != 0 && parsed.errors.isEmpty && !parsed.tailLines.isEmpty)
+                ? parsed.tailLines
+                : nil
             return BuildSummary(
                 ok: out.exitCode == 0,
                 exitCode: out.exitCode,
@@ -415,7 +418,8 @@ public struct SlotCoordinator: Sendable {
                 compiledSwiftFiles: parsed.compiledSwiftFiles,
                 errors: parsed.errors,
                 warnings: parsed.warnings,
-                tests: parsed.tests
+                tests: parsed.tests,
+                failureTail: failureTail
             )
         }
 
@@ -433,48 +437,16 @@ public struct SlotCoordinator: Sendable {
             try ProductHandout.checkProductsDestination(resolved)
         }
 
-        var effectiveInputArgs = request.args
-        let hasExplicitDest = effectiveInputArgs.contains("-destination")
-        let hasExplicitSDK = effectiveInputArgs.contains("-sdk")
-        let rawActions = XcodeBuildArgs.extractActions(from: effectiveInputArgs)
-        let isTestLike = rawActions.contains("test") || rawActions.contains("test-without-building")
-        let queryOnlyFlags: Set<String> = ["-list", "-showBuildSettings", "-showDestinations"]
-        let nonBuildActions: Set<String> = ["archive", "install", "exportArchive", "clean", "analyze"]
-        let isQueryOrNonBuild = XcodeBuildArgs.needsNoProject(effectiveInputArgs)
-            || effectiveInputArgs.contains(where: { queryOnlyFlags.contains($0) })
-            || rawActions.contains(where: { nonBuildActions.contains($0) })
-
-        if !hasExplicitDest,
-           !hasExplicitSDK,
-           !isTestLike,
-           !isQueryOrNonBuild,
-           request.simSlot != false,
-           request.simDevice != nil || projectConfig.sim != nil
-        {
-            let devName = request.simDevice ?? projectConfig.sim?.deviceName ?? config.simPool.defaultDeviceName
-            let devOS = request.simOS ?? projectConfig.sim?.osVersion
-            var destParts = ["platform=iOS Simulator"]
-            if let devName, !devName.isEmpty {
-                destParts.append("name=\(devName)")
-            }
-            if let devOS, !devOS.isEmpty {
-                destParts.append("OS=\(devOS)")
-            }
-            if destParts.count == 1 {
-                destParts[0] = "generic/platform=iOS Simulator"
-            }
-            effectiveInputArgs.append(contentsOf: ["-destination", destParts.joined(separator: ",")])
-        }
-
-        let willAutoLeaseSimulator = Self.shouldLeaseSimulator(
-            simSlot: request.simSlot,
+        let prepared = prepareEffectiveArgs(
+            rawArgs: request.args,
             simDevice: request.simDevice,
-            hasSimulatorRequest: false,
-            isTestAction: isTestLike,
-            hasAnyDestination: effectiveInputArgs.contains("-destination") || hasExplicitSDK,
-            autoLease: config.simPool.autoLease
+            simOS: request.simOS,
+            simSlot: request.simSlot,
+            projectConfig: projectConfig
         )
-        let defaultDestFamily = willAutoLeaseSimulator ? "iOS Simulator" : nil
+        let effectiveInputArgs = prepared.args
+        let willAutoLeaseSimulator = prepared.willAutoLeaseSimulator
+        let defaultDestFamily = prepared.defaultDestinationFamily
 
         let argsWithCache = SharedCacheManager.injectCacheArgs(
             into: effectiveInputArgs,
@@ -599,7 +571,7 @@ public struct SlotCoordinator: Sendable {
             defaultDestinationFamily: defaultDestFamily
         )
 
-        if let previousFlavor, !Self.isEquivalentBuildFlavor(previousFlavor, rewritten.flavor) {
+        if let previousFlavor, !previousFlavor.isEquivalent(to: rewritten.flavor) {
             let flavorChangeDesc = previousFlavor.transitionDescription(to: rewritten.flavor)
             onStatus?(
                 "Slot \(slotPaths.n): switched build flavor (\(flavorChangeDesc)); shared modules may rebuild"
@@ -1441,7 +1413,7 @@ public struct SlotCoordinator: Sendable {
         func isAlreadyWarm(_ c: WarmSlotCandidate) -> Bool {
             guard let slotHead = c.state.head, slotHead == currentHead else { return false }
             if let targetFlavor, let slotFlavor = c.state.buildFlavor {
-                return slotFlavor == targetFlavor
+                return slotFlavor.isEquivalent(to: targetFlavor)
             }
             return targetFlavor == nil && c.state.buildFlavor == nil
         }
@@ -1545,8 +1517,17 @@ public struct SlotCoordinator: Sendable {
             rawWarmArgs = foundArgs
         }
 
+        let projectConfig = (try? ProjectConfig.load(repoRoot: repo.worktree)) ?? ProjectConfig()
+        let effectiveWarm = prepareEffectiveArgs(
+            rawArgs: rawWarmArgs,
+            simDevice: nil,
+            simOS: nil,
+            simSlot: nil,
+            projectConfig: projectConfig
+        )
+
         let argsWithCache = SharedCacheManager.injectCacheArgs(
-            into: rawWarmArgs,
+            into: effectiveWarm.args,
             repo: repo,
             config: config,
             disableCache: request.noCache,
@@ -1560,6 +1541,7 @@ public struct SlotCoordinator: Sendable {
             enableIndexStore: request.enableIndexStore,
             disableSharedSDKCaches: request.noSharedSDKCaches,
             fastAgent: request.fastAgent,
+            willAutoLeaseSimulator: effectiveWarm.willAutoLeaseSimulator,
             createDirectories: false
         )
         let previewRewritten = XcodeBuildArgs.rewrite(
@@ -1567,7 +1549,8 @@ public struct SlotCoordinator: Sendable {
             cwd: request.cwd,
             worktree: repo.worktree,
             slotSrc: repo.worktree,
-            slotDerivedData: "/tmp/xclane-warm-preview"
+            slotDerivedData: "/tmp/xclane-warm-preview",
+            defaultDestinationFamily: effectiveWarm.defaultDestinationFamily
         )
 
         if let skipReason = await checkIdleSkipReason() {
@@ -1639,7 +1622,7 @@ public struct SlotCoordinator: Sendable {
                         enableIndexStore: request.enableIndexStore,
                         noSharedSDKCaches: request.noSharedSDKCaches,
                         fastAgent: request.fastAgent,
-                        simSlot: false,
+                        simSlot: effectiveWarm.isTestLike ? false : nil,
                         lowPriority: request.lowPriority,
                         stallTimeoutSeconds: request.stallTimeoutSeconds,
                         rawEnv: request.rawEnv
@@ -1851,16 +1834,59 @@ public struct SlotCoordinator: Sendable {
     // MARK: - Internal Helpers
 
     static func isEquivalentBuildFlavor(_ lhs: BuildFlavor, _ rhs: BuildFlavor) -> Bool {
-        if lhs == rhs {
-            return true
+        lhs.isEquivalent(to: rhs)
+    }
+
+    private func prepareEffectiveArgs(
+        rawArgs: [String],
+        simDevice: String?,
+        simOS: String?,
+        simSlot: Bool?,
+        projectConfig: ProjectConfig
+    ) -> (args: [String], isTestLike: Bool, willAutoLeaseSimulator: Bool, defaultDestinationFamily: String?) {
+        var effectiveInputArgs = rawArgs
+        let hasExplicitDest = effectiveInputArgs.contains("-destination")
+        let hasExplicitSDK = effectiveInputArgs.contains("-sdk")
+        let rawActions = XcodeBuildArgs.extractActions(from: effectiveInputArgs)
+        let isTestLike = rawActions.contains("test") || rawActions.contains("test-without-building")
+        let isQueryOrNonBuild = XcodeBuildArgs.isQueryOrNonBuildInvocation(effectiveInputArgs)
+
+        if !hasExplicitDest,
+           !hasExplicitSDK,
+           !isTestLike,
+           !isQueryOrNonBuild,
+           simSlot != false,
+           simDevice != nil || projectConfig.sim != nil
+        {
+            let devName = simDevice ?? projectConfig.sim?.deviceName ?? config.simPool.defaultDeviceName
+            let devOS = simOS ?? projectConfig.sim?.osVersion
+            var destParts = ["platform=iOS Simulator"]
+            if let devName, !devName.isEmpty {
+                destParts.append("name=\(devName)")
+            }
+            if let devOS, !devOS.isEmpty {
+                destParts.append("OS=\(devOS)")
+            }
+            if destParts.count == 1 {
+                destParts[0] = "generic/platform=iOS Simulator"
+            }
+            effectiveInputArgs.append(contentsOf: ["-destination", destParts.joined(separator: ",")])
         }
-        let compatibleActions: Set<String> = ["build", "test"]
-        return compatibleActions.contains(lhs.actionClass)
-            && compatibleActions.contains(rhs.actionClass)
-            && lhs.scheme == rhs.scheme
-            && lhs.configuration == rhs.configuration
-            && lhs.destinationFamily == rhs.destinationFamily
-            && lhs.keySettingsHash == rhs.keySettingsHash
+
+        let willAutoLeaseSimulator = Self.shouldLeaseSimulator(
+            simSlot: simSlot,
+            simDevice: simDevice,
+            hasSimulatorRequest: false,
+            isTestAction: isTestLike,
+            hasAnyDestination: effectiveInputArgs.contains("-destination") || hasExplicitSDK,
+            autoLease: config.simPool.autoLease
+        )
+        return (
+            args: effectiveInputArgs,
+            isTestLike: isTestLike,
+            willAutoLeaseSimulator: willAutoLeaseSimulator,
+            defaultDestinationFamily: willAutoLeaseSimulator ? "iOS Simulator" : nil
+        )
     }
 
     static func evaluateBuildMetadata(
@@ -1871,7 +1897,7 @@ public struct SlotCoordinator: Sendable {
         previousFlavorCompiledCount: Int?,
         compiledSwiftFiles: Int
     ) -> (warningsComplete: Bool, flavorSwitched: Bool, previousFlavor: BuildFlavor?) {
-        let flavorSwitched = previousFlavor.map { !isEquivalentBuildFlavor($0, currentFlavor) } ?? false
+        let flavorSwitched = previousFlavor.map { !$0.isEquivalent(to: currentFlavor) } ?? false
         let prevReported = flavorSwitched ? previousFlavor : nil
         let warningsComplete: Bool
         if !isWarmSlot || actionClass == "clean" || previousFlavorCompiledCount == nil {
@@ -2191,6 +2217,12 @@ public struct SlotCoordinator: Sendable {
                 try? state.saveMetadata(to: slotPaths.state)
             }
             let endTime = Date()
+            let buildWarningsNote: String? = buildMeta.warningsComplete
+                ? nil
+                : "Warnings may be incomplete because this incremental build recompiled fewer Swift files than a full build."
+            let buildFailureTail: [String]? = (buildParsed.errors.isEmpty && !buildParsed.tailLines.isEmpty)
+                ? buildParsed.tailLines
+                : nil
             return BuildSummary(
                 ok: false,
                 exitCode: buildOut.exitCode,
@@ -2219,7 +2251,9 @@ public struct SlotCoordinator: Sendable {
                 ),
                 tests: buildParsed.tests,
                 affectedTargets: affectedTargets,
-                logPath: buildLogPath
+                logPath: buildLogPath,
+                warningsNote: buildWarningsNote,
+                failureTail: buildFailureTail
             )
         }
 
@@ -2290,6 +2324,7 @@ public struct SlotCoordinator: Sendable {
             suiteDurations: historicalTimings
         )
 
+        var shardFailureTail: [String]?
         var shardSummaries: [TestShardSummary] = []
         var observedDurations: [String: Double] = [:]
         if shardPlans.isEmpty {
@@ -2316,7 +2351,7 @@ public struct SlotCoordinator: Sendable {
             }
 
             let shardResults = try await withThrowingTaskGroup(
-                of: (TestShardSummary, [String: Double]).self
+                of: (TestShardSummary, [String: Double], [String]).self
             ) { group in
                 for (idx, plan) in shardPlans.enumerated() {
                     let lease = shardLeases[idx]
@@ -2367,18 +2402,23 @@ public struct SlotCoordinator: Sendable {
                             logPath: shardLogPath,
                             failures: parsed.tests?.failures ?? []
                         )
-                        return (summary, parsed.suiteDurations)
+                        return (summary, parsed.suiteDurations, parsed.tailLines)
                     }
                 }
 
-                var collected: [(TestShardSummary, [String: Double])] = []
+                var collected: [(TestShardSummary, [String: Double], [String])] = []
                 for try await item in group {
                     collected.append(item)
                 }
                 return collected.sorted { $0.0.shard < $1.0.shard }
             }
             shardSummaries = shardResults.map(\.0)
-            for (_, durations) in shardResults {
+            if buildParsed.errors.isEmpty {
+                shardFailureTail = shardResults.first {
+                    $0.0.exitCode != 0 && $0.0.failures.isEmpty && !$0.2.isEmpty
+                }?.2
+            }
+            for (_, durations, _) in shardResults {
                 for (suite, dur) in durations {
                     observedDurations[suite] = dur
                 }
@@ -2472,6 +2512,9 @@ public struct SlotCoordinator: Sendable {
         }
         let endTime = Date()
 
+        let baseWarningsNote: String? = buildMeta.warningsComplete
+            ? nil
+            : "Warnings may be incomplete because this incremental build recompiled fewer Swift files than a full build."
         let baseSummary = BuildSummary(
             ok: true,
             exitCode: 0,
@@ -2500,7 +2543,9 @@ public struct SlotCoordinator: Sendable {
             ),
             affectedTargets: affectedTargets,
             products: handedOutProducts,
-            logPath: buildLogPath
+            logPath: buildLogPath,
+            warningsNote: baseWarningsNote,
+            failureTail: shardFailureTail
         )
 
         return TestSharder.aggregate(

@@ -48,6 +48,7 @@ struct V051DogfoodFixesTests {
         for idx in 1...40 {
             lines.append("Building step \(idx)")
         }
+        lines.append("Failure in Foo.swift: error: should not match prose as file path")
         lines.append("/Users/dev/App/App.xcodeproj: error: Provisioning profile \"Dev\" doesn't include My Mac.")
         lines.append("Info.plist: warning: Missing CFBundleDisplayName")
         lines.append("    error: Signing for \"App\" requires a development team.")
@@ -271,7 +272,7 @@ struct V051DogfoodFixesTests {
         let known = try #require(outsideStatus.knownRepos)
         #expect(!known.isEmpty)
 
-        // 5. Doctor notices legacy .xcbay.json when .xclane.json is missing
+        // 5. Doctor notices legacy .xcbay.json when .xclane.json is missing, and suppresses when .xclane.json exists
         let legacyRepo = tempDir.appendingPathComponent("legacy-repo")
         try makeGitRepo(
             at: legacyRepo,
@@ -282,6 +283,90 @@ struct V051DogfoodFixesTests {
         let legacyCheck = legacyDoctor.checks.first { $0.name == "legacy_project_config" }
         #expect(legacyCheck != nil)
         #expect(legacyCheck?.ok == true)
+
+        try Data("{}".utf8).write(to: legacyRepo.appendingPathComponent(".xclane.json"))
+        let suppressedDoctor = await coordinator.doctor(from: legacyRepo.path, rawEnv: rawEnv)
+        #expect(suppressedDoctor.checks.first { $0.name == "legacy_project_config" } == nil)
+
+        // 6. Configuration change sets flavorSwitched=true
+        let releaseSummary = try await coordinator.runXcodebuild(
+            XcodeBuildRunRequest(
+                args: ["-workspace", "App.xcworkspace", "-scheme", "App", "-configuration", "Release", "build"],
+                cwd: repoDir.path,
+                noYield: true,
+                rawEnv: rawEnv
+            ),
+            onStdout: { _ in },
+            onStderr: { _ in }
+        )
+        #expect(releaseSummary.ok)
+        #expect(releaseSummary.flavorSwitched == true)
+
+        // 7. Partial incremental build sets warningsComplete=false and non-nil warningsNote;
+        //    warmSlots reuses .xclane.json sim defaults cleanly without flavor mismatch
+        let incRepo = tempDir.appendingPathComponent("inc-repo")
+        try makeGitRepo(at: incRepo, configJSON: #"{"sim":{"deviceName":"iPhone 18 Pro","osVersion":"27.2"}}"#)
+        let countStubDir = tempDir.appendingPathComponent("count-stub")
+        try FileManager.default.createDirectory(at: countStubDir, withIntermediateDirectories: true)
+        let modeFile = tempDir.appendingPathComponent("mode.txt")
+        try Data("full\n".utf8).write(to: modeFile)
+        let countStub = countStubDir.appendingPathComponent("xcodebuild")
+        let countScript = """
+        #!/bin/sh
+        MODE=$(cat "\(modeFile.path)" 2>/dev/null || echo full)
+        if [ "$MODE" = "full" ]; then
+          echo "SwiftCompile normal arm64 /tmp/A.swift (in target 'App' from project 'App')"
+          echo "SwiftCompile normal arm64 /tmp/B.swift (in target 'App' from project 'App')"
+          echo "** BUILD SUCCEEDED **"
+          exit 0
+        elif [ "$MODE" = "noop" ]; then
+          echo "** BUILD SUCCEEDED **"
+          exit 0
+        else
+          echo "Provisioning step aborted cleanly"
+          echo "** BUILD FAILED **"
+          exit 65
+        fi
+        """
+        try Data(countScript.utf8).write(to: countStub)
+        _ = Darwin.chmod(countStub.path, 0o755)
+        var incEnv = rawEnv
+        incEnv["PATH"] = "\(countStubDir.path):\(ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin")"
+
+        let fullRun = try await coordinator.runXcodebuild(
+            XcodeBuildRunRequest(args: ["-scheme", "App", "build"], cwd: incRepo.path, requestedSlot: 1, noYield: true, rawEnv: incEnv),
+            onStdout: { _ in },
+            onStderr: { _ in }
+        )
+        #expect(fullRun.compiledSwiftFiles == 2)
+        #expect(fullRun.warningsComplete == true)
+        #expect(fullRun.warningsNote == nil)
+
+        try Data("noop\n".utf8).write(to: modeFile)
+        let noopRun = try await coordinator.runXcodebuild(
+            XcodeBuildRunRequest(args: ["-scheme", "App", "build"], cwd: incRepo.path, requestedSlot: 1, noYield: true, rawEnv: incEnv),
+            onStdout: { _ in },
+            onStderr: { _ in }
+        )
+        #expect(noopRun.warningsComplete == false)
+        #expect(noopRun.warningsNote != nil)
+
+        // warmSlots sees slot 1 as already_warm matching .xclane.json sim flavor
+        let warmReport = try await coordinator.warmSlots(
+            SlotWarmRequest(cwd: incRepo.path, slot: 1, noYield: true, rawEnv: incEnv)
+        )
+        #expect(warmReport.entries.first(where: { $0.slot == 1 })?.status == "already_warm")
+
+        // Sharded build-for-testing failure with 0 parsed errors populates failureTail
+        try Data("fail\n".utf8).write(to: modeFile)
+        let shardedFail = try await coordinator.runXcodebuild(
+            XcodeBuildRunRequest(args: ["-scheme", "App", "test"], cwd: incRepo.path, requestedSlot: 1, noYield: true, shards: 2, rawEnv: incEnv),
+            onStdout: { _ in },
+            onStderr: { _ in }
+        )
+        #expect(!shardedFail.ok)
+        #expect(shardedFail.errors.isEmpty)
+        #expect(shardedFail.failureTail?.contains("** BUILD FAILED **") == true)
     }
 
     // MARK: - 4 & 5. MCP Auto-Backgrounding, Job Cap, Compact List, Job Log, Status
@@ -360,6 +445,69 @@ struct V051DogfoodFixesTests {
         for item in items {
             #expect(item.objectValue?["resultText"] == nil)
         }
+
+        // 6. syncTimeoutSeconds: 0 and background: false stay synchronous even when > defaultSyncTimeoutSeconds (1s)
+        let syncZeroReq = #"{"jsonrpc":"2.0","id":100,"method":"tools/call","params":{"name":"xclane_run","arguments":{"cwd":"\#(repoDir.path)","command":["/bin/sh","-c","/bin/sleep 1; echo zero-timeout-sync"],"noYield":true,"syncTimeoutSeconds":0}}}"#
+        let syncZeroResp = try decodeJSON(try #require(await server.handleLine(syncZeroReq)))
+        let syncZeroEnv = try decodeJSON(try extractContentText(syncZeroResp))
+        #expect(syncZeroEnv["data"]?.objectValue?["exitCode"] == .int(0))
+        #expect(syncZeroEnv["data"]?.objectValue?["jobId"] == nil)
+
+        let bgFalseReq = #"{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"xclane_run","arguments":{"cwd":"\#(repoDir.path)","command":["/bin/sh","-c","/bin/sleep 1; echo bg-false-sync"],"noYield":true,"background":false}}}"#
+        let bgFalseResp = try decodeJSON(try #require(await server.handleLine(bgFalseReq)))
+        let bgFalseEnv = try decodeJSON(try extractContentText(bgFalseResp))
+        #expect(bgFalseEnv["data"]?.objectValue?["exitCode"] == .int(0))
+        #expect(bgFalseEnv["data"]?.objectValue?["jobId"] == nil)
+    }
+
+    @Test("MCP auto-backgrounded wait exits cleanly as error when cancelled via xclane_job cancel")
+    func mcpAutoBackgroundUnwindsPromptlyOnCancel() async throws {
+        let tempDir = try makeTempDir("mcp-cancel-race")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let repoDir = tempDir.appendingPathComponent("repo")
+        try makeGitRepo(at: repoDir)
+
+        var env = ProcessInfo.processInfo.environment
+        env["XCLANE_HOME"] = tempDir.appendingPathComponent("home").path
+        env["XCLANE_CONFIG"] = tempDir.appendingPathComponent("config.json").path
+
+        let server = XCLaneMCPServer(
+            env: env,
+            home: tempDir.path,
+            defaultCwd: tempDir.path,
+            defaultSyncTimeoutSeconds: 30
+        )
+
+        let callTask = Task {
+            let req = #"{"jsonrpc":"2.0","id":200,"method":"tools/call","params":{"name":"xclane_run","arguments":{"cwd":"\#(repoDir.path)","command":["/bin/sleep","30"],"noYield":true}}}"#
+            return await server.handleLine(req)
+        }
+
+        // Poll xclane_job list until the job appears, then cancel it while runWithAutoBackground is still waiting
+        var foundJobId: String?
+        for _ in 0..<40 {
+            let listReq = #"{"jsonrpc":"2.0","id":201,"method":"tools/call","params":{"name":"xclane_job","arguments":{"action":"list"}}}"#
+            if let listLine = await server.handleLine(listReq),
+               let listObj = try? decodeJSON(listLine),
+               let listText = try? extractContentText(listObj),
+               let listEnv = try? decodeJSON(listText),
+               case .array(let arr) = listEnv["data"],
+               let jid = arr.first?.objectValue?["jobId"]?.stringValue
+            {
+                foundJobId = jid
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        let jobId = try #require(foundJobId)
+
+        let cancelReq = #"{"jsonrpc":"2.0","id":202,"method":"tools/call","params":{"name":"xclane_job","arguments":{"action":"cancel","jobId":"\#(jobId)"}}}"#
+        _ = await server.handleLine(cancelReq)
+
+        let callRespLine = try #require(await callTask.value)
+        let callObj = try decodeJSON(callRespLine)
+        #expect(callObj["result"]?.objectValue?["isError"] == .bool(true))
     }
 
     @Test("MCP xclane_job action=log rejects symlinked logs pointing outside xclane root")

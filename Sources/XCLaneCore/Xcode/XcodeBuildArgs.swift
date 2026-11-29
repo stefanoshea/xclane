@@ -12,6 +12,22 @@ public struct BuildFlavor: Codable, Sendable, Equatable {
         "\(scheme ?? "")|\(configuration ?? "")|\(destinationFamily ?? "")|\(actionClass)|\(keySettingsHash)"
     }
 
+    /// Treats `build` and `test` actions as compatible warm flavors when scheme, configuration,
+    /// destination family, and key build settings match, avoiding false rebuild warnings when
+    /// running `test` immediately after `build` in the same slot.
+    public func isEquivalent(to other: BuildFlavor) -> Bool {
+        if self == other {
+            return true
+        }
+        let compatibleActions: Set<String> = ["build", "test"]
+        return compatibleActions.contains(actionClass)
+            && compatibleActions.contains(other.actionClass)
+            && scheme == other.scheme
+            && configuration == other.configuration
+            && destinationFamily == other.destinationFamily
+            && keySettingsHash == other.keySettingsHash
+    }
+
     public init(
         scheme: String?,
         configuration: String?,
@@ -118,6 +134,28 @@ public struct RewrittenXcodeBuildArgs: Sendable, Equatable {
 }
 
 public enum XcodeBuildArgs {
+    public static let queryOnlyFlags: Set<String> = [
+        "-list",
+        "-showBuildSettings",
+        "-showDestinations",
+    ]
+
+    public static let nonOptimizedActions: Set<String> = [
+        "archive",
+        "install",
+        "exportArchive",
+        "clean",
+        "analyze",
+    ]
+
+    public static func isQueryOrNonBuildInvocation(_ args: [String]) -> Bool {
+        if needsNoProject(args) || args.contains(where: { queryOnlyFlags.contains($0) }) {
+            return true
+        }
+        let actions = extractActions(from: args)
+        return actions.contains(where: { nonOptimizedActions.contains($0) })
+    }
+
     private static let noProjectFlags: Set<String> = [
         "-help",
         "--help",

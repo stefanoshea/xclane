@@ -60,7 +60,12 @@ public enum SlotSelector {
         let ranked: [RankedCandidate] = candidates.map { candidate in
             let state = candidate.state
             let sameWorktree = state.source == worktree
-            let sameFlavor = state.buildFlavor == flavor
+            let sameFlavor: Bool
+            if let buildFlavor = state.buildFlavor, let flavor {
+                sameFlavor = buildFlavor.isEquivalent(to: flavor)
+            } else {
+                sameFlavor = state.buildFlavor == flavor
+            }
             let sameCoreFlavor = flavor != nil
                 && state.buildFlavor?.scheme == flavor?.scheme
                 && state.buildFlavor?.configuration == flavor?.configuration

@@ -695,7 +695,7 @@ struct XCLaneCLI {
         guard FileManager.default.isExecutableFile(atPath: "/usr/bin/pgrep"),
               let out = try? ProcessRunner.runSync(
                   executable: "/usr/bin/pgrep",
-                  arguments: ["-f", "xclane mcp"]
+                  arguments: ["-f", "(^|/)xclane[[:space:]]+mcp([[:space:]]|$)"]
               ),
               out.exitCode == 0
         else {
@@ -1354,6 +1354,9 @@ struct XCLaneCLI {
         }
         if summary.warningCount > 0 {
             writeStdoutLine("warnings: \(summary.warningCount)")
+            if summary.warningsComplete == false, let note = summary.warningsNote {
+                writeStdoutLine("warnings note: \(note)")
+            }
         } else if summary.warningsComplete == false {
             writeStdoutLine("warnings: \(summary.warningsNote ?? "0 (incremental build; unchanged targets not re-checked)")")
         }

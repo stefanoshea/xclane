@@ -1,0 +1,33 @@
+name: Security Audit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 2 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  security-review:
+    runs-on: macos-15
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out full repository history
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Run full PII, secret, PNG metadata & git history audit
+        run: python3 scripts/security-audit.py --history
+
+      - name: Verify embedded plugin assets are in sync
+        run: python3 scripts/sync-embedded-plugin.py --check
+
+      - name: Run Security Hardening tests
+        run: swift test --no-parallel --filter "Security Hardening"

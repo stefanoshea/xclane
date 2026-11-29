@@ -13,6 +13,7 @@ private final class MockSimctlClient: SimctlRunning, @unchecked Sendable {
     private(set) var deletedUDIDs: [String] = []
     private(set) var bootedUDIDs: [String] = []
     private(set) var shutdownUDIDs: [String] = []
+    private(set) var listDevicesCallCount = 0
 
     init(devices: [SimctlDevice], runtimes: [SimctlRuntime]) {
         self.devices = devices
@@ -22,6 +23,7 @@ private final class MockSimctlClient: SimctlRunning, @unchecked Sendable {
     func listDevices() throws(XCLaneError) -> [SimctlDevice] {
         lock.lock()
         defer { lock.unlock() }
+        listDevicesCallCount += 1
         return devices
     }
 
@@ -545,5 +547,15 @@ struct SimulatorPoolTests {
         #expect(mock.clonedCalls.first?.udid == "DEV-PRO")
         #expect(lease.name == "xclane-iPhone 18 Pro-1")
         lease.release()
+    }
+
+    @Test("list skips simctl when registry is empty")
+    func listSkipsSimctlWhenRegistryIsEmpty() throws {
+        let (root, mock, pool) = makeFixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let result = try pool.list()
+        #expect(result.isEmpty)
+        #expect(mock.listDevicesCallCount == 0)
     }
 }

@@ -17,6 +17,7 @@ permissions:
 jobs:
   release:
     runs-on: macos-15
+    timeout-minutes: 15
 
     steps:
       - name: Check out repository

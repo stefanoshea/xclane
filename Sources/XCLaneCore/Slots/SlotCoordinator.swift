@@ -1218,21 +1218,31 @@ public struct SlotCoordinator: Sendable {
         let stagedPaths: Set<String>
     }
 
+    private static func runBlockingOffPool<T: Sendable>(
+        _ body: @escaping @Sendable () throws -> T
+    ) async -> Result<T, Error> {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: Result { try body() })
+            }
+        }
+    }
+
     private static func resolveRepoHeadAndStatus(
         cwd: String,
         root: String
     ) async throws -> RepoSetupSnapshot {
         let gitMarker = URL(fileURLWithPath: cwd).appendingPathComponent(".git").path
         if FileManager.default.fileExists(atPath: gitMarker) {
-            async let repoHeadTask: Result<(repo: RepoIdentity, head: String), Error> = Task.detached(priority: .userInitiated) {
-                Result { try GitClient.resolveRepoAndHead(from: cwd, root: root) }
-            }.value
-            async let untrackedTask: Result<[String], Error> = Task.detached(priority: .userInitiated) {
-                Result { try GitClient.listUntrackedTopLevel(in: cwd) }
-            }.value
-            async let stagedTask: Result<Set<String>, Error> = Task.detached(priority: .userInitiated) {
-                Result { try GitClient.stagedPaths(in: cwd) }
-            }.value
+            async let repoHeadTask = runBlockingOffPool {
+                try GitClient.resolveRepoAndHead(from: cwd, root: root)
+            }
+            async let untrackedTask = runBlockingOffPool {
+                try GitClient.listUntrackedTopLevel(in: cwd)
+            }
+            async let stagedTask = runBlockingOffPool {
+                try GitClient.stagedPaths(in: cwd)
+            }
 
             let indexSnap = GitIndexReader.read(worktree: cwd)
             let (repo, head) = try await repoHeadTask.get()
@@ -1269,12 +1279,12 @@ public struct SlotCoordinator: Sendable {
 
         let (repo, head) = try GitClient.resolveRepoAndHead(from: cwd, root: root)
         let worktree = repo.worktree
-        async let untrackedTask: Result<[String], Error> = Task.detached(priority: .userInitiated) {
-            Result { try GitClient.listUntrackedTopLevel(in: worktree) }
-        }.value
-        async let stagedTask: Result<Set<String>, Error> = Task.detached(priority: .userInitiated) {
-            Result { try GitClient.stagedPaths(in: worktree) }
-        }.value
+        async let untrackedTask = runBlockingOffPool {
+            try GitClient.listUntrackedTopLevel(in: worktree)
+        }
+        async let stagedTask = runBlockingOffPool {
+            try GitClient.stagedPaths(in: worktree)
+        }
 
         if let indexSnap = GitIndexReader.read(worktree: worktree) {
             let staged = try await stagedTask.get()

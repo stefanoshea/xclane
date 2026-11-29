@@ -241,8 +241,11 @@ public struct SimulatorPool: Sendable {
     }
 
     public func list() throws(XCLaneError) -> [ManagedSimulatorInfo] {
-        let liveUDIDs = (try? Set(simctl.listDevices().map(\.udid)))
         let registry = loadRegistry()
+        guard !registry.simulators.isEmpty else {
+            return []
+        }
+        let liveUDIDs = (try? Set(simctl.listDevices().map(\.udid)))
 
         return registry.simulators
             .filter { entry in

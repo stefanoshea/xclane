@@ -251,7 +251,8 @@ public enum XcodeBuildArgs {
         cwd: String,
         worktree: String,
         slotSrc: String,
-        slotDerivedData: String
+        slotDerivedData: String,
+        defaultDestinationFamily: String? = nil
     ) -> RewrittenXcodeBuildArgs {
         let normCwd = normalizePath(cwd)
         let normWorktree = normalizePath(worktree)
@@ -481,7 +482,7 @@ public enum XcodeBuildArgs {
 
         let isTestAction = actions.contains("test") || actions.contains("test-without-building")
         let actionClass = classifyActions(actions)
-        let resolvedDestFamily = destinationFamily ?? sdkValue
+        let resolvedDestFamily = destinationFamily ?? sdkValue ?? defaultDestinationFamily
         let keySettingsHash = computeKeySettingsHash(keySettings)
 
         let flavor = BuildFlavor(

@@ -652,19 +652,28 @@ struct XCLaneCLI {
             }
         }
 
+        let liveMcpPids = runningMcpServerPids()
+        let restartHint: String? = liveMcpPids.isEmpty
+            ? nil
+            : "Detected running `xclane mcp` process(es) (PID \(liveMcpPids.map(String.init).joined(separator: ", "))); restart or reload your MCP client session so the updated xclane binary and tool schemas load."
+
         struct InstallResult: Codable, Sendable {
             let client: String
             let pluginSource: String
             let pluginDestination: String?
             let destinations: [String: String]
             let binaryPath: String?
+            let runningMcpPids: [Int32]?
+            let restartHint: String?
         }
         let result = InstallResult(
             client: client.rawValue,
             pluginSource: pluginSource.label,
             pluginDestination: installedDestinations["antigravity"] ?? installedDestinations.values.first,
             destinations: installedDestinations,
-            binaryPath: installedBinaryPath
+            binaryPath: installedBinaryPath,
+            runningMcpPids: liveMcpPids.isEmpty ? nil : liveMcpPids,
+            restartHint: restartHint
         )
         if json {
             writeStdoutLine(SuccessEnvelope(data: result, summary: "Installed xclane integration (\(client.rawValue))").jsonString())
@@ -675,8 +684,28 @@ struct XCLaneCLI {
             if let bin = installedBinaryPath {
                 writeStdoutLine("Installed binary to \(bin)")
             }
+            if let restartHint {
+                writeStderrLine("Notice: \(restartHint)")
+            }
         }
         return 0
+    }
+
+    private static func runningMcpServerPids() -> [Int32] {
+        guard FileManager.default.isExecutableFile(atPath: "/usr/bin/pgrep"),
+              let out = try? ProcessRunner.runSync(
+                  executable: "/usr/bin/pgrep",
+                  arguments: ["-f", "xclane mcp"]
+              ),
+              out.exitCode == 0
+        else {
+            return []
+        }
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        return out.stdout
+            .split(whereSeparator: \.isNewline)
+            .compactMap { Int32($0.trimmingCharacters(in: .whitespaces)) }
+            .filter { $0 != selfPid }
     }
 
     private static func installAntigravityPlugin(
@@ -1312,6 +1341,11 @@ struct XCLaneCLI {
                 let loc = err.file.map { "\($0):\(err.line ?? 0): " } ?? ""
                 writeStdoutLine("  \(loc)\(err.message)")
             }
+        } else if !summary.ok, let tail = summary.failureTail, !tail.isEmpty {
+            writeStdoutLine("failure tail (\(tail.count) lines):")
+            for line in tail {
+                writeStdoutLine("  \(line)")
+            }
         }
         if summary.flavorSwitched == true {
             let prevHash = summary.previousFlavor?.keySettingsHash ?? ""
@@ -1321,7 +1355,7 @@ struct XCLaneCLI {
         if summary.warningCount > 0 {
             writeStdoutLine("warnings: \(summary.warningCount)")
         } else if summary.warningsComplete == false {
-            writeStdoutLine("warnings: 0 (incremental build; unchanged targets not re-checked)")
+            writeStdoutLine("warnings: \(summary.warningsNote ?? "0 (incremental build; unchanged targets not re-checked)")")
         }
         if !summary.cacheWarnings.isEmpty {
             writeStdoutLine("cache warnings: \(summary.cacheWarnings.count)")

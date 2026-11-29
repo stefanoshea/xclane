@@ -114,6 +114,8 @@ public struct BuildSummary: Codable, Sendable, Equatable {
     public let affectedTargets: [String]?
     public let products: [String]
     public let logPath: String?
+    public let warningsNote: String?
+    public let failureTail: [String]?
 
     public init(
         ok: Bool,
@@ -135,7 +137,9 @@ public struct BuildSummary: Codable, Sendable, Equatable {
         shards: [TestShardSummary]? = nil,
         affectedTargets: [String]? = nil,
         products: [String] = [],
-        logPath: String? = nil
+        logPath: String? = nil,
+        warningsNote: String? = nil,
+        failureTail: [String]? = nil
     ) {
         self.ok = ok
         self.exitCode = exitCode
@@ -157,6 +161,8 @@ public struct BuildSummary: Codable, Sendable, Equatable {
         self.affectedTargets = affectedTargets
         self.products = products
         self.logPath = logPath
+        self.warningsNote = warningsNote
+        self.failureTail = failureTail
     }
 }
 
@@ -167,6 +173,7 @@ public struct ParsedDiagnostics: Sendable, Equatable {
     public let compiledSwiftFiles: Int
     public let tests: TestSummary?
     public let suiteDurations: [String: Double]
+    public let tailLines: [String]
 
     public init(
         errors: [BuildDiagnostic],
@@ -174,7 +181,8 @@ public struct ParsedDiagnostics: Sendable, Equatable {
         cacheWarnings: [String] = [],
         compiledSwiftFiles: Int,
         tests: TestSummary?,
-        suiteDurations: [String: Double] = [:]
+        suiteDurations: [String: Double] = [:],
+        tailLines: [String] = []
     ) {
         self.errors = errors
         self.warnings = warnings
@@ -182,11 +190,13 @@ public struct ParsedDiagnostics: Sendable, Equatable {
         self.compiledSwiftFiles = compiledSwiftFiles
         self.tests = tests
         self.suiteDurations = suiteDurations
+        self.tailLines = tailLines
     }
 }
 
 public enum DiagnosticParser {
     public final class StreamAccumulator: @unchecked Sendable {
+        private static let maxTailLines = 30
         private let lock = NSLock()
         private var errors: [BuildDiagnostic] = []
         private var warnings: [BuildDiagnostic] = []
@@ -202,6 +212,7 @@ public enum DiagnosticParser {
         private var swiftTestingIssues: [String: [(file: String?, line: Int?, message: String)]] = [:]
         private var pendingUndefinedSymbols: String? = nil
         private var suiteDurations: [String: Double] = [:]
+        private var tailLines: [String] = []
 
         public init() {}
 
@@ -249,7 +260,8 @@ public enum DiagnosticParser {
                 cacheWarnings: cacheWarnings,
                 compiledSwiftFiles: seenCompiledSwiftFiles.count,
                 tests: tests,
-                suiteDurations: suiteDurations
+                suiteDurations: suiteDurations,
+                tailLines: tailLines
             )
         }
 
@@ -265,9 +277,10 @@ public enum DiagnosticParser {
             }
         }
 
-        private static func mayBeInteresting(_ line: String) -> Bool {
+        private static func mayBeInteresting(_ line: String, trimmed: String) -> Bool {
             line.contains(": error: ")
                 || line.contains(": warning: ")
+                || trimmed.hasPrefix("error: ")
                 || line.contains("SwiftCompile ")
                 || line.contains("CompileSwift ")
                 || line.contains("Test ")
@@ -282,21 +295,26 @@ public enum DiagnosticParser {
         }
 
         private func consumeLocked(line: String) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if !trimmed.isEmpty {
+                tailLines.append(trimmed)
+                if tailLines.count > Self.maxTailLines {
+                    tailLines.removeFirst(tailLines.count - Self.maxTailLines)
+                }
+            }
+
             if let pending = pendingUndefinedSymbols {
                 pendingUndefinedSymbols = nil
-                let trimmedForQuote = line.trimmingCharacters(in: .whitespaces)
-                if trimmedForQuote.hasPrefix("\"") {
-                    appendDiagnostic(BuildDiagnostic(severity: .error, message: "\(pending) \(trimmedForQuote)"))
+                if trimmed.hasPrefix("\"") {
+                    appendDiagnostic(BuildDiagnostic(severity: .error, message: "\(pending) \(trimmed)"))
                 } else {
                     appendDiagnostic(BuildDiagnostic(severity: .error, message: pending))
                 }
             }
 
-            guard Self.mayBeInteresting(line) else {
+            guard Self.mayBeInteresting(line, trimmed: trimmed) else {
                 return
             }
-
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
 
             // 1. SwiftCompile count (deduplicated across dual Xcode 27 status lines and architectures; skips batch headers)
             if let compiledFile = extractCompiledSwiftFile(from: trimmed) {
@@ -396,11 +414,20 @@ public enum DiagnosticParser {
                 return
             }
 
-            // 6. xcodebuild: error: ... or test runner launch crash ("encountered an error (...")
+            // 6. xcodebuild: error: ..., bare error: ..., or test runner launch crash ("encountered an error (...")
             if trimmed.hasPrefix("xcodebuild: error:") {
                 let msg = String(trimmed.dropFirst("xcodebuild: error:".count))
                     .trimmingCharacters(in: .whitespaces)
                 appendDiagnostic(BuildDiagnostic(severity: .error, message: msg))
+                return
+            }
+
+            if trimmed.hasPrefix("error: ") {
+                let msg = String(trimmed.dropFirst("error:".count))
+                    .trimmingCharacters(in: .whitespaces)
+                if !msg.isEmpty {
+                    appendDiagnostic(BuildDiagnostic(severity: .error, message: msg))
+                }
                 return
             }
 
@@ -505,9 +532,10 @@ public enum DiagnosticParser {
         let messagePart = String(line[tokenRange.upperBound...]).trimmingCharacters(in: .whitespaces)
         guard !messagePart.isEmpty else { return nil }
 
-        // Parse trailing :line or :line:column from locationPart
+        // Parse trailing :line or :line:column from locationPart, or accept project/source path without line numbers
+        let trimmedLocation = locationPart.trimmingCharacters(in: .whitespaces)
+        guard !trimmedLocation.isEmpty else { return nil }
         let parts = locationPart.split(separator: ":", omittingEmptySubsequences: false)
-        guard parts.count >= 2 else { return nil }
 
         var file: String
         var lineNum: Int?
@@ -520,9 +548,13 @@ public enum DiagnosticParser {
             colNum = lastInt
             lineNum = prevInt
             file = parts.dropLast(2).joined(separator: ":")
-        } else if let lastInt = Int(parts[parts.count - 1]) {
+        } else if parts.count >= 2, let lastInt = Int(parts[parts.count - 1]) {
             lineNum = lastInt
             file = parts.dropLast(1).joined(separator: ":")
+        } else if Self.looksLikePathLocation(trimmedLocation) {
+            lineNum = nil
+            colNum = nil
+            file = trimmedLocation
         } else {
             return nil
         }
@@ -537,6 +569,20 @@ public enum DiagnosticParser {
             column: colNum,
             message: messagePart
         )
+    }
+
+    private static let diagnosticPathExtensions: Set<String> = [
+        "xcodeproj", "xcworkspace", "xcconfig", "pbxproj", "plist",
+        "entitlements", "storyboard", "xib", "xcassets", "swift",
+        "m", "mm", "c", "cc", "cpp", "h", "hpp", "metal", "resolved",
+    ]
+
+    private static func looksLikePathLocation(_ value: String) -> Bool {
+        if value.hasPrefix("/") || value.hasPrefix("~/") || value.hasPrefix("./") || value.hasPrefix("../") {
+            return true
+        }
+        let ext = URL(fileURLWithPath: value).pathExtension.lowercased()
+        return diagnosticPathExtensions.contains(ext)
     }
 
     private static func parseXCTestAssertionMessage(_ message: String) -> (testName: String, message: String)? {

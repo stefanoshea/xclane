@@ -225,6 +225,7 @@ public enum SharedCacheManager {
         enableIndexStore: Bool? = nil,
         disableSharedSDKCaches: Bool = false,
         fastAgent: Bool? = nil,
+        willAutoLeaseSimulator: Bool = false,
         createDirectories: Bool = true
     ) -> [String] {
         if XcodeBuildArgs.needsNoProject(args) || args.contains(where: { queryOnlyFlags.contains($0) }) {
@@ -259,7 +260,7 @@ public enum SharedCacheManager {
             || args.contains(where: { $0.hasPrefix("ONLY_ACTIVE_ARCH=") || $0.hasPrefix("ARCHS=") })
         if config.singleArchSimulator,
            !callerSetArch,
-           hasGenericSimulatorDestination(in: args)
+           willAutoLeaseSimulator || hasSimulatorDestination(in: args)
         {
             appendSettingIfMissing("ONLY_ACTIVE_ARCH", value: "YES")
             appendSettingIfMissing("ARCHS", value: "arm64")
@@ -293,14 +294,12 @@ public enum SharedCacheManager {
         }
     }
 
-    private static func hasGenericSimulatorDestination(in args: [String]) -> Bool {
+    private static func hasSimulatorDestination(in args: [String]) -> Bool {
         var i = 0
         while i < args.count {
             if args[i] == "-destination", i + 1 < args.count {
                 let dest = args[i + 1]
-                if dest.localizedCaseInsensitiveContains("generic/platform="),
-                   dest.localizedCaseInsensitiveContains("Simulator")
-                {
+                if dest.localizedCaseInsensitiveContains("Simulator") {
                     return true
                 }
             }

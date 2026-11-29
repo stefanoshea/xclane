@@ -476,7 +476,9 @@ public enum TestSharder {
             shards: orderedShards,
             affectedTargets: buildSummary.affectedTargets,
             products: buildSummary.products,
-            logPath: buildSummary.logPath
+            logPath: buildSummary.logPath,
+            warningsNote: buildSummary.warningsNote,
+            failureTail: buildSummary.failureTail
         )
     }
 }

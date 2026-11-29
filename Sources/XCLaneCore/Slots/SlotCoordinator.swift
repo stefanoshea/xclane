@@ -71,6 +71,7 @@ public struct StatusReport: Codable, Sendable, Equatable {
     public let activePermits: [PermitHolder]
     public let gui: XcodeGUIStatus
     public let repoWorktree: String?
+    public let knownRepos: [String]?
     public let slots: [SlotInfo]
     public let simulators: [ManagedSimulatorInfo]
     public let storage: StorageBreakdown?
@@ -82,6 +83,7 @@ public struct StatusReport: Codable, Sendable, Equatable {
         activePermits: [PermitHolder],
         gui: XcodeGUIStatus,
         repoWorktree: String?,
+        knownRepos: [String]? = nil,
         slots: [SlotInfo],
         simulators: [ManagedSimulatorInfo],
         storage: StorageBreakdown? = nil
@@ -92,6 +94,7 @@ public struct StatusReport: Codable, Sendable, Equatable {
         self.activePermits = activePermits
         self.gui = gui
         self.repoWorktree = repoWorktree
+        self.knownRepos = knownRepos
         self.slots = slots
         self.simulators = simulators
         self.storage = storage
@@ -430,8 +433,51 @@ public struct SlotCoordinator: Sendable {
             try ProductHandout.checkProductsDestination(resolved)
         }
 
+        var effectiveInputArgs = request.args
+        let hasExplicitDest = effectiveInputArgs.contains("-destination")
+        let hasExplicitSDK = effectiveInputArgs.contains("-sdk")
+        let rawActions = XcodeBuildArgs.extractActions(from: effectiveInputArgs)
+        let isTestLike = rawActions.contains("test") || rawActions.contains("test-without-building")
+        let queryOnlyFlags: Set<String> = ["-list", "-showBuildSettings", "-showDestinations"]
+        let nonBuildActions: Set<String> = ["archive", "install", "exportArchive", "clean", "analyze"]
+        let isQueryOrNonBuild = XcodeBuildArgs.needsNoProject(effectiveInputArgs)
+            || effectiveInputArgs.contains(where: { queryOnlyFlags.contains($0) })
+            || rawActions.contains(where: { nonBuildActions.contains($0) })
+
+        if !hasExplicitDest,
+           !hasExplicitSDK,
+           !isTestLike,
+           !isQueryOrNonBuild,
+           request.simSlot != false,
+           request.simDevice != nil || projectConfig.sim != nil
+        {
+            let devName = request.simDevice ?? projectConfig.sim?.deviceName ?? config.simPool.defaultDeviceName
+            let devOS = request.simOS ?? projectConfig.sim?.osVersion
+            var destParts = ["platform=iOS Simulator"]
+            if let devName, !devName.isEmpty {
+                destParts.append("name=\(devName)")
+            }
+            if let devOS, !devOS.isEmpty {
+                destParts.append("OS=\(devOS)")
+            }
+            if destParts.count == 1 {
+                destParts[0] = "generic/platform=iOS Simulator"
+            }
+            effectiveInputArgs.append(contentsOf: ["-destination", destParts.joined(separator: ",")])
+        }
+
+        let willAutoLeaseSimulator = Self.shouldLeaseSimulator(
+            simSlot: request.simSlot,
+            simDevice: request.simDevice,
+            hasSimulatorRequest: false,
+            isTestAction: isTestLike,
+            hasAnyDestination: effectiveInputArgs.contains("-destination") || hasExplicitSDK,
+            autoLease: config.simPool.autoLease
+        )
+        let defaultDestFamily = willAutoLeaseSimulator ? "iOS Simulator" : nil
+
         let argsWithCache = SharedCacheManager.injectCacheArgs(
-            into: request.args,
+            into: effectiveInputArgs,
             repo: repo,
             config: config,
             disableCache: request.noCache,
@@ -445,6 +491,7 @@ public struct SlotCoordinator: Sendable {
             enableIndexStore: request.enableIndexStore,
             disableSharedSDKCaches: request.noSharedSDKCaches,
             fastAgent: request.fastAgent,
+            willAutoLeaseSimulator: willAutoLeaseSimulator,
             createDirectories: false
         )
 
@@ -453,7 +500,8 @@ public struct SlotCoordinator: Sendable {
             cwd: request.cwd,
             worktree: repo.worktree,
             slotSrc: repo.worktree,
-            slotDerivedData: "/tmp/xclane-preview-dd"
+            slotDerivedData: "/tmp/xclane-preview-dd",
+            defaultDestinationFamily: defaultDestFamily
         )
 
         let effectiveWait = request.waitSeconds ?? config.waitSeconds
@@ -547,10 +595,11 @@ public struct SlotCoordinator: Sendable {
             cwd: request.cwd,
             worktree: repo.worktree,
             slotSrc: slotPaths.src,
-            slotDerivedData: slotPaths.derivedData
+            slotDerivedData: slotPaths.derivedData,
+            defaultDestinationFamily: defaultDestFamily
         )
 
-        if let previousFlavor, previousFlavor != rewritten.flavor {
+        if let previousFlavor, !Self.isEquivalentBuildFlavor(previousFlavor, rewritten.flavor) {
             let flavorChangeDesc = previousFlavor.transitionDescription(to: rewritten.flavor)
             onStatus?(
                 "Slot \(slotPaths.n): switched build flavor (\(flavorChangeDesc)); shared modules may rebuild"
@@ -1028,6 +1077,13 @@ public struct SlotCoordinator: Sendable {
             handoutSeconds: endTime.timeIntervalSince(finalizeEnd)
         )
 
+        let warningsNote: String? = buildMeta.warningsComplete
+            ? nil
+            : "Warnings may be incomplete because this incremental build recompiled fewer Swift files than a full build."
+        let failureTail: [String]? = (processOut.exitCode != 0 && parsed.errors.isEmpty && !parsed.tailLines.isEmpty)
+            ? parsed.tailLines
+            : nil
+
         return BuildSummary(
             ok: processOut.exitCode == 0,
             exitCode: processOut.exitCode,
@@ -1046,7 +1102,9 @@ public struct SlotCoordinator: Sendable {
             tests: parsed.tests,
             affectedTargets: resolvedAffectedTargets,
             products: handedOutProducts,
-            logPath: logPath
+            logPath: logPath,
+            warningsNote: warningsNote,
+            failureTail: failureTail
         )
     }
 
@@ -1175,6 +1233,7 @@ public struct SlotCoordinator: Sendable {
 
         // 6) Run streaming command
         let logPath = makeLogPath(in: repo.logsDir, slot: slotPaths.n, label: "run")
+        onStatus?("Slot \(slotPaths.n): running command (log: \(logPath))")
         let mapper = OutputPathMapper(slotSrc: slotPaths.src, worktree: repo.worktree)
         let stallTimeout = request.stallTimeoutSeconds ?? config.stallTimeoutSeconds
         let bootstrapEnd = Date()
@@ -1223,6 +1282,9 @@ public struct SlotCoordinator: Sendable {
             writeBackSeconds: writeBackEnd.timeIntervalSince(commandEnd),
             finalizeSeconds: endTime.timeIntervalSince(writeBackEnd)
         )
+        let failureTail: [String]? = (processOut.exitCode != 0 && parsed.errors.isEmpty && !parsed.tailLines.isEmpty)
+            ? parsed.tailLines
+            : nil
         return BuildSummary(
             ok: processOut.exitCode == 0,
             exitCode: processOut.exitCode,
@@ -1235,7 +1297,8 @@ public struct SlotCoordinator: Sendable {
             cacheWarnings: parsed.cacheWarnings,
             timings: timings,
             tests: parsed.tests,
-            logPath: logPath
+            logPath: logPath,
+            failureTail: failureTail
         )
     }
 
@@ -1284,6 +1347,8 @@ public struct SlotCoordinator: Sendable {
             storage = nil
         }
 
+        let knownRepos: [String]? = (repo == nil) ? Housekeeping.listKnownRepos(in: root) : nil
+
         return StatusReport(
             root: root,
             maxConcurrent: config.maxConcurrent,
@@ -1291,6 +1356,7 @@ public struct SlotCoordinator: Sendable {
             activePermits: permits,
             gui: guiStatus,
             repoWorktree: repo?.worktree,
+            knownRepos: knownRepos,
             slots: slots,
             simulators: sims,
             storage: storage
@@ -1667,6 +1733,19 @@ public struct SlotCoordinator: Sendable {
         // 5. Git repository check
         if let repo = try? GitClient.resolveRepo(from: cwd, root: root) {
             checks.append(DoctorCheck(name: "git_repo", ok: true, detail: repo.worktree))
+            let legacyConfigPath = URL(fileURLWithPath: repo.worktree).appendingPathComponent(".xcbay.json").path
+            let currentConfigPath = URL(fileURLWithPath: repo.worktree).appendingPathComponent(ProjectConfig.fileName).path
+            if FileManager.default.fileExists(atPath: legacyConfigPath),
+               !FileManager.default.fileExists(atPath: currentConfigPath)
+            {
+                checks.append(
+                    DoctorCheck(
+                        name: "legacy_project_config",
+                        ok: true,
+                        detail: "Found legacy .xcbay.json without \(ProjectConfig.fileName); rename to \(ProjectConfig.fileName) so project defaults (e.g. sim) are loaded."
+                    )
+                )
+            }
         } else {
             checks.append(DoctorCheck(name: "git_repo", ok: true, detail: "Not currently inside a git repo (\(cwd))"))
         }
@@ -1771,6 +1850,19 @@ public struct SlotCoordinator: Sendable {
 
     // MARK: - Internal Helpers
 
+    static func isEquivalentBuildFlavor(_ lhs: BuildFlavor, _ rhs: BuildFlavor) -> Bool {
+        if lhs == rhs {
+            return true
+        }
+        let compatibleActions: Set<String> = ["build", "test"]
+        return compatibleActions.contains(lhs.actionClass)
+            && compatibleActions.contains(rhs.actionClass)
+            && lhs.scheme == rhs.scheme
+            && lhs.configuration == rhs.configuration
+            && lhs.destinationFamily == rhs.destinationFamily
+            && lhs.keySettingsHash == rhs.keySettingsHash
+    }
+
     static func evaluateBuildMetadata(
         isWarmSlot: Bool,
         actionClass: String,
@@ -1779,7 +1871,7 @@ public struct SlotCoordinator: Sendable {
         previousFlavorCompiledCount: Int?,
         compiledSwiftFiles: Int
     ) -> (warningsComplete: Bool, flavorSwitched: Bool, previousFlavor: BuildFlavor?) {
-        let flavorSwitched = (previousFlavor != nil && previousFlavor != currentFlavor)
+        let flavorSwitched = previousFlavor.map { !isEquivalentBuildFlavor($0, currentFlavor) } ?? false
         let prevReported = flavorSwitched ? previousFlavor : nil
         let warningsComplete: Bool
         if !isWarmSlot || actionClass == "clean" || previousFlavorCompiledCount == nil {

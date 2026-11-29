@@ -68,6 +68,39 @@ public enum Housekeeping {
         }
     }
 
+    public static func listKnownRepos(in root: String) -> [String] {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(atPath: root) else {
+            return []
+        }
+        var seen = Set<String>()
+        var repos: [String] = []
+        for entry in entries.sorted() {
+            if reservedRootEntries.contains(entry) || entry.hasPrefix(".") {
+                continue
+            }
+            let repoDir = URL(fileURLWithPath: root).appendingPathComponent(entry).path
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: repoDir, isDirectory: &isDir), isDir.boolValue else {
+                continue
+            }
+            let recordPath = URL(fileURLWithPath: repoDir).appendingPathComponent("repo.json").path
+            let name: String
+            if let data = try? Data(contentsOf: URL(fileURLWithPath: recordPath)),
+               let record = try? JSONDecoder().decode(RepoRecord.self, from: data),
+               !record.main.isEmpty
+            {
+                name = record.main
+            } else {
+                name = entry
+            }
+            if seen.insert(name).inserted {
+                repos.append(name)
+            }
+        }
+        return repos.sorted()
+    }
+
     @discardableResult
     public static func sweepIfDue(
         root: String,

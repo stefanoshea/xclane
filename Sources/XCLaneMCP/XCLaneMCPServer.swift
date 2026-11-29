@@ -22,6 +22,23 @@ private final class ProgressTracker: @unchecked Sendable {
     }
 }
 
+private final class ForegroundAttachState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var detached = false
+
+    func isDetached() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return detached
+    }
+
+    func detach() {
+        lock.lock()
+        detached = true
+        lock.unlock()
+    }
+}
+
 private struct BackgroundJobRecord: Sendable {
     let id: String
     let tool: String
@@ -30,7 +47,9 @@ private struct BackgroundJobRecord: Sendable {
     var finishedAtEpochMs: Int64?
     var state: String
     var recentStatus: [String]
+    var logPath: String?
     var resultText: String?
+    var rawResult: JSONValue?
     var isError: Bool
     var task: Task<Void, Never>?
 }
@@ -44,17 +63,42 @@ private struct BackgroundJobSnapshot: Codable, Sendable {
     let finishedAtEpochMs: Int64?
     let elapsedSeconds: Double
     let recentStatus: [String]
+    let logPath: String?
     let isError: Bool
     let resultText: String?
 }
 
+private struct BackgroundJobListEntry: Codable, Sendable {
+    let jobId: String
+    let tool: String
+    let cwd: String
+    let state: String
+    let startedAtEpochMs: Int64
+    let finishedAtEpochMs: Int64?
+    let elapsedSeconds: Double
+    let isError: Bool
+    let logPath: String?
+    let lastStatus: String?
+}
+
+private struct JobLogResult: Codable, Sendable {
+    let jobId: String
+    let logPath: String
+    let totalLines: Int
+    let returnedLines: Int
+    let lines: [String]
+}
+
 public final class XCLaneMCPServer: @unchecked Sendable {
+    private static let maxRetainedFinishedJobs = 20
+
     public let serverName: String
     public let serverVersion: String
     public let env: [String: String]
     public let home: String
     public let defaultCwd: String
     public let progressHeartbeatInterval: Duration
+    public let defaultSyncTimeoutSeconds: Int
     public let onNotification: (@Sendable (String) -> Void)?
 
     private let stdoutLock = NSLock()
@@ -65,11 +109,12 @@ public final class XCLaneMCPServer: @unchecked Sendable {
 
     public init(
         serverName: String = "xclane",
-        serverVersion: String = "0.5.0",
+        serverVersion: String = "0.5.1",
         env: [String: String] = ProcessInfo.processInfo.environment,
         home: String? = nil,
         defaultCwd: String = FileManager.default.currentDirectoryPath,
         progressHeartbeatInterval: Duration = .seconds(15),
+        defaultSyncTimeoutSeconds: Int = 90,
         onNotification: (@Sendable (String) -> Void)? = nil
     ) {
         self.serverName = serverName
@@ -78,6 +123,7 @@ public final class XCLaneMCPServer: @unchecked Sendable {
         self.home = home ?? XCLaneLayout.effectiveHome(env: env)
         self.defaultCwd = defaultCwd
         self.progressHeartbeatInterval = progressHeartbeatInterval
+        self.defaultSyncTimeoutSeconds = max(0, defaultSyncTimeoutSeconds)
         self.onNotification = onNotification
     }
 
@@ -281,7 +327,7 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             return action == "list"
         case "xclane_job":
             let action = args["action"]?.stringValue ?? "status"
-            return action == "status" || action == "list"
+            return action == "status" || action == "list" || action == "log"
         default:
             return false
         }
@@ -364,19 +410,32 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             let coordinator = try SlotCoordinator.loadDefault(env: env, home: home)
             let cwd = arguments["cwd"]?.stringValue ?? defaultCwd
 
-            if !forceForeground,
-               (name == "xclane_build"
+            let isBackgroundEligible = (name == "xclane_build"
                 || name == "xclane_test"
                 || name == "xclane_run"
-                || (name == "xclane_slots" && arguments["action"]?.stringValue == "warm")),
-               arguments["background"]?.boolValue == true
-            {
-                let snapshot = startBackgroundJob(name: name, cwd: cwd, arguments: arguments)
-                let envelope = SuccessEnvelope(
-                    data: snapshot,
-                    summary: "Started background \(name) job \(snapshot.jobId)"
-                )
-                return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
+                || (name == "xclane_slots" && arguments["action"]?.stringValue == "warm"))
+
+            if !forceForeground, isBackgroundEligible {
+                let explicitBackground = arguments["background"]?.boolValue
+                if explicitBackground == true {
+                    let snapshot = startBackgroundJob(name: name, cwd: cwd, arguments: arguments)
+                    let envelope = SuccessEnvelope(
+                        data: snapshot,
+                        summary: "Started background \(name) job \(snapshot.jobId)"
+                    )
+                    return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
+                }
+
+                let syncTimeout = max(0, arguments["syncTimeoutSeconds"]?.intValue ?? defaultSyncTimeoutSeconds)
+                if explicitBackground == nil && syncTimeout > 0 {
+                    return await runWithAutoBackground(
+                        name: name,
+                        cwd: cwd,
+                        arguments: arguments,
+                        syncTimeoutSeconds: syncTimeout,
+                        progressToken: progressToken
+                    )
+                }
             }
 
             let tracker = ProgressTracker()
@@ -455,14 +514,20 @@ public final class XCLaneMCPServer: @unchecked Sendable {
                     onStatus: statusEmitter
                 )
             case "xclane_job":
-                return try await handleJobTool(arguments: arguments)
+                return try await handleJobTool(coordinator: coordinator, arguments: arguments)
             case "xclane_status":
                 let sizes = arguments["sizes"]?.boolValue ?? false
                 let report = await coordinator.status(from: cwd, sizes: sizes)
                 let storageSuffix = report.storage.map { ", Storage: \($0.totalPhysicalBytes / (1024 * 1024)) MB" } ?? ""
+                let summary: String
+                if report.repoWorktree == nil {
+                    summary = "Permits: \(report.activePermits.count)/\(report.maxConcurrent), GUI: \(report.gui.busy ? "busy" : "idle"), Slots: N/A (not in a git repo; pass cwd; known repos: \(report.knownRepos?.count ?? 0))\(storageSuffix)"
+                } else {
+                    summary = "Permits: \(report.activePermits.count)/\(report.maxConcurrent), GUI: \(report.gui.busy ? "busy" : "idle"), Slots: \(report.slots.count)\(storageSuffix)"
+                }
                 let envelope = SuccessEnvelope(
                     data: report,
-                    summary: "Permits: \(report.activePermits.count)/\(report.maxConcurrent), GUI: \(report.gui.busy ? "busy" : "idle"), Slots: \(report.slots.count)\(storageSuffix)"
+                    summary: summary
                 )
                 return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
             case "xclane_slots":
@@ -745,12 +810,16 @@ public final class XCLaneMCPServer: @unchecked Sendable {
         }
     }
 
-    private func handleJobTool(arguments: [String: JSONValue]) async throws -> JSONValue {
+    private func handleJobTool(
+        coordinator: SlotCoordinator,
+        arguments: [String: JSONValue]
+    ) async throws -> JSONValue {
         let action = arguments["action"]?.stringValue ?? "status"
         switch action {
         case "list":
-            let all = listJobSnapshots()
-            let envelope = SuccessEnvelope(data: all, summary: "\(all.count) background job(s)")
+            let limit = min(max(arguments["limit"]?.intValue ?? 20, 1), 100)
+            let entries = listJobEntries(limit: limit)
+            let envelope = SuccessEnvelope(data: entries, summary: "\(entries.count) background job(s)")
             return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
         case "status":
             guard let jobId = arguments["jobId"]?.stringValue, !jobId.isEmpty else {
@@ -762,6 +831,59 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             let envelope = SuccessEnvelope(
                 data: snapshot,
                 summary: "Job \(jobId): \(snapshot.state) (\(String(format: "%.1fs", snapshot.elapsedSeconds)))"
+            )
+            return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
+        case "log":
+            guard let jobId = arguments["jobId"]?.stringValue, !jobId.isEmpty else {
+                throw XCLaneError(.usageError, "`xclane_job` action=log requires `jobId`")
+            }
+            guard let snapshot = getJobSnapshot(jobId: jobId) else {
+                throw XCLaneError(.usageError, "Unknown background jobId: \(jobId)")
+            }
+            guard let rawLogPath = snapshot.logPath, !rawLogPath.isEmpty else {
+                throw XCLaneError(.usageError, "No log file recorded yet for job \(jobId)")
+            }
+            let canonicalRoot = URL(fileURLWithPath: coordinator.root)
+                .resolvingSymlinksInPath()
+                .standardizedFileURL
+                .path
+            let canonicalLogPath = URL(fileURLWithPath: rawLogPath)
+                .resolvingSymlinksInPath()
+                .standardizedFileURL
+                .path
+            let rootPrefix = canonicalRoot == "/" ? "/" : canonicalRoot + "/"
+            guard canonicalLogPath.hasPrefix(rootPrefix) else {
+                throw XCLaneError(.usageError, "Job log path is outside xclane root")
+            }
+            let data: Data
+            do {
+                data = try Data(contentsOf: URL(fileURLWithPath: canonicalLogPath))
+            } catch {
+                throw XCLaneError(.usageError, "Could not read log file at \(canonicalLogPath): \(error.localizedDescription)")
+            }
+            let content = String(decoding: data, as: UTF8.self)
+            var lines = content.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+            if lines.last?.isEmpty == true {
+                lines.removeLast()
+            }
+            let totalLines = lines.count
+            if let grep = arguments["grep"]?.stringValue, !grep.isEmpty {
+                lines = lines.filter { $0.localizedCaseInsensitiveContains(grep) }
+            }
+            let tailLimit = min(max(arguments["tailLines"]?.intValue ?? 80, 1), 500)
+            if lines.count > tailLimit {
+                lines = Array(lines.suffix(tailLimit))
+            }
+            let result = JobLogResult(
+                jobId: jobId,
+                logPath: canonicalLogPath,
+                totalLines: totalLines,
+                returnedLines: lines.count,
+                lines: lines
+            )
+            let envelope = SuccessEnvelope(
+                data: result,
+                summary: "Job \(jobId) log: \(lines.count) line(s) returned (of \(totalLines))"
             )
             return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
         case "wait":
@@ -799,14 +921,114 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             )
             return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
         default:
-            throw XCLaneError(.usageError, "Unknown job action: \(action) (expected status, wait, list, or cancel)")
+            throw XCLaneError(.usageError, "Unknown job action: \(action) (expected status, wait, list, log, or cancel)")
         }
+    }
+
+    private func runWithAutoBackground(
+        name: String,
+        cwd: String,
+        arguments: [String: JSONValue],
+        syncTimeoutSeconds: Int,
+        progressToken: JSONValue?
+    ) async -> JSONValue {
+        let attachState = ForegroundAttachState()
+        let tracker = ProgressTracker()
+        let startedAt = ContinuousClock.now
+        let shouldHeartbeat = progressToken != nil
+            && (name == "xclane_build" || name == "xclane_test" || name == "xclane_run")
+        let heartbeatTask: Task<Void, Never>?
+        if shouldHeartbeat, let progressToken {
+            let interval = progressHeartbeatInterval
+            heartbeatTask = Task.detached { [weak self] in
+                while !Task.isCancelled && !attachState.isDetached() {
+                    try? await Task.sleep(for: interval)
+                    if Task.isCancelled || attachState.isDetached() { break }
+                    if let sinceLast = tracker.timeSinceLastEmission(), sinceLast < interval {
+                        continue
+                    }
+                    let elapsedSec = Int((ContinuousClock.now - startedAt).components.seconds)
+                    let step = tracker.next()
+                    let notif = JSONRPCNotification(
+                        method: "notifications/progress",
+                        params: .object([
+                            "progressToken": progressToken,
+                            "progress": .int(step),
+                            "message": .string("Still running \(name) (\(elapsedSec)s)..."),
+                        ])
+                    )
+                    self?.emitNotification(MCPProtocol.encodeNotification(notif))
+                }
+            }
+        } else {
+            heartbeatTask = nil
+        }
+
+        let snapshot = startBackgroundJob(
+            name: name,
+            cwd: cwd,
+            arguments: arguments,
+            statusForwarder: { [weak self] msg in
+                guard !attachState.isDetached(), let progressToken else { return }
+                let step = tracker.next()
+                let notif = JSONRPCNotification(
+                    method: "notifications/progress",
+                    params: .object([
+                        "progressToken": progressToken,
+                        "progress": .int(step),
+                        "message": .string(msg),
+                    ])
+                )
+                self?.emitNotification(MCPProtocol.encodeNotification(notif))
+            }
+        )
+
+        let deadline = ContinuousClock.now + .seconds(syncTimeoutSeconds)
+        while ContinuousClock.now < deadline {
+            if Task.isCancelled {
+                attachState.detach()
+                heartbeatTask?.cancel()
+                _ = cancelJob(jobId: snapshot.jobId)
+                return MCPProtocol.toolResult(
+                    text: XCLaneError(.internalError, "Tool call cancelled").jsonEnvelope(),
+                    isError: true
+                )
+            }
+            if let completed = getCompletedJobResult(jobId: snapshot.jobId) {
+                attachState.detach()
+                heartbeatTask?.cancel()
+                return completed
+            }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+
+        attachState.detach()
+        heartbeatTask?.cancel()
+
+        if Task.isCancelled {
+            _ = cancelJob(jobId: snapshot.jobId)
+            return MCPProtocol.toolResult(
+                text: XCLaneError(.internalError, "Tool call cancelled").jsonEnvelope(),
+                isError: true
+            )
+        }
+        if let completed = getCompletedJobResult(jobId: snapshot.jobId) {
+            return completed
+        }
+
+        let current = getJobSnapshot(jobId: snapshot.jobId) ?? snapshot
+        let envelope = SuccessEnvelope(
+            data: current,
+            summary: "Still running after \(syncTimeoutSeconds)s — moved to background job \(snapshot.jobId); poll with xclane_job(action: \"wait\", jobId: \"\(snapshot.jobId)\")"
+        )
+        return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
     }
 
     private func startBackgroundJob(
         name: String,
         cwd: String,
-        arguments: [String: JSONValue]
+        arguments: [String: JSONValue],
+        statusForwarder: (@Sendable (String) -> Void)? = nil
     ) -> BackgroundJobSnapshot {
         let jobId = "job-" + UUID().uuidString.prefix(8).lowercased()
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
@@ -820,7 +1042,9 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             finishedAtEpochMs: nil,
             state: "running",
             recentStatus: ["Started \(name) in background"],
+            logPath: nil,
             resultText: nil,
+            rawResult: nil,
             isError: false,
             task: nil
         )
@@ -834,6 +1058,7 @@ public final class XCLaneMCPServer: @unchecked Sendable {
                 forceForeground: true,
                 statusObserver: { [weak self] msg in
                     self?.appendJobStatus(jobId: jobId, message: msg)
+                    statusForwarder?(msg)
                 }
             )
             self.finishJob(jobId: jobId, result: result)
@@ -845,11 +1070,15 @@ public final class XCLaneMCPServer: @unchecked Sendable {
     }
 
     private func appendJobStatus(jobId: String, message: String) {
+        let parsedLogPath = Self.extractLogPath(fromStatusMessage: message)
         jobsLock.lock()
         if var rec = jobs[jobId] {
             rec.recentStatus.append(message)
             if rec.recentStatus.count > 20 {
                 rec.recentStatus.removeFirst(rec.recentStatus.count - 20)
+            }
+            if rec.logPath == nil, let parsedLogPath {
+                rec.logPath = parsedLogPath
             }
             jobs[jobId] = rec
         }
@@ -863,6 +1092,7 @@ public final class XCLaneMCPServer: @unchecked Sendable {
         if case .array(let content) = result.objectValue?["content"] {
             text = content.first?.objectValue?["text"]?.stringValue
         }
+        let parsedLogPath = Self.extractLogPath(fromResultText: text)
 
         jobsLock.lock()
         if var rec = jobs[jobId] {
@@ -871,11 +1101,23 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             }
             rec.finishedAtEpochMs = rec.finishedAtEpochMs ?? nowMs
             rec.resultText = text
+            rec.rawResult = result
             rec.isError = isErr
+            if rec.logPath == nil, let parsedLogPath {
+                rec.logPath = parsedLogPath
+            }
             rec.task = nil
             jobs[jobId] = rec
         }
+        pruneFinishedJobsLocked()
         jobsLock.unlock()
+    }
+
+    private func getCompletedJobResult(jobId: String) -> JSONValue? {
+        jobsLock.lock()
+        defer { jobsLock.unlock() }
+        guard let rec = jobs[jobId], rec.state != "running" else { return nil }
+        return rec.rawResult
     }
 
     private func getJobSnapshot(jobId: String) -> BackgroundJobSnapshot? {
@@ -886,13 +1128,60 @@ public final class XCLaneMCPServer: @unchecked Sendable {
         return makeJobSnapshot(rec, nowMs: nowMs)
     }
 
-    private func listJobSnapshots() -> [BackgroundJobSnapshot] {
+    private func listJobEntries(limit: Int) -> [BackgroundJobListEntry] {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         jobsLock.lock()
         defer { jobsLock.unlock() }
         return jobs.values
             .sorted { $0.startedAtEpochMs > $1.startedAtEpochMs }
-            .map { makeJobSnapshot($0, nowMs: nowMs) }
+            .prefix(limit)
+            .map { rec in
+                let endMs = rec.finishedAtEpochMs ?? nowMs
+                let elapsed = max(0.0, Double(endMs - rec.startedAtEpochMs) / 1000.0)
+                return BackgroundJobListEntry(
+                    jobId: rec.id,
+                    tool: rec.tool,
+                    cwd: rec.cwd,
+                    state: rec.state,
+                    startedAtEpochMs: rec.startedAtEpochMs,
+                    finishedAtEpochMs: rec.finishedAtEpochMs,
+                    elapsedSeconds: elapsed,
+                    isError: rec.isError,
+                    logPath: rec.logPath,
+                    lastStatus: rec.recentStatus.last
+                )
+            }
+    }
+
+    private func pruneFinishedJobsLocked() {
+        let finished = jobs.values
+            .filter { $0.state != "running" }
+            .sorted { ($0.finishedAtEpochMs ?? $0.startedAtEpochMs) > ($1.finishedAtEpochMs ?? $1.startedAtEpochMs) }
+        guard finished.count > Self.maxRetainedFinishedJobs else { return }
+        for old in finished.dropFirst(Self.maxRetainedFinishedJobs) {
+            jobs.removeValue(forKey: old.id)
+        }
+    }
+
+    private static func extractLogPath(fromStatusMessage message: String) -> String? {
+        guard let start = message.range(of: "(log: ") else { return nil }
+        let rest = message[start.upperBound...]
+        guard let end = rest.firstIndex(of: ")") else { return nil }
+        let path = String(rest[..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return path.isEmpty ? nil : path
+    }
+
+    private static func extractLogPath(fromResultText text: String?) -> String? {
+        guard let text,
+              let data = text.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let dataObj = json["data"] as? [String: Any],
+              let logPath = dataObj["logPath"] as? String,
+              !logPath.isEmpty
+        else {
+            return nil
+        }
+        return logPath
     }
 
     private func cancelJob(jobId: String) -> BackgroundJobSnapshot? {
@@ -950,6 +1239,7 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             finishedAtEpochMs: rec.finishedAtEpochMs,
             elapsedSeconds: elapsed,
             recentStatus: rec.recentStatus,
+            logPath: rec.logPath,
             isError: rec.isError,
             resultText: rec.resultText
         )
@@ -981,7 +1271,8 @@ public final class XCLaneMCPServer: @unchecked Sendable {
                     "noSharedSDKCaches": prop("boolean", "Disable shared Apple SDK module and stat caches"),
                     "fastAgent": prop("boolean", "Skip dSYMs, debug dylib, stdlib copy & product validation"),
                     "productsDir": prop("string", "Clone built products and remapped dSYMs to this directory"),
-                    "background": prop("boolean", "Run asynchronously in the background and return a jobId immediately (poll with xclane_job) to avoid hard MCP tool timeouts on cold builds"),
+                    "background": prop("boolean", "Run asynchronously in the background and return a jobId immediately (poll with xclane_job). Set false to disable auto-backgrounding"),
+                    "syncTimeoutSeconds": prop("integer", "Auto-background after N seconds when background is omitted (default: 90; 0 disables)"),
                 ]
             ),
             toolDef(
@@ -1013,7 +1304,8 @@ public final class XCLaneMCPServer: @unchecked Sendable {
                     "fastAgent": prop("boolean", "Skip dSYMs, debug dylib, stdlib copy & product validation"),
                     "affected": prop("boolean", "Run only test targets impacted by git changes (via PIFCache)"),
                     "affectedBase": prop("string", "Compare changes against git ref (implies affected=true)"),
-                    "background": prop("boolean", "Run asynchronously in the background and return a jobId immediately (poll with xclane_job) to avoid hard MCP tool timeouts"),
+                    "background": prop("boolean", "Run asynchronously in the background and return a jobId immediately (poll with xclane_job). Set false to disable auto-backgrounding"),
+                    "syncTimeoutSeconds": prop("integer", "Auto-background after N seconds when background is omitted (default: 90; 0 disables)"),
                 ]
             ),
             toolDef(
@@ -1026,17 +1318,21 @@ public final class XCLaneMCPServer: @unchecked Sendable {
                     "waitSeconds": prop("integer", "Maximum seconds to wait for GUI yield, permit, or slot"),
                     "stallTimeoutSeconds": prop("integer", "Kill stalled command after N idle seconds (0 disables)"),
                     "noYield": prop("boolean", "Bypass Xcode GUI yield gate"),
-                    "background": prop("boolean", "Run asynchronously in the background and return a jobId immediately (poll with xclane_job)"),
+                    "background": prop("boolean", "Run asynchronously in the background and return a jobId immediately (poll with xclane_job). Set false to disable auto-backgrounding"),
+                    "syncTimeoutSeconds": prop("integer", "Auto-background after N seconds when background is omitted (default: 90; 0 disables)"),
                 ],
                 required: ["command"]
             ),
             toolDef(
                 name: "xclane_job",
-                description: "Inspect, wait on, list, or cancel background jobs launched with background=true on xclane_build, xclane_test, or xclane_run.",
+                description: "Inspect, wait on, list, read logs from, or cancel background jobs launched explicitly or auto-backgrounded from xclane_build, xclane_test, xclane_run, or xclane_slots(warm).",
                 properties: [
-                    "action": prop("string", "Action to perform: status, wait, list, or cancel (default: status)"),
-                    "jobId": prop("string", "Background job ID returned by a background=true call"),
+                    "action": prop("string", "Action to perform: status, wait, list, log, or cancel (default: status)"),
+                    "jobId": prop("string", "Background job ID returned by a background/auto-backgrounded call"),
                     "timeoutSeconds": prop("integer", "Max seconds for action=wait to block before returning current state (1-120, default: 30)"),
+                    "limit": prop("integer", "Maximum jobs returned for action=list (1-100, default: 20)"),
+                    "tailLines": prop("integer", "Trailing log lines to return for action=log (1-500, default: 80)"),
+                    "grep": prop("string", "Case-insensitive substring filter applied before tailing lines for action=log"),
                 ]
             ),
             toolDef(
@@ -1075,7 +1371,8 @@ public final class XCLaneMCPServer: @unchecked Sendable {
                     "configuration": prop("string", "Optional configuration when overriding replay args (action=warm)"),
                     "destination": prop("string", "Optional destination when overriding replay args (action=warm)"),
                     "extraArgs": arrayProp("Additional xcodebuild arguments for action=warm"),
-                    "background": prop("boolean", "Run action=warm asynchronously and return a jobId (poll with xclane_job)"),
+                    "background": prop("boolean", "Run action=warm asynchronously and return a jobId (poll with xclane_job). Set false to disable auto-backgrounding"),
+                    "syncTimeoutSeconds": prop("integer", "Auto-background after N seconds when background is omitted (default: 90; 0 disables)"),
                 ]
             ),
             toolDef(

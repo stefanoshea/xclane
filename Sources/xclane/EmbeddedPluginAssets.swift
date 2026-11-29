@@ -214,7 +214,7 @@ enum EmbeddedPluginAssets {
             executable: false,
             base64: """
                 ewogICJuYW1lIjogInhjbGFuZSIsCiAgImRpc3BsYXlOYW1lIjogIlhDTGFuZSIsCiAgInZlcnNp
-                b24iOiAiMC4yLjQiLAogICJkZXNjcmlwdGlvbiI6ICJOYXRpdmUgWGNvZGUgYnVpbGQgY29vcmRp
+                b24iOiAiMC4zLjAiLAogICJkZXNjcmlwdGlvbiI6ICJOYXRpdmUgWGNvZGUgYnVpbGQgY29vcmRp
                 bmF0b3Igd2l0aCB3YXJtIGZpeGVkLXBhdGggYnVpbGQgc2xvdHMsIG1hbmFnZWQgc2ltdWxhdG9y
                 IHBvb2xpbmcsIGFuZCBYY29kZSBHVUkgY29vcmRpbmF0aW9uIGZvciBwYXJhbGxlbCBhZ2VudHMg
                 YW5kIGdpdCB3b3JrdHJlZXMuIiwKICAic3VnZ2VzdGVkUHJvbXB0cyI6IFsKICAgICJCdWlsZCB0

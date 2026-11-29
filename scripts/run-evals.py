@@ -139,10 +139,10 @@ def eval_worktree_mirror_and_mtime(xclane_bin: str, sandbox: Path) -> tuple[bool
     if d2["syncedFiles"] != 0:
         return False, f"Expected syncedFiles=0 on repeat wt1 run, got {d2['syncedFiles']}"
 
-    # 3. Cross-worktree run in wt-2 on pinned slot 1 -> only 1 changed file copied, File050 mtime preserved, artifact written back
+    # 3. Cross-worktree run in wt-2 without --slot -> auto-selects warm slot 1, only 1 changed file copied, File050 mtime preserved, artifact written back
     r3 = run(
         [
-            xclane_bin, "run", "--from", str(wt2), "--slot", "1", "--no-yield", "--json", "--",
+            xclane_bin, "run", "--from", str(wt2), "--no-yield", "--json", "--",
             "/bin/sh", "-c", "echo generated-in-slot > Generated.txt",
         ],
         env=env,
@@ -150,6 +150,8 @@ def eval_worktree_mirror_and_mtime(xclane_bin: str, sandbox: Path) -> tuple[bool
     if r3.returncode != 0:
         return False, f"wt2 run failed: {r3.stderr}"
     d3 = json.loads(r3.stdout)["data"]
+    if d3["slot"] != 1:
+        return False, f"Expected auto-selected warm slot=1 switching wt1->wt2, got slot={d3['slot']}"
     if d3["syncedFiles"] != 1:
         return False, f"Expected syncedFiles=1 switching wt1->wt2, got {d3['syncedFiles']}"
     if slot1_targets[0].stat().st_mtime_ns != mtime_before:

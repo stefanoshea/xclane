@@ -153,4 +153,24 @@ struct DiagnosticParserTests {
         #expect(parsed.cacheWarnings[0].contains("DecodingError.dataCorrupted"))
         #expect(parsed.compiledSwiftFiles == 1)
     }
+
+    @Test("StreamAccumulator matches parse(output:) including Undefined symbols lookahead")
+    func streamAccumulatorMatchesParse() {
+        let log = """
+        SwiftCompile normal arm64 Compiling\\ A.swift /repo/A.swift
+        Undefined symbols for architecture arm64:
+          "_missingSymbol", referenced from:
+        /repo/A.swift:42:5: warning: unused variable
+        Test Case '-[MyTests testAlpha]' passed (0.001 seconds).
+        """
+        let fromBatch = DiagnosticParser.parse(output: log)
+        let acc = DiagnosticParser.StreamAccumulator()
+        log.enumerateLines { line, _ in acc.consume(line: line) }
+        let fromStream = acc.finish()
+        #expect(fromStream == fromBatch)
+        #expect(fromStream.compiledSwiftFiles == 1)
+        #expect(fromStream.warnings.count == 1)
+        #expect(fromStream.errors.count == 1)
+        #expect(fromStream.errors[0].message.contains("\"_missingSymbol\""))
+    }
 }

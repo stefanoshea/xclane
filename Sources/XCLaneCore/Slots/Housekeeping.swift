@@ -124,7 +124,7 @@ public enum Housekeeping {
             let dormantMs: Int64? = config.slotIdleDays > 0 ? Int64(config.slotIdleDays) * 86_400_000 : nil
             for n in slotNumbers {
                 let paths = repoIdentity.slotPaths(n)
-                let state = SlotState.load(from: paths.state)
+                let state = SlotState.loadMetadata(from: paths.state)
                 if n > config.slots {
                     let lastUsed = state.usedAtEpochMs ?? 0
                     if nowMs - lastUsed > excessSlotIdleMs {

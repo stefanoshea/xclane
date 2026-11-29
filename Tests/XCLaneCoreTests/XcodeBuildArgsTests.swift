@@ -223,6 +223,27 @@ struct XcodeBuildArgsTests {
         defer { try? FileManager.default.removeItem(at: tmp) }
 
         let repo = RepoIdentity(worktree: "/repo/wt", main: "/repo/main", dir: tmp.path)
+        let defaultInjected = SharedCacheManager.injectCacheArgs(
+            into: ["-scheme", "App", "build"],
+            repo: repo,
+            config: UserConfig(),
+            disableCache: false
+        )
+        #expect(defaultInjected.contains("-packageCachePath"))
+        #expect(defaultInjected.contains(SharedCacheManager.defaultPackageCachePath()))
+        #expect(!defaultInjected.contains("COMPILATION_CACHE_ENABLE_CACHING=YES"))
+        #expect(!defaultInjected.contains("COMPILATION_CACHE_CAS_PATH=\(repo.compilationCacheDir)"))
+
+        let forceCacheInjected = SharedCacheManager.injectCacheArgs(
+            into: ["-scheme", "App", "build"],
+            repo: repo,
+            config: UserConfig(),
+            disableCache: false,
+            forceCache: true
+        )
+        #expect(forceCacheInjected.contains("COMPILATION_CACHE_ENABLE_CACHING=YES"))
+        #expect(forceCacheInjected.contains("COMPILATION_CACHE_CAS_PATH=\(repo.compilationCacheDir)"))
+
         let config = UserConfig(enableCompilationCache: true, sharePackageCache: true)
 
         let injected = SharedCacheManager.injectCacheArgs(
@@ -232,7 +253,7 @@ struct XcodeBuildArgsTests {
             disableCache: false
         )
         #expect(injected.contains("-packageCachePath"))
-        #expect(injected.contains(repo.packageCacheDir))
+        #expect(injected.contains(SharedCacheManager.defaultPackageCachePath()))
         #expect(injected.contains("COMPILATION_CACHE_ENABLE_CACHING=YES"))
         #expect(injected.contains("COMPILATION_CACHE_CAS_PATH=\(repo.compilationCacheDir)"))
         #expect(injected.contains("COMPILATION_CACHE_LIMIT_SIZE=10G"))
@@ -280,6 +301,36 @@ struct XcodeBuildArgsTests {
         #expect(!disabled.contains(where: { $0.hasPrefix("COMPILATION_CACHE_LIMIT_SIZE=") }))
         #expect(!disabled.contains("SWIFT_ENABLE_PREFIX_MAPPING=YES"))
         #expect(!disabled.contains("CLANG_ENABLE_PREFIX_MAPPING=YES"))
+        #expect(!disabled.contains(where: { $0.hasPrefix("SWIFT_OTHER_PREFIX_MAPPINGS=") }))
+        #expect(!disabled.contains(where: { $0.hasPrefix("CLANG_OTHER_PREFIX_MAPPINGS=") }))
+
+        let slotInjected = SharedCacheManager.injectCacheArgs(
+            into: ["-scheme", "App", "build"],
+            repo: repo,
+            config: config,
+            disableCache: false,
+            slotDir: "/tmp/xclane slot root/slots/1"
+        )
+        let swiftOther = try #require(slotInjected.first(where: { $0.hasPrefix("SWIFT_OTHER_PREFIX_MAPPINGS=") }))
+        let clangOther = try #require(slotInjected.first(where: { $0.hasPrefix("CLANG_OTHER_PREFIX_MAPPINGS=") }))
+        #expect(swiftOther.contains("$(inherited)"))
+        #expect(swiftOther.contains("\"/tmp/xclane slot root/slots/1=/^slot\""))
+        #expect(swiftOther.contains("\"/private/tmp/xclane slot root/slots/1=/^slot\""))
+        #expect(clangOther.contains("$(inherited)"))
+        #expect(clangOther.contains("\"/private/tmp/xclane slot root/slots/1=/^slot\""))
+
+        // Caller overrides are respected
+        let callerOther = SharedCacheManager.injectSlotPrefixMappings(
+            into: [
+                "-scheme", "App",
+                "COMPILATION_CACHE_ENABLE_CACHING=YES",
+                "SWIFT_OTHER_PREFIX_MAPPINGS=$(inherited) /custom=/^c",
+                "build",
+            ],
+            slotDir: "/slots/2"
+        )
+        #expect(callerOther.filter { $0.hasPrefix("SWIFT_OTHER_PREFIX_MAPPINGS=") } == ["SWIFT_OTHER_PREFIX_MAPPINGS=$(inherited) /custom=/^c"])
+        #expect(callerOther.contains("CLANG_OTHER_PREFIX_MAPPINGS=$(inherited) /slots/2=/^slot"))
     }
 
     @Test("cache mode and injected cache settings change BuildFlavor keySettingsHash and trigger flavorSwitched")
@@ -800,5 +851,119 @@ struct XcodeBuildArgsTests {
             bootstrappedFromXcode: false
         ))
         #expect(!SharedCacheManager.workspaceStateCoversRevisions(["other-rev"], in: slotDD.path))
+    }
+
+    @Test("sourcePackagesSnapshotBootstrapsWhenDonorSlotIsBusy")
+    func sourcePackagesSnapshotBootstrapsWhenDonorSlotIsBusy() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xclane-sp-snapshot-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let repo = RepoIdentity(worktree: "/repo/wt", main: "/repo/main", dir: tmp.path)
+        let slot1 = repo.slotPaths(1)
+        let slot2 = repo.slotPaths(2)
+        let sp1 = URL(fileURLWithPath: slot1.derivedData).appendingPathComponent("SourcePackages")
+        let fm = FileManager.default
+        for sub in ["repositories", "checkouts", "artifacts"] {
+            try fm.createDirectory(at: sp1.appendingPathComponent(sub), withIntermediateDirectories: true)
+            try Data("\(sub)-snap\n".utf8).write(to: sp1.appendingPathComponent("\(sub)/marker.txt"))
+        }
+        let stateObj: [String: Any] = [
+            "object": [
+                "dependencies": [
+                    [
+                        "packageRef": [
+                            "location": "\(slot1.src)/Packages/CoreKit",
+                            "name": "CoreKit",
+                        ],
+                        "state": [
+                            "name": "fileSystem",
+                            "path": "\(slot1.src)/Packages/CoreKit",
+                        ],
+                    ],
+                ],
+                "artifacts": [
+                    ["path": "\(slot1.derivedData)/SourcePackages/artifacts/Foo.xcframework"],
+                ],
+            ],
+        ]
+        try JSONSerialization.data(withJSONObject: stateObj, options: [.prettyPrinted])
+            .write(to: sp1.appendingPathComponent("workspace-state.json"))
+
+        SharedCacheManager.refreshSourcePackagesSnapshotIfNeeded(
+            repo: repo,
+            sourceSlot: slot1,
+            packageResolvedHash: "v2:hash-abc"
+        )
+
+        try fm.createDirectory(atPath: slot1.dir, withIntermediateDirectories: true)
+        let donorLock = try #require(
+            KernelLock.tryAcquire(lockPath: slot1.lock, ownerPath: slot1.owner, label: "busy-donor")
+        )
+        defer { donorLock.release() }
+
+        let bootstrapped = SharedCacheManager.bootstrapSourcePackagesIfNeeded(
+            repo: repo,
+            targetSlot: slot2,
+            slotCount: 3
+        )
+        #expect(bootstrapped.bootstrapped)
+        #expect(bootstrapped.donorPackageResolvedHash == "v2:hash-abc")
+
+        let sp2 = URL(fileURLWithPath: slot2.derivedData).appendingPathComponent("SourcePackages")
+        for sub in ["repositories", "checkouts", "artifacts"] {
+            #expect(fm.fileExists(atPath: sp2.appendingPathComponent("\(sub)/marker.txt").path))
+        }
+        let rewrittenText = try String(contentsOf: sp2.appendingPathComponent("workspace-state.json"), encoding: .utf8)
+        #expect(rewrittenText.contains("\(slot2.src)/Packages/CoreKit"))
+        #expect(rewrittenText.contains("\(slot2.derivedData)/SourcePackages/artifacts/Foo.xcframework"))
+        #expect(!rewrittenText.contains(slot1.src))
+        #expect(!rewrittenText.contains(slot1.derivedData))
+    }
+
+    @Test("activeXcodeBuildPermitCount ignores non-xcodebuild run permits for -jobs cap")
+    func activeXcodeBuildPermitCountIgnoresNonXcodeBuildPermits() async throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xclane-permit-filter-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let pBuild = try await PermitPool.acquire(
+            root: tmp.path,
+            maxConcurrent: 3,
+            waitSeconds: 0,
+            label: "xcodebuild"
+        )
+        defer { pBuild.release() }
+        let pRun = try await PermitPool.acquire(
+            root: tmp.path,
+            maxConcurrent: 3,
+            waitSeconds: 0,
+            label: "sleep"
+        )
+        defer { pRun.release() }
+
+        let countWithRun = SlotCoordinator.activeXcodeBuildPermitCount(root: tmp.path, maxConcurrent: 3)
+        #expect(countWithRun == 1)
+        #expect(SlotCoordinator.injectConcurrencyJobCapIfNeeded(
+            into: ["-scheme", "MyApp", "build"],
+            activePermitCount: countWithRun,
+            processorCount: 10
+        ).cappedJobs == nil)
+
+        let pBuild2 = try await PermitPool.acquire(
+            root: tmp.path,
+            maxConcurrent: 3,
+            waitSeconds: 0,
+            label: "xcodebuild"
+        )
+        defer { pBuild2.release() }
+
+        let countWithTwoBuilds = SlotCoordinator.activeXcodeBuildPermitCount(root: tmp.path, maxConcurrent: 3)
+        #expect(countWithTwoBuilds == 2)
+        #expect(SlotCoordinator.injectConcurrencyJobCapIfNeeded(
+            into: ["-scheme", "MyApp", "build"],
+            activePermitCount: countWithTwoBuilds,
+            processorCount: 10
+        ).cappedJobs == 5)
     }
 }

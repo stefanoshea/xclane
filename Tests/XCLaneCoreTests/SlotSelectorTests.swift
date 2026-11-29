@@ -23,9 +23,9 @@ struct SlotSelectorTests {
     @Test("Orders slots strictly across Tiers 0 through 4")
     func tierOrdering() {
         let candidates: [SlotCandidate] = [
-            // Tier 4: cold slot
+            // Tier 3: cold slot
             SlotCandidate(slotNumber: 1, state: SlotState()),
-            // Tier 3: warm slot, different worktree & different flavor
+            // Tier 4: warm slot, different worktree & different flavor
             SlotCandidate(
                 slotNumber: 2,
                 state: SlotState(
@@ -36,7 +36,7 @@ struct SlotSelectorTests {
                     buildFlavor: flavorB
                 )
             ),
-            // Tier 2: same worktree, different flavor
+            // Tier 1: same worktree, different flavor
             SlotCandidate(
                 slotNumber: 3,
                 state: SlotState(
@@ -46,7 +46,7 @@ struct SlotSelectorTests {
                     buildFlavor: flavorB
                 )
             ),
-            // Tier 1: different worktree, same flavor
+            // Tier 2: different worktree, same flavor
             SlotCandidate(
                 slotNumber: 4,
                 state: SlotState(
@@ -77,12 +77,12 @@ struct SlotSelectorTests {
             diffFilesBetween: { _, _ in ["x.swift"] }
         )
 
-        // Tier 0 (5) -> Tier 1 same-worktree diff flavor (3) -> Tier 2 cold (1)
-        // -> Tier 3 cross-worktree same flavor (4) -> Tier 4 cross-worktree warm (2)
-        #expect(order == [5, 3, 1, 4, 2])
+        // Tier 0 (5) -> Tier 1 same-worktree diff flavor (3) -> Tier 2 cross-worktree same flavor (4)
+        // -> Tier 3 cold (1) -> Tier 4 cross-worktree warm diff flavor (2)
+        #expect(order == [5, 3, 4, 1, 2])
     }
 
-    @Test("Tier 3 sorts by true diff count (git diff U slot dirty U current dirty), then LRU")
+    @Test("Tier 2 sorts by true diff count (git diff U slot dirty U current dirty), then LRU")
     func tier1TrueDiffAndLRU() {
         let candidates: [SlotCandidate] = [
             // Diff = {"a.swift", "b.swift", "c.swift"} -> 3
@@ -134,8 +134,8 @@ struct SlotSelectorTests {
         #expect(order == [3, 2, 1])
     }
 
-    @Test("Prefers same worktree and cold slots over evicting another worktree's warm slot")
-    func prefersSameWorktreeAndColdSlotOverEvictingWarmOtherWorktree() {
+    @Test("Prefers same worktree first, then cross-worktree matching flavor over cold slots")
+    func prefersSameWorktreeOverCrossWorktreeAndCrossWorktreeSameFlavorOverCold() {
         let buildFlavor = BuildFlavor(
             scheme: "MyApp",
             configuration: "Debug",
@@ -181,11 +181,39 @@ struct SlotSelectorTests {
             diffFilesBetween: { _, _ in [] }
         )
 
-        // Slot 1 (same worktree, same scheme/config/dest) beats cold Slot 3, and both avoid evicting wt-main's Slot 2.
-        #expect(order == [1, 3, 2])
+        // Slot 1 (same worktree, same scheme/config/dest) beats Slot 2 (other worktree, same flavor), which beats cold Slot 3.
+        #expect(order == [1, 2, 3])
     }
 
-    @Test("Nil flavor skips Tier 3 and matches Tier 0 only when slot flavor is also nil")
+    @Test("Reuses warm matching-flavor slot across sequential fresh worktrees before opening cold slots")
+    func reusesWarmMatchingFlavorSlotAcrossSequentialFreshWorktreesBeforeColdSlot() {
+        let candidates: [SlotCandidate] = [
+            SlotCandidate(
+                slotNumber: 1,
+                state: SlotState(
+                    source: "/repo/wt-1",
+                    head: "h1",
+                    usedAtEpochMs: 100,
+                    buildFlavor: flavorA
+                )
+            ),
+            SlotCandidate(slotNumber: 2, state: SlotState()),
+            SlotCandidate(slotNumber: 3, state: SlotState()),
+        ]
+
+        let order = SlotSelector.orderSlots(
+            candidates: candidates,
+            worktree: "/repo/wt-2a",
+            head: "h2",
+            flavor: flavorA,
+            currentDirtyPaths: [],
+            diffFilesBetween: { _, _ in ["Changed.swift"] }
+        )
+
+        #expect(order == [1, 2, 3])
+    }
+
+    @Test("Nil flavor matches only nil-flavor slots in Tier 2 and leaves xcodebuild slots in Tier 4 behind cold slots")
     func nilFlavorBehavior() {
         let candidates: [SlotCandidate] = [
             SlotCandidate(
@@ -212,8 +240,26 @@ struct SlotSelectorTests {
         )
 
         // Slot 3 is Tier 0 (same worktree + nil flavor), Slot 2 is Tier 1 (same worktree + different flavor),
-        // Slot 1 is Tier 4 (warm, different worktree — NOT Tier 3 because flavor == nil).
+        // Slot 1 is Tier 2 (different worktree + nil flavor matching flavor == nil).
         #expect(order == [3, 2, 1])
+
+        let withColdAndXcodebuild: [SlotCandidate] = [
+            SlotCandidate(
+                slotNumber: 1,
+                state: SlotState(source: "/repo/other", head: "h1", usedAtEpochMs: 100, buildFlavor: flavorA)
+            ),
+            SlotCandidate(slotNumber: 2, state: SlotState()),
+        ]
+        let isolatedOrder = SlotSelector.orderSlots(
+            candidates: withColdAndXcodebuild,
+            worktree: "/repo/wt2",
+            head: "h2",
+            flavor: nil,
+            currentDirtyPaths: [],
+            diffFilesBetween: { _, _ in [] }
+        )
+        // Cold Slot 2 (Tier 3) beats Slot 1 (Tier 4, has xcodebuild buildFlavorA != nil).
+        #expect(isolatedOrder == [2, 1])
     }
 
     @Test("SlotState atomic save and forgiving load")
@@ -244,5 +290,49 @@ struct SlotSelectorTests {
         // Corrupt JSON -> forgiving empty state
         try Data("{not valid json".utf8).write(to: URL(fileURLWithPath: statePath))
         #expect(SlotState.load(from: statePath) == SlotState())
+    }
+
+    @Test("SlotState split metadata/manifest save, load, and legacy migration")
+    func splitMetadataAndManifestRoundTrip() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xclane-slot-manifest-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let statePath = tempDir.appendingPathComponent("state.json").path
+        let manifestPath = tempDir.appendingPathComponent("manifest.json").path
+
+        let record = FileStatRecord(size: 99, mtimeNs: 1_700_000_123, mode: 0o644)
+        let files = ["Sources/Bar.swift": MirroredFileState(src: record, dst: record, gitOID: "cafe1234")]
+        let original = SlotState(
+            source: "/tmp/repo-wt",
+            head: "deadbeef",
+            usedAtEpochMs: 1_700_000_555_000,
+            dirtyPaths: ["Sources/Bar.swift"],
+            buildFlavor: flavorA,
+            packageResolvedHash: "v2:hash",
+            flavorCompiledCounts: [flavorA.cacheKey: 12],
+            prepared: ["codegen": ["v1"]],
+            files: files
+        )
+
+        // Legacy state.json migration (manifest.json does not exist yet)
+        try original.save(to: statePath)
+        let migrated = SlotState.loadWithManifest(statePath: statePath, manifestPath: manifestPath)
+        #expect(migrated == original)
+
+        // Split write keeps files out of state.json and stores them in manifest.json
+        try original.saveMetadata(to: statePath)
+        try SlotState.saveManifest(original.files, to: manifestPath)
+
+        let rawStateText = try String(contentsOfFile: statePath, encoding: .utf8)
+        #expect(!rawStateText.contains("\"files\""))
+
+        let metaOnly = SlotState.loadMetadata(from: statePath)
+        #expect(metaOnly.source == original.source)
+        #expect(metaOnly.buildFlavor == original.buildFlavor)
+        #expect(metaOnly.files.isEmpty)
+
+        let loadedFull = SlotState.loadWithManifest(statePath: statePath, manifestPath: manifestPath)
+        #expect(loadedFull == original)
     }
 }

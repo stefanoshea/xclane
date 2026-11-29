@@ -33,6 +33,21 @@ public enum PackageResolutionReason: Sendable, Equatable {
 public enum SharedCacheManager {
     public static let packageResolvedHashVersionPrefix = "v2:"
 
+    private struct SourcePackagesSnapshotMeta: Codable, Sendable, Equatable {
+        let sourceSlotSrc: String
+        let sourceDerivedData: String
+        let packageResolvedHash: String?
+        let createdAtEpochMs: Int64
+    }
+
+    public static func defaultPackageCachePath(
+        env: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String {
+        URL(fileURLWithPath: XCLaneLayout.effectiveHome(env: env))
+            .appendingPathComponent("Library/Caches/org.swift.swiftpm")
+            .path
+    }
+
     private static let packageResolutionOverrideFlags: Set<String> = [
         "-resolvePackageDependencies",
         "-skipPackageUpdates",
@@ -40,19 +55,89 @@ public enum SharedCacheManager {
         "-disableAutomaticPackageResolution",
     ]
 
+    public static func slotPrefixMappingValue(slotDir: String) -> String {
+        let trimmedInput = stripTrailingSlash(URL(fileURLWithPath: slotDir).standardizedFileURL.path)
+        let resolvedPath = stripTrailingSlash(
+            URL(fileURLWithPath: trimmedInput).resolvingSymlinksInPath().standardizedFileURL.path
+        )
+
+        var candidates: [String] = [resolvedPath]
+        if !candidates.contains(trimmedInput) {
+            candidates.append(trimmedInput)
+        }
+        for path in [resolvedPath, trimmedInput] {
+            if let alias = privateAlias(for: path), !candidates.contains(alias) {
+                candidates.append(alias)
+            }
+        }
+
+        let formatted = candidates.map { path -> String in
+            let mapping = "\(path)=/^slot"
+            if mapping.contains(where: { $0.isWhitespace || $0 == "\"" || $0 == "'" || $0 == "\\" }) {
+                let escaped = mapping
+                    .replacingOccurrences(of: "\\", with: "\\\\")
+                    .replacingOccurrences(of: "\"", with: "\\\"")
+                return "\"\(escaped)\""
+            }
+            return mapping
+        }
+        return "$(inherited) " + formatted.joined(separator: " ")
+    }
+
+    public static func injectSlotPrefixMappings(
+        into args: [String],
+        slotDir: String
+    ) -> [String] {
+        guard args.contains("COMPILATION_CACHE_ENABLE_CACHING=YES") else {
+            return args
+        }
+        var result = args
+        let mapping = slotPrefixMappingValue(slotDir: slotDir)
+        if !result.contains(where: { $0.hasPrefix("SWIFT_OTHER_PREFIX_MAPPINGS=") }) {
+            result.append("SWIFT_OTHER_PREFIX_MAPPINGS=\(mapping)")
+        }
+        if !result.contains(where: { $0.hasPrefix("CLANG_OTHER_PREFIX_MAPPINGS=") }) {
+            result.append("CLANG_OTHER_PREFIX_MAPPINGS=\(mapping)")
+        }
+        return result
+    }
+
+    private static func stripTrailingSlash(_ path: String) -> String {
+        if path.count > 1, path.hasSuffix("/") {
+            return String(path.dropLast())
+        }
+        return path
+    }
+
+    private static func privateAlias(for path: String) -> String? {
+        for prefix in ["/private/tmp", "/private/var", "/private/etc"] {
+            if path == prefix || path.hasPrefix(prefix + "/") {
+                return String(path.dropFirst("/private".count))
+            }
+        }
+        for prefix in ["/tmp", "/var", "/etc"] {
+            if path == prefix || path.hasPrefix(prefix + "/") {
+                return "/private" + path
+            }
+        }
+        return nil
+    }
+
     public static func injectCacheArgs(
         into args: [String],
         repo: RepoIdentity,
         config: UserConfig,
         disableCache: Bool = false,
-        createDirectories: Bool = true
+        forceCache: Bool = false,
+        createDirectories: Bool = true,
+        slotDir: String? = nil
     ) -> [String] {
         var result = args
 
         if config.sharePackageCache {
             if !result.contains("-packageCachePath") {
                 result.append("-packageCachePath")
-                result.append(repo.packageCacheDir)
+                result.append(defaultPackageCachePath())
             }
         }
 
@@ -60,7 +145,7 @@ public enum SharedCacheManager {
             if !result.contains(where: { $0.hasPrefix("COMPILATION_CACHE_ENABLE_CACHING=") }) {
                 result.append("COMPILATION_CACHE_ENABLE_CACHING=NO")
             }
-        } else if config.enableCompilationCache {
+        } else if forceCache || config.enableCompilationCache {
             let hasEnableFlag = result.contains { $0.hasPrefix("COMPILATION_CACHE_ENABLE_CACHING=") }
             let hasCASPath = result.contains {
                 $0.hasPrefix("COMPILATION_CACHE_CAS_PATH=") || $0.hasPrefix("COMPILATION_CACHE_PATH=")
@@ -92,10 +177,19 @@ public enum SharedCacheManager {
                     result.append("\(setting)=YES")
                 }
             }
+            if let slotDir {
+                result = injectSlotPrefixMappings(into: result, slotDir: slotDir)
+            }
         }
 
         if createDirectories {
-            ensureCacheDirectories(for: result, repo: repo, config: config, disableCache: disableCache)
+            ensureCacheDirectories(
+                for: result,
+                repo: repo,
+                config: config,
+                disableCache: disableCache,
+                forceCache: forceCache
+            )
         }
 
         return result
@@ -105,22 +199,125 @@ public enum SharedCacheManager {
         for args: [String],
         repo: RepoIdentity,
         config: UserConfig,
-        disableCache: Bool = false
+        disableCache: Bool = false,
+        forceCache: Bool = false
     ) {
-        if config.sharePackageCache, args.contains(repo.packageCacheDir) {
+        let pkgCachePath = defaultPackageCachePath()
+        if config.sharePackageCache, args.contains(pkgCachePath) {
             try? FileManager.default.createDirectory(
-                atPath: repo.packageCacheDir,
+                atPath: pkgCachePath,
                 withIntermediateDirectories: true
             )
         }
         if !disableCache,
-           config.enableCompilationCache,
+           forceCache || config.enableCompilationCache,
            args.contains("COMPILATION_CACHE_CAS_PATH=\(repo.compilationCacheDir)")
         {
             try? FileManager.default.createDirectory(
                 atPath: repo.compilationCacheDir,
                 withIntermediateDirectories: true
             )
+        }
+    }
+
+    public static func refreshSourcePackagesSnapshotIfNeeded(
+        repo: RepoIdentity,
+        sourceSlot: SlotPaths,
+        packageResolvedHash: String?
+    ) {
+        let fm = FileManager.default
+        let sourceSP = URL(fileURLWithPath: sourceSlot.derivedData)
+            .appendingPathComponent("SourcePackages")
+        let sourceStatePath = sourceSP.appendingPathComponent("workspace-state.json").path
+        guard fm.fileExists(atPath: sourceStatePath) else {
+            return
+        }
+
+        let subdirs = existingSourcePackageSubdirs(in: sourceSP, fileManager: fm)
+        guard !subdirs.isEmpty else {
+            return
+        }
+
+        let snapshotStatePath = URL(fileURLWithPath: repo.sourcePackagesSnapshotDir)
+            .appendingPathComponent("workspace-state.json")
+            .path
+        if let packageResolvedHash,
+           let existingMeta = loadSnapshotMeta(at: repo.sourcePackagesSnapshotMetaPath),
+           existingMeta.packageResolvedHash == packageResolvedHash,
+           fm.fileExists(atPath: snapshotStatePath)
+        {
+            return
+        }
+
+        try? fm.createDirectory(atPath: repo.cacheDir, withIntermediateDirectories: true)
+        guard let held = KernelLock.tryAcquire(
+            lockPath: repo.sourcePackagesSnapshotLockPath,
+            ownerPath: repo.sourcePackagesSnapshotOwnerPath,
+            label: "sp-snapshot"
+        ) else {
+            return
+        }
+        defer { held.release() }
+
+        if let packageResolvedHash,
+           let existingMeta = loadSnapshotMeta(at: repo.sourcePackagesSnapshotMetaPath),
+           existingMeta.packageResolvedHash == packageResolvedHash,
+           fm.fileExists(atPath: snapshotStatePath)
+        {
+            return
+        }
+
+        let stagingPath = "\(repo.sourcePackagesSnapshotDir).tmp.\(ProcessInfo.processInfo.processIdentifier).\(UUID().uuidString)"
+        let stagingURL = URL(fileURLWithPath: stagingPath)
+        defer { try? fm.removeItem(atPath: stagingPath) }
+
+        do {
+            try fm.createDirectory(at: stagingURL, withIntermediateDirectories: true)
+        } catch {
+            return
+        }
+
+        guard cloneSourcePackageSubdirs(subdirs, from: sourceSP, to: stagingURL, fileManager: fm) else {
+            return
+        }
+
+        let stagingStatePath = stagingURL.appendingPathComponent("workspace-state.json").path
+        guard Darwin.clonefile(sourceStatePath, stagingStatePath, 0) == 0 else {
+            return
+        }
+
+        let trashPath = "\(repo.sourcePackagesSnapshotDir).rm.\(UUID().uuidString)"
+        var movedOld = false
+        if fm.fileExists(atPath: repo.sourcePackagesSnapshotDir) {
+            do {
+                try fm.moveItem(atPath: repo.sourcePackagesSnapshotDir, toPath: trashPath)
+                movedOld = true
+            } catch {
+                return
+            }
+        }
+
+        do {
+            try fm.moveItem(atPath: stagingPath, toPath: repo.sourcePackagesSnapshotDir)
+        } catch {
+            if movedOld {
+                try? fm.moveItem(atPath: trashPath, toPath: repo.sourcePackagesSnapshotDir)
+            }
+            return
+        }
+
+        if movedOld {
+            try? fm.removeItem(atPath: trashPath)
+        }
+
+        let meta = SourcePackagesSnapshotMeta(
+            sourceSlotSrc: sourceSlot.src,
+            sourceDerivedData: sourceSlot.derivedData,
+            packageResolvedHash: packageResolvedHash,
+            createdAtEpochMs: Int64(Date().timeIntervalSince1970 * 1000)
+        )
+        if let encoded = try? JSONEncoder().encode(meta) {
+            try? encoded.write(to: URL(fileURLWithPath: repo.sourcePackagesSnapshotMetaPath), options: .atomic)
         }
     }
 
@@ -151,27 +348,13 @@ public enum SharedCacheManager {
 
                 let candidateSP = URL(fileURLWithPath: candidateSlot.derivedData)
                     .appendingPathComponent("SourcePackages")
-                let subdirs = ["repositories", "checkouts", "artifacts"]
-                let existingSubdirs = subdirs.filter { name in
-                    var isDir: ObjCBool = false
-                    let path = candidateSP.appendingPathComponent(name).path
-                    return fm.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
-                }
+                let existingSubdirs = existingSourcePackageSubdirs(in: candidateSP, fileManager: fm)
                 guard !existingSubdirs.isEmpty else {
                     continue
                 }
 
                 try? fm.createDirectory(at: targetSP, withIntermediateDirectories: true)
-                var clonedAny = false
-                for name in existingSubdirs {
-                    let srcPath = candidateSP.appendingPathComponent(name).path
-                    let dstPath = targetSP.appendingPathComponent(name).path
-                    if !fm.fileExists(atPath: dstPath), Darwin.clonefile(srcPath, dstPath, 0) == 0 {
-                        clonedAny = true
-                    }
-                }
-
-                if clonedAny {
+                if cloneSourcePackageSubdirs(existingSubdirs, from: candidateSP, to: targetSP, fileManager: fm) {
                     let candidateState = candidateSP.appendingPathComponent("workspace-state.json").path
                     let targetState = targetSP.appendingPathComponent("workspace-state.json")
                     if let rawData = try? Data(contentsOf: URL(fileURLWithPath: candidateState)),
@@ -179,7 +362,7 @@ public enum SharedCacheManager {
                     {
                         try? rewritten.write(to: targetState, options: .atomic)
                     }
-                    let donorState = SlotState.load(from: candidateSlot.state)
+                    let donorState = SlotState.loadMetadata(from: candidateSlot.state)
                     return SourcePackagesBootstrapResult(
                         bootstrapped: true,
                         sourceDescription: "slot \(n)",
@@ -190,12 +373,107 @@ public enum SharedCacheManager {
             }
         }
 
+        let snapshotResult = bootstrapFromSnapshot(repo: repo, targetSlot: targetSlot)
+        if snapshotResult.bootstrapped {
+            return snapshotResult
+        }
+
         return bootstrapFromXcodeDerivedData(
             repo: repo,
             targetSlot: targetSlot,
             containerRelPath: containerRelPath,
             xcodeDerivedDataRoot: xcodeDerivedDataRoot
         )
+    }
+
+    private static func bootstrapFromSnapshot(
+        repo: RepoIdentity,
+        targetSlot: SlotPaths
+    ) -> SourcePackagesBootstrapResult {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: repo.sourcePackagesSnapshotMetaPath),
+              fm.fileExists(atPath: repo.sourcePackagesSnapshotDir)
+        else {
+            return SourcePackagesBootstrapResult()
+        }
+
+        guard let held = KernelLock.tryAcquire(
+            lockPath: repo.sourcePackagesSnapshotLockPath,
+            ownerPath: repo.sourcePackagesSnapshotOwnerPath,
+            label: "sp-snapshot-reader"
+        ) else {
+            return SourcePackagesBootstrapResult()
+        }
+        defer { held.release() }
+
+        guard let meta = loadSnapshotMeta(at: repo.sourcePackagesSnapshotMetaPath) else {
+            return SourcePackagesBootstrapResult()
+        }
+
+        let snapshotSP = URL(fileURLWithPath: repo.sourcePackagesSnapshotDir)
+        let existingSubdirs = existingSourcePackageSubdirs(in: snapshotSP, fileManager: fm)
+        guard !existingSubdirs.isEmpty else {
+            return SourcePackagesBootstrapResult()
+        }
+
+        let targetSP = URL(fileURLWithPath: targetSlot.derivedData).appendingPathComponent("SourcePackages")
+        try? fm.createDirectory(at: targetSP, withIntermediateDirectories: true)
+        guard cloneSourcePackageSubdirs(existingSubdirs, from: snapshotSP, to: targetSP, fileManager: fm) else {
+            return SourcePackagesBootstrapResult()
+        }
+
+        let snapshotStatePath = snapshotSP.appendingPathComponent("workspace-state.json").path
+        let targetStateURL = targetSP.appendingPathComponent("workspace-state.json")
+        if let rawData = try? Data(contentsOf: URL(fileURLWithPath: snapshotStatePath)),
+           let rewritten = rewriteWorkspaceStateData(
+               rawData,
+               pathPairs: [
+                   (from: meta.sourceSlotSrc, to: targetSlot.src),
+                   (from: meta.sourceDerivedData, to: targetSlot.derivedData),
+               ]
+           )
+        {
+            try? rewritten.write(to: targetStateURL, options: .atomic)
+        }
+
+        return SourcePackagesBootstrapResult(
+            bootstrapped: true,
+            sourceDescription: "repo SourcePackages snapshot",
+            donorPackageResolvedHash: meta.packageResolvedHash,
+            fromXcodeDerivedData: false
+        )
+    }
+
+    private static func existingSourcePackageSubdirs(in rootURL: URL, fileManager fm: FileManager) -> [String] {
+        ["repositories", "checkouts", "artifacts"].filter { name in
+            var isDir: ObjCBool = false
+            let path = rootURL.appendingPathComponent(name).path
+            return fm.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
+        }
+    }
+
+    private static func cloneSourcePackageSubdirs(
+        _ subdirs: [String],
+        from sourceSP: URL,
+        to targetSP: URL,
+        fileManager fm: FileManager
+    ) -> Bool {
+        var clonedAny = false
+        for name in subdirs {
+            let srcPath = sourceSP.appendingPathComponent(name).path
+            let dstPath = targetSP.appendingPathComponent(name).path
+            if !fm.fileExists(atPath: dstPath), Darwin.clonefile(srcPath, dstPath, 0) == 0 {
+                clonedAny = true
+            }
+        }
+        return clonedAny
+    }
+
+    private static func loadSnapshotMeta(at path: String) -> SourcePackagesSnapshotMeta? {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(SourcePackagesSnapshotMeta.self, from: data)
     }
 
     private static func bootstrapFromXcodeDerivedData(

@@ -104,7 +104,7 @@ def main() -> int:
 
             # 2. xclane Slot 1 cold build (wt1, CAS enabled)
             s1_cold_res = run_cmd(
-                [xclane_bin, "xcodebuild", "--from", str(wt1), "--slot", "1", "--no-yield", "--json", "--"]
+                [xclane_bin, "xcodebuild", "--from", str(wt1), "--slot", "1", "--no-yield", "--cache", "--json", "--"]
                 + build_args
                 + ["COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES"],
                 env=env, timeout=300,
@@ -114,7 +114,7 @@ def main() -> int:
 
             # 3. xclane Slot 1 warm repeat (wt1, 0 edits)
             s1_warm_res = run_cmd(
-                [xclane_bin, "xcodebuild", "--from", str(wt1), "--slot", "1", "--no-yield", "--json", "--"] + build_args,
+                [xclane_bin, "xcodebuild", "--from", str(wt1), "--slot", "1", "--no-yield", "--cache", "--json", "--"] + build_args,
                 env=env, timeout=240,
             )
             s1_warm = parse_json_output(s1_warm_res)["data"]
@@ -122,7 +122,7 @@ def main() -> int:
 
             # 4. xclane Slot 1 cross-worktree incremental build (wt2, 1 Swift file edited)
             s1_cross_res = run_cmd(
-                [xclane_bin, "xcodebuild", "--from", str(wt2), "--slot", "1", "--no-yield", "--json", "--"] + build_args,
+                [xclane_bin, "xcodebuild", "--from", str(wt2), "--slot", "1", "--no-yield", "--cache", "--json", "--"] + build_args,
                 env=env, timeout=240,
             )
             s1_cross = parse_json_output(s1_cross_res)["data"]
@@ -139,7 +139,7 @@ def main() -> int:
 
             # 5B. Cold Slot 2 WITH shared CAS populated by Slot 1
             s2_cas_res = run_cmd(
-                [xclane_bin, "xcodebuild", "--from", str(wt2), "--slot", "2", "--no-yield", "--json", "--"]
+                [xclane_bin, "xcodebuild", "--from", str(wt2), "--slot", "2", "--no-yield", "--cache", "--json", "--"]
                 + build_args
                 + ["COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES"],
                 env=env, timeout=300,

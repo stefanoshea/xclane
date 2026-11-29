@@ -98,7 +98,7 @@ def eval_live_cross_slot_cas(xclane_bin: str, sandbox: Path) -> tuple[bool, str]
     ]
 
     # Slot 1 cold build populates shared CAS
-    r1 = run_cmd([xclane_bin, "xcodebuild", "--from", str(wt1), "--slot", "1", "--no-yield", "--json", "--"] + base_args, env=env, timeout=240)
+    r1 = run_cmd([xclane_bin, "xcodebuild", "--from", str(wt1), "--slot", "1", "--no-yield", "--cache", "--json", "--"] + base_args, env=env, timeout=240)
     j1 = parse_json_output(r1)
     if r1.returncode != 0 or not j1.get("ok"):
         return False, f"Slot 1 cold build failed: {j1}"
@@ -112,7 +112,7 @@ def eval_live_cross_slot_cas(xclane_bin: str, sandbox: Path) -> tuple[bool, str]
         return False, f"compilation-cache directory is empty ({cas_bytes} bytes)"
 
     # Slot 2 cold build with shared CAS already warm from Slot 1
-    r2 = run_cmd([xclane_bin, "xcodebuild", "--from", str(wt2), "--slot", "2", "--no-yield", "--json", "--"] + base_args, env=env, timeout=240)
+    r2 = run_cmd([xclane_bin, "xcodebuild", "--from", str(wt2), "--slot", "2", "--no-yield", "--cache", "--json", "--"] + base_args, env=env, timeout=240)
     j2 = parse_json_output(r2)
     if r2.returncode != 0 or not j2.get("ok"):
         return False, f"Slot 2 CAS build failed: {j2}"
@@ -446,6 +446,7 @@ def eval_chaos_gui_yield_gate(xclane_bin: str, sandbox: Path) -> tuple[bool, str
 
 def eval_live_xcworkspace_multipackage_spm_and_testplan(xclane_bin: str, sandbox: Path) -> tuple[bool, str]:
     env = make_sandbox_env(sandbox)
+    Path(env["XCLANE_CONFIG"]).write_text(json.dumps({"enableCompilationCache": True}) + "\n")
     baseline_udids = list_all_simulator_udids()
     _, wt1, wt2 = create_workspace_multipackage_repo(sandbox, modules_per_pkg=10)
     build_args = [

@@ -7,6 +7,7 @@ public struct XcodeBuildCommandOptions: Sendable, Equatable {
     public var waitSeconds: Int?
     public var noYield: Bool
     public var noCache: Bool
+    public var forceCache: Bool
     public var simSlot: Bool?
     public var simDevice: String?
     public var simOS: String?
@@ -23,6 +24,7 @@ public struct XcodeBuildCommandOptions: Sendable, Equatable {
         waitSeconds: Int? = nil,
         noYield: Bool = false,
         noCache: Bool = false,
+        forceCache: Bool = false,
         simSlot: Bool? = nil,
         simDevice: String? = nil,
         simOS: String? = nil,
@@ -38,6 +40,7 @@ public struct XcodeBuildCommandOptions: Sendable, Equatable {
         self.waitSeconds = waitSeconds
         self.noYield = noYield
         self.noCache = noCache
+        self.forceCache = forceCache
         self.simSlot = simSlot
         self.simDevice = simDevice
         self.simOS = simOS
@@ -144,7 +147,7 @@ public enum CLICommand: Sendable, Equatable {
 }
 
 public enum CLIParser {
-    public static let versionString = "0.2.4"
+    public static let versionString = "0.3.0"
 
     public static func parse(_ argv: [String]) throws(XCLaneError) -> CLICommand {
         let args = Array(argv.dropFirst())
@@ -166,7 +169,7 @@ public enum CLIParser {
                     "--products", "--products-to", "--stall-timeout",
                 ],
                 boolFlags: [
-                    "--no-wait", "--no-yield", "--no-cache", "--sim-slot", "--no-sim-slot",
+                    "--no-wait", "--no-yield", "--cache", "--no-cache", "--sim-slot", "--no-sim-slot",
                     "--json", "--summary", "--quiet",
                 ]
             ) {
@@ -290,8 +293,12 @@ public enum CLIParser {
                 opts.waitSeconds = 0
             case "--no-yield":
                 opts.noYield = true
+            case "--cache":
+                opts.forceCache = true
+                opts.noCache = false
             case "--no-cache":
                 opts.noCache = true
+                opts.forceCache = false
             case "--sim-slot":
                 opts.simSlot = true
             case "--no-sim-slot":
@@ -751,7 +758,8 @@ public enum CLIParser {
               --wait <seconds>        Max wait time for permit/slot/GUI yield
               --no-wait               Fail immediately if busy
               --no-yield              Do not yield to Xcode GUI builds
-              --no-cache              Disable shared compilation cache for this build
+              --cache                 Enable shared LLVM compilation cache (CAS) for this build
+              --no-cache              Force-disable compilation cache for this build
               --sim-slot              Force leasing an isolated simulator clone
               --no-sim-slot           Disable automatic simulator clone leasing
               --sim-device <name>     Override simulator device name

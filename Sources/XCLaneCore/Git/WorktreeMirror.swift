@@ -45,6 +45,7 @@ public struct SyncResult: Sendable, Equatable {
     public let skippedContentMatch: Int
     public let deleted: Int
     public let submodules: [String]
+    public let manifestMutated: Bool
 
     public init(
         copied: Int = 0,
@@ -52,7 +53,8 @@ public struct SyncResult: Sendable, Equatable {
         skippedOIDHit: Int = 0,
         skippedContentMatch: Int = 0,
         deleted: Int = 0,
-        submodules: [String] = []
+        submodules: [String] = [],
+        manifestMutated: Bool = true
     ) {
         self.copied = copied
         self.skippedStatHit = skippedStatHit
@@ -60,6 +62,7 @@ public struct SyncResult: Sendable, Equatable {
         self.skippedContentMatch = skippedContentMatch
         self.deleted = deleted
         self.submodules = submodules
+        self.manifestMutated = manifestMutated
     }
 }
 
@@ -67,11 +70,18 @@ public struct WriteBackResult: Sendable, Equatable {
     public let returned: [String]
     public let deleted: [String]
     public let conflicts: [String]
+    public let manifestMutated: Bool
 
-    public init(returned: [String] = [], deleted: [String] = [], conflicts: [String] = []) {
+    public init(
+        returned: [String] = [],
+        deleted: [String] = [],
+        conflicts: [String] = [],
+        manifestMutated: Bool = false
+    ) {
         self.returned = returned
         self.deleted = deleted
         self.conflicts = conflicts
+        self.manifestMutated = manifestMutated
     }
 }
 
@@ -121,17 +131,35 @@ public enum WorktreeMirror {
         files: inout [String: MirroredFileState],
         includeIgnored: [String] = [],
         sameWorktree: Bool = false,
-        precomputedDirty: Set<String>? = nil
+        precomputedDirty: Set<String>? = nil,
+        precomputedUntracked: [String]? = nil,
+        precomputedTrackedOIDs: [String: String]? = nil,
+        precomputedSubmodules: [String]? = nil,
+        precomputedSrcStats: [String: FileStatRecord]? = nil,
+        freshCheckoutAtHead: Bool = false,
+        stagedPaths: Set<String> = []
     ) throws(XCLaneError) -> SyncResult {
         _ = head
-        let (trackedOIDs, submodules) = try GitClient.listTrackedWithOIDsAndSubmodules(in: worktree)
+        let trackedOIDs: [String: String]
+        let submodules: [String]
+        if let precomputedTrackedOIDs, let precomputedSubmodules {
+            trackedOIDs = precomputedTrackedOIDs
+            submodules = precomputedSubmodules
+        } else {
+            (trackedOIDs, submodules) = try GitClient.listTrackedWithOIDsAndSubmodules(in: worktree)
+        }
         let dirty: Set<String>
         if let precomputedDirty {
             dirty = precomputedDirty
         } else {
             dirty = try GitClient.dirtyPaths(in: worktree)
         }
-        let untracked = try GitClient.listUntracked(in: worktree, submodules: submodules)
+        let untracked: [String]
+        if let precomputedUntracked, submodules.isEmpty {
+            untracked = precomputedUntracked
+        } else {
+            untracked = try GitClient.listUntracked(in: worktree, submodules: submodules)
+        }
         let rawIgnored = try GitClient.listIgnored(in: worktree, pathspecs: includeIgnored)
 
         var productsDirCache: [String: Bool] = [:]
@@ -139,40 +167,48 @@ public enum WorktreeMirror {
             !hasNeverMirroredComponent(relPath) && !isInsideProductsDir(relPath, root: worktree, cache: &productsDirCache)
         }
 
-        var desiredSet: Set<String> = []
-        desiredSet.reserveCapacity(trackedOIDs.count + untracked.count + ignored.count)
+        var desiredStats: [String: FileStatRecord] = [:]
+        desiredStats.reserveCapacity(trackedOIDs.count + untracked.count + ignored.count)
 
         for path in trackedOIDs.keys where isSafeRelativePath(path) {
-            if !isInsideProductsDir(path, root: worktree, cache: &productsDirCache), statFile(at: joinPath(worktree, path)) != nil {
-                desiredSet.insert(path)
+            if !isInsideProductsDir(path, root: worktree, cache: &productsDirCache),
+               let st = precomputedSrcStats?[path] ?? statFile(at: joinPath(worktree, path)),
+               !st.isDirectory
+            {
+                desiredStats[path] = st
             }
         }
         for path in untracked where isSafeRelativePath(path) {
-            if !hasEphemeralXcodeComponent(path),
+            if desiredStats[path] == nil,
+               !hasEphemeralXcodeComponent(path),
                !isInsideProductsDir(path, root: worktree, cache: &productsDirCache),
-               statFile(at: joinPath(worktree, path)) != nil
+               let st = statFile(at: joinPath(worktree, path)),
+               !st.isDirectory
             {
-                desiredSet.insert(path)
+                desiredStats[path] = st
             }
         }
         for path in ignored where isSafeRelativePath(path) {
-            if !hasEphemeralXcodeComponent(path),
-               statFile(at: joinPath(worktree, path)) != nil
+            if desiredStats[path] == nil,
+               !hasEphemeralXcodeComponent(path),
+               let st = statFile(at: joinPath(worktree, path)),
+               !st.isDirectory
             {
-                desiredSet.insert(path)
+                desiredStats[path] = st
             }
         }
 
         // Remove files that were previously mirrored (or tracked in git) but no longer desired in worktree.
         // Delete BEFORE copying so case-only renames on case-insensitive APFS unlink the old name first.
-        var toRemove = Set(files.keys).subtracting(desiredSet)
-        for trackedPath in trackedOIDs.keys where !desiredSet.contains(trackedPath) {
+        var toRemove = Set(files.keys).subtracting(desiredStats.keys)
+        for trackedPath in trackedOIDs.keys where desiredStats[trackedPath] == nil {
             if statFile(at: joinPath(slotSrc, trackedPath)) != nil {
                 toRemove.insert(trackedPath)
             }
         }
 
         var deletedCount = 0
+        var filesChanged = false
         for relPath in toRemove.sorted() {
             let dstPath = joinPath(slotSrc, relPath)
             if statFile(at: dstPath) != nil {
@@ -181,7 +217,9 @@ public enum WorktreeMirror {
                     pruneEmptyParents(of: dstPath, stopAt: slotSrc)
                 }
             }
-            files.removeValue(forKey: relPath)
+            if files.removeValue(forKey: relPath) != nil {
+                filesChanged = true
+            }
         }
 
         let canonicalSlotRoot = URL(fileURLWithPath: slotSrc).resolvingSymlinksInPath().path
@@ -190,14 +228,17 @@ public enum WorktreeMirror {
         var skippedOIDHit = 0
         var skippedContentMatch = 0
 
-        for relPath in desiredSet.sorted() {
-            let srcPath = joinPath(worktree, relPath)
-            let dstPath = joinPath(slotSrc, relPath)
-
-            guard let srcStat = statFile(at: srcPath), !srcStat.isDirectory else {
-                continue
+        func setFileState(_ relPath: String, _ newValue: MirroredFileState) {
+            if files[relPath] != newValue {
+                files[relPath] = newValue
+                filesChanged = true
             }
+        }
 
+        var tier3Candidates: [(relPath: String, srcStat: FileStatRecord, dstStat: FileStatRecord?, cleanOID: String?)] = []
+
+        for (relPath, srcStat) in desiredStats {
+            let dstPath = joinPath(slotSrc, relPath)
             let prev = files[relPath]
             let dstStat = statFile(at: dstPath)
             let cleanOID: String? = dirty.contains(relPath) ? nil : trackedOIDs[relPath]
@@ -210,10 +251,39 @@ public enum WorktreeMirror {
 
             // Tier 2: cross-worktree clean tracked Git blob OID hit + unchanged dst stat -> skip with ZERO file reads
             if let cleanOID, let prev, prev.gitOID == cleanOID, let dstStat, prev.dst == dstStat {
-                files[relPath] = MirroredFileState(src: srcStat, dst: dstStat, gitOID: cleanOID)
+                setFileState(relPath, MirroredFileState(src: srcStat, dst: dstStat, gitOID: cleanOID))
                 skippedOIDHit += 1
                 continue
             }
+
+            // Fresh detached worktree checkout at HEAD already matches clean, unstaged HEAD files
+            if freshCheckoutAtHead,
+               let cleanOID,
+               !stagedPaths.contains(relPath),
+               let dstStat,
+               dstStat.isRegularFile == srcStat.isRegularFile,
+               dstStat.isSymlink == srcStat.isSymlink,
+               dstStat.size == srcStat.size,
+               (dstStat.mode & 0o7777) == (srcStat.mode & 0o7777)
+            {
+                setFileState(relPath, MirroredFileState(src: srcStat, dst: dstStat, gitOID: cleanOID))
+                skippedContentMatch += 1
+                continue
+            }
+
+            tier3Candidates.append((relPath: relPath, srcStat: srcStat, dstStat: dstStat, cleanOID: cleanOID))
+        }
+
+        tier3Candidates.sort { $0.relPath < $1.relPath }
+
+        for candidate in tier3Candidates {
+            let relPath = candidate.relPath
+            let srcStat = candidate.srcStat
+            let dstStat = candidate.dstStat
+            let cleanOID = candidate.cleanOID
+            let srcPath = joinPath(worktree, relPath)
+            let dstPath = joinPath(slotSrc, relPath)
+            let prev = files[relPath]
 
             // Detect case-only rename already present on disk in slotSrc before writing new paths
             if prev == nil,
@@ -221,7 +291,9 @@ public enum WorktreeMirror {
                actualDstName != relPath
             {
                 _ = Darwin.unlink(joinPath(slotSrc, actualDstName))
-                files.removeValue(forKey: actualDstName)
+                if files.removeValue(forKey: actualDstName) != nil {
+                    filesChanged = true
+                }
             }
 
             if hasSymlinkParent(relativePath: relPath, under: slotSrc) {
@@ -239,7 +311,7 @@ public enum WorktreeMirror {
                    let dstTarget = try? readSymlinkTarget(at: dstPath),
                    dstTarget == srcTarget
                 {
-                    files[relPath] = MirroredFileState(src: srcStat, dst: dstStat, gitOID: cleanOID)
+                    setFileState(relPath, MirroredFileState(src: srcStat, dst: dstStat, gitOID: cleanOID))
                     skippedContentMatch += 1
                     continue
                 }
@@ -249,7 +321,7 @@ public enum WorktreeMirror {
                     prevDstMtimeNs: prev?.dst.mtimeNs ?? dstStat?.mtimeNs
                 )
                 if let newDstStat = statFile(at: dstPath) {
-                    files[relPath] = MirroredFileState(src: srcStat, dst: newDstStat, gitOID: cleanOID)
+                    setFileState(relPath, MirroredFileState(src: srcStat, dst: newDstStat, gitOID: cleanOID))
                 }
                 copiedCount += 1
                 continue
@@ -262,7 +334,7 @@ public enum WorktreeMirror {
                     _ = Darwin.chmod(dstPath, mode_t(srcStat.mode & 0o7777))
                 }
                 let updatedDstStat = statFile(at: dstPath) ?? dstStat
-                files[relPath] = MirroredFileState(src: srcStat, dst: updatedDstStat, gitOID: cleanOID)
+                setFileState(relPath, MirroredFileState(src: srcStat, dst: updatedDstStat, gitOID: cleanOID))
                 skippedContentMatch += 1
                 continue
             }
@@ -274,7 +346,7 @@ public enum WorktreeMirror {
                 prevDstMtimeNs: prev?.dst.mtimeNs ?? dstStat?.mtimeNs
             )
             if let newDstStat = statFile(at: dstPath) {
-                files[relPath] = MirroredFileState(src: srcStat, dst: newDstStat, gitOID: cleanOID)
+                setFileState(relPath, MirroredFileState(src: srcStat, dst: newDstStat, gitOID: cleanOID))
             }
             copiedCount += 1
         }
@@ -285,7 +357,8 @@ public enum WorktreeMirror {
             skippedOIDHit: skippedOIDHit,
             skippedContentMatch: skippedContentMatch,
             deleted: deletedCount,
-            submodules: submodules
+            submodules: submodules,
+            manifestMutated: filesChanged
         )
     }
 
@@ -341,6 +414,7 @@ public enum WorktreeMirror {
         var returned: [String] = []
         var deleted: [String] = []
         var conflicts: [String] = []
+        var filesChanged = false
 
         // Phase C: Apply deletions/modifications for changed mirrored paths, then new untracked paths.
         changedMirrored.sort { $0.relPath < $1.relPath }
@@ -361,14 +435,18 @@ public enum WorktreeMirror {
                     continue
                 }
                 guard let currentSrcStat = statFile(at: srcPath) else {
-                    files.removeValue(forKey: relPath)
+                    if files.removeValue(forKey: relPath) != nil {
+                        filesChanged = true
+                    }
                     continue
                 }
                 if currentSrcStat == prev.src {
                     if Darwin.unlink(srcPath) == 0 {
                         pruneEmptyParents(of: srcPath, stopAt: worktree)
                         deleted.append(relPath)
-                        files.removeValue(forKey: relPath)
+                        if files.removeValue(forKey: relPath) != nil {
+                            filesChanged = true
+                        }
                     }
                 } else {
                     conflicts.append(relPath)
@@ -387,6 +465,7 @@ public enum WorktreeMirror {
                 slotSrc: slotSrc,
                 worktree: worktree,
                 files: &files,
+                filesChanged: &filesChanged,
                 returned: &returned,
                 conflicts: &conflicts
             )
@@ -405,6 +484,7 @@ public enum WorktreeMirror {
                 slotSrc: slotSrc,
                 worktree: worktree,
                 files: &files,
+                filesChanged: &filesChanged,
                 returned: &returned,
                 conflicts: &conflicts
             )
@@ -413,7 +493,8 @@ public enum WorktreeMirror {
         return WriteBackResult(
             returned: returned.sorted(),
             deleted: deleted.sorted(),
-            conflicts: conflicts.sorted()
+            conflicts: conflicts.sorted(),
+            manifestMutated: filesChanged
         )
     }
 
@@ -424,6 +505,7 @@ public enum WorktreeMirror {
         slotSrc: String,
         worktree: String,
         files: inout [String: MirroredFileState],
+        filesChanged: inout Bool,
         returned: inout [String],
         conflicts: inout [String]
     ) throws(XCLaneError) {
@@ -437,7 +519,11 @@ public enum WorktreeMirror {
         let currentSrcStat = statFile(at: srcPath)
 
         if let currentSrcStat, statsAndContentMatch(srcPath: srcPath, srcStat: currentSrcStat, dstPath: dstPath, dstStat: currentDstStat) {
-            files[relPath] = MirroredFileState(src: currentSrcStat, dst: currentDstStat, gitOID: prev?.gitOID)
+            let updated = MirroredFileState(src: currentSrcStat, dst: currentDstStat, gitOID: prev?.gitOID)
+            if files[relPath] != updated {
+                files[relPath] = updated
+                filesChanged = true
+            }
             return
         }
 
@@ -461,6 +547,7 @@ public enum WorktreeMirror {
 
         if let newSrcStat = statFile(at: srcPath) {
             files[relPath] = MirroredFileState(src: newSrcStat, dst: currentDstStat, gitOID: nil)
+            filesChanged = true
         }
         returned.append(relPath)
     }

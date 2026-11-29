@@ -16,9 +16,9 @@ public enum SlotSelector {
     /// Tiers:
     /// - Tier 0: `state.source == worktree && state.buildFlavor == flavor` (MRU first)
     /// - Tier 1: `state.source == worktree` (different flavor — prefers matching `(scheme, configuration, destinationFamily)`, then MRU first)
-    /// - Tier 2: cold slot (`state.head == nil`), sorted by slot number asc
-    /// - Tier 3: different worktree with `state.buildFlavor == flavor` (when `flavor != nil`), sorted by true diff count asc, then LRU asc
-    /// - Tier 4: different worktree warm slot (`state.head != nil`), sorted by true diff count asc, then LRU asc
+    /// - Tier 2: different worktree with `state.head != nil && state.buildFlavor == flavor`, sorted by true diff count asc, then LRU asc
+    /// - Tier 3: cold slot (`state.head == nil`), sorted by slot number asc
+    /// - Tier 4: different worktree warm slot (`state.head != nil`) with a different flavor, sorted by true diff count asc, then LRU asc
     public static func orderSlots(
         candidates: [SlotCandidate],
         worktree: String,
@@ -75,12 +75,12 @@ public enum SlotSelector {
             } else if sameWorktree {
                 tier = 1
                 diffCount = 0
-            } else if state.head == nil {
+            } else if state.head != nil && sameFlavor {
                 tier = 2
-                diffCount = 0
-            } else if flavor != nil && sameFlavor {
-                tier = 3
                 diffCount = trueDiffCount(for: state)
+            } else if state.head == nil {
+                tier = 3
+                diffCount = 0
             } else {
                 tier = 4
                 diffCount = trueDiffCount(for: state)
@@ -113,15 +113,15 @@ public enum SlotSelector {
                     return lhs.usedAtEpochMs > rhs.usedAtEpochMs
                 }
                 return lhs.slotNumber < rhs.slotNumber
-            case 2:
-                return lhs.slotNumber < rhs.slotNumber
-            case 3, 4:
+            case 2, 4:
                 if lhs.diffCount != rhs.diffCount {
                     return lhs.diffCount < rhs.diffCount
                 }
                 if lhs.usedAtEpochMs != rhs.usedAtEpochMs {
                     return lhs.usedAtEpochMs < rhs.usedAtEpochMs
                 }
+                return lhs.slotNumber < rhs.slotNumber
+            case 3:
                 return lhs.slotNumber < rhs.slotNumber
             default:
                 return lhs.slotNumber < rhs.slotNumber

@@ -91,6 +91,7 @@ struct XCLaneCLI {
                 waitSeconds: opts.waitSeconds,
                 noYield: opts.noYield,
                 noCache: opts.noCache,
+                forceCache: opts.forceCache,
                 simSlot: opts.simSlot,
                 simDevice: opts.simDevice,
                 simOS: opts.simOS,

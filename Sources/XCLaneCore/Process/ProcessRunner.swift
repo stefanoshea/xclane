@@ -140,6 +140,8 @@ public enum ProcessRunner {
         stallTimeoutSeconds: Int = 0,
         processInspector: ProcessInspecting = DarwinProcessInspector(),
         forwardSignals: Bool = true,
+        collectOutput: Bool = true,
+        onMappedLine: (@Sendable (String) -> Void)? = nil,
         onStdout: @escaping @Sendable (Data) -> Void,
         onStderr: @escaping @Sendable (Data) -> Void
     ) async throws -> ProcessOutput {
@@ -177,12 +179,16 @@ public enum ProcessRunner {
             mapper: mapper,
             logWriter: logWriter,
             activity: activity,
+            collectOutput: collectOutput,
+            onMappedLine: onMappedLine,
             emit: onStdout
         )
         let stderrStream = LineBufferedStream(
             mapper: mapper,
             logWriter: logWriter,
             activity: activity,
+            collectOutput: collectOutput,
+            onMappedLine: onMappedLine,
             emit: onStderr
         )
 
@@ -502,17 +508,23 @@ private final class LineBufferedStream: @unchecked Sendable {
     private let mapper: LineMapping?
     private let logWriter: LockedLogWriter?
     private let activity: ActivityTracker
+    private let collectOutput: Bool
+    private let onMappedLine: (@Sendable (String) -> Void)?
     private let emit: @Sendable (Data) -> Void
 
     init(
         mapper: LineMapping?,
         logWriter: LockedLogWriter?,
         activity: ActivityTracker,
+        collectOutput: Bool,
+        onMappedLine: (@Sendable (String) -> Void)?,
         emit: @escaping @Sendable (Data) -> Void
     ) {
         self.mapper = mapper
         self.logWriter = logWriter
         self.activity = activity
+        self.collectOutput = collectOutput
+        self.onMappedLine = onMappedLine
         self.emit = emit
     }
 
@@ -520,42 +532,54 @@ private final class LineBufferedStream: @unchecked Sendable {
         guard !chunk.isEmpty else { return }
         activity.touch()
 
-        var toEmit: [Data] = []
+        var toEmit: [(data: Data, line: String)] = []
         lock.lock()
         pending.append(chunk)
-        while let newlineIndex = pending.firstIndex(of: 0x0A) {
-            let lineData = pending.prefix(upTo: newlineIndex)
-            pending.removeSubrange(pending.startIndex...newlineIndex)
+        var cursor = pending.startIndex
+        while cursor < pending.endIndex,
+              let newlineIndex = pending[cursor...].firstIndex(of: 0x0A)
+        {
+            let lineData = pending[cursor..<newlineIndex]
+            cursor = pending.index(after: newlineIndex)
             let line = String(decoding: lineData, as: UTF8.self)
-            let mapped = (mapper?.mapLine(line) ?? line) + "\n"
-            let outData = Data(mapped.utf8)
-            collected.append(outData)
-            toEmit.append(outData)
+            let mappedLine = mapper?.mapLine(line) ?? line
+            let outData = Data((mappedLine + "\n").utf8)
+            if collectOutput {
+                collected.append(outData)
+            }
+            toEmit.append((data: outData, line: mappedLine))
+        }
+        if cursor > pending.startIndex {
+            pending.removeSubrange(pending.startIndex..<cursor)
         }
         lock.unlock()
 
-        for data in toEmit {
-            logWriter?.write(data)
-            emit(data)
+        for item in toEmit {
+            logWriter?.write(item.data)
+            onMappedLine?(item.line)
+            emit(item.data)
         }
     }
 
     func flush() {
-        var remaining: Data? = nil
+        var remaining: (data: Data, line: String)? = nil
         lock.lock()
         if !pending.isEmpty {
             let line = String(decoding: pending, as: UTF8.self)
             pending.removeAll(keepingCapacity: false)
-            let mapped = mapper?.mapLine(line) ?? line
-            let outData = Data(mapped.utf8)
-            collected.append(outData)
-            remaining = outData
+            let mappedLine = mapper?.mapLine(line) ?? line
+            let outData = Data(mappedLine.utf8)
+            if collectOutput {
+                collected.append(outData)
+            }
+            remaining = (data: outData, line: mappedLine)
         }
         lock.unlock()
 
         if let remaining {
-            logWriter?.write(remaining)
-            emit(remaining)
+            logWriter?.write(remaining.data)
+            onMappedLine?(remaining.line)
+            emit(remaining.data)
         }
     }
 

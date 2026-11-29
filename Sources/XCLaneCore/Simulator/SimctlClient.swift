@@ -52,6 +52,7 @@ public protocol SimctlRunning: Sendable {
     func listRuntimes() throws(XCLaneError) -> [SimctlRuntime]
     func clone(udid: String, newName: String) throws(XCLaneError) -> String
     func create(name: String, deviceTypeIdentifier: String, runtimeIdentifier: String) throws(XCLaneError) -> String
+    func boot(udid: String) throws(XCLaneError)
     func shutdown(udid: String) throws(XCLaneError)
     func delete(udid: String) throws(XCLaneError)
 }
@@ -166,6 +167,25 @@ public struct LiveSimctlClient: SimctlRunning, Sendable {
             )
         }
         return newUDID
+    }
+
+    public func boot(udid: String) throws(XCLaneError) {
+        let output = try ProcessRunner.runSync(
+            executable: xcrunPath,
+            arguments: ["simctl", "boot", udid]
+        )
+        if output.exitCode == 0 {
+            return
+        }
+        // Already booted is not an error
+        if output.stderr.localizedCaseInsensitiveContains("current state: Booted") {
+            return
+        }
+        throw XCLaneError(
+            .simulatorUnavailable,
+            "simctl boot \(udid) failed: \(output.stderr.trimmingCharacters(in: .whitespacesAndNewlines))",
+            details: ["udid": udid]
+        )
     }
 
     public func shutdown(udid: String) throws(XCLaneError) {

@@ -251,9 +251,9 @@ struct SlotCoordinatorIntegrationTests {
         #expect(r1.flavorSwitched == false)
         #expect(r1.previousFlavor == nil)
 
-        // 2. Normal cached build of the same scheme -> reuses slot, reports flavorSwitched=true
+        // 2. Cached build of the same scheme via forceCache -> reuses slot, reports flavorSwitched=true
         let r2 = try await coordinator.runXcodebuild(
-            XcodeBuildRunRequest(args: buildArgs, cwd: wtA.path, noYield: true, noCache: false, rawEnv: rawEnv),
+            XcodeBuildRunRequest(args: buildArgs, cwd: wtA.path, noYield: true, noCache: false, forceCache: true, rawEnv: rawEnv),
             onStdout: { _ in },
             onStderr: { _ in }
         )
@@ -262,9 +262,9 @@ struct SlotCoordinatorIntegrationTests {
         #expect(r2.flavorSwitched == true)
         #expect(r2.previousFlavor?.scheme == "App")
 
-        // 3. Repeat normal cached build -> flavorSwitched=false
+        // 3. Repeat cached build -> flavorSwitched=false
         let r3 = try await coordinator.runXcodebuild(
-            XcodeBuildRunRequest(args: buildArgs, cwd: wtA.path, noYield: true, noCache: false, rawEnv: rawEnv),
+            XcodeBuildRunRequest(args: buildArgs, cwd: wtA.path, noYield: true, noCache: false, forceCache: true, rawEnv: rawEnv),
             onStdout: { _ in },
             onStderr: { _ in }
         )

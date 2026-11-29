@@ -5,12 +5,20 @@ public struct SimulatorLease: Sendable {
     public let udid: String
     public let name: String
     public let runtimeIdentifier: String
+    public let isBooted: Bool
     public let lock: HeldLock
 
-    public init(udid: String, name: String, runtimeIdentifier: String, lock: HeldLock) {
+    public init(
+        udid: String,
+        name: String,
+        runtimeIdentifier: String,
+        isBooted: Bool = false,
+        lock: HeldLock
+    ) {
         self.udid = udid
         self.name = name
         self.runtimeIdentifier = runtimeIdentifier
+        self.isBooted = isBooted
         self.lock = lock
     }
 
@@ -228,6 +236,10 @@ public struct SimulatorPool: Sendable {
         }
     }
 
+    public func prebootIfNeeded(udid: String) {
+        try? simctl.boot(udid: udid)
+    }
+
     public func list() throws(XCLaneError) -> [ManagedSimulatorInfo] {
         let liveUDIDs = (try? Set(simctl.listDevices().map(\.udid)))
         let registry = loadRegistry()
@@ -263,8 +275,11 @@ public struct SimulatorPool: Sendable {
         let cutoffMs = nowEpochMs - Int64(max(days, 0)) * 86_400_000
 
         return try withRegistryLock { () throws(XCLaneError) -> [String] in
-            let liveUDIDs = try? Set(simctl.listDevices().map(\.udid))
             var registry = loadRegistry()
+            guard !registry.simulators.isEmpty else {
+                return []
+            }
+            let liveUDIDs = try? Set(simctl.listDevices().map(\.udid))
             var removed: [String] = []
             var kept: [RegistryEntry] = []
 
@@ -324,18 +339,33 @@ public struct SimulatorPool: Sendable {
     ) async throws(XCLaneError) -> SimulatorLease? {
         try await withRegistryLockAsync(deadlineMs: lockDeadlineMs, nowEpochMs: nowEpochMs) { () throws(XCLaneError) -> SimulatorLease? in
             let liveDevices = try simctl.listDevices()
-            let liveUDIDs = Set(liveDevices.map(\.udid))
+            let stateByUDID = Dictionary(
+                liveDevices.map { ($0.udid, $0.state) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            let liveUDIDs = Set(stateByUDID.keys)
 
             var registry = loadRegistry()
             // Reconcile out clones that were deleted externally
             registry.simulators.removeAll { !liveUDIDs.contains($0.udid) }
+
+            func isBooted(_ udid: String) -> Bool {
+                stateByUDID[udid]?.localizedCaseInsensitiveCompare("Booted") == .orderedSame
+            }
 
             let matching = registry.simulators
                 .filter {
                     $0.baselineName == baseline.name
                         && $0.runtimeIdentifier == baseline.runtimeIdentifier
                 }
-                .sorted { $0.lastUsedEpochMs > $1.lastUsedEpochMs } // MRU first
+                .sorted { lhs, rhs in
+                    let lBooted = isBooted(lhs.udid)
+                    let rBooted = isBooted(rhs.udid)
+                    if lBooted != rBooted {
+                        return lBooted
+                    }
+                    return lhs.lastUsedEpochMs > rhs.lastUsedEpochMs // MRU first
+                }
 
             for entry in matching {
                 if let held = KernelLock.tryAcquire(
@@ -353,6 +383,7 @@ public struct SimulatorPool: Sendable {
                         udid: entry.udid,
                         name: entry.name,
                         runtimeIdentifier: entry.runtimeIdentifier,
+                        isBooted: isBooted(entry.udid),
                         lock: held
                     )
                 }
@@ -395,6 +426,7 @@ public struct SimulatorPool: Sendable {
                     udid: newUDID,
                     name: cloneName,
                     runtimeIdentifier: baseline.runtimeIdentifier,
+                    isBooted: false,
                     lock: held
                 )
             }
@@ -463,7 +495,12 @@ public struct SimulatorPool: Sendable {
             .sorted { compareVersions($0.version, $1.version) == .orderedDescending }
 
         let runtimeOrder = Dictionary(
-            uniqueKeysWithValues: matchingRuntimes.enumerated().map { ($0.element.identifier, $0.offset) }
+            matchingRuntimes.enumerated().map { ($0.element.identifier, $0.offset) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let runtimeVersionByID = Dictionary(
+            matchingRuntimes.map { ($0.identifier, $0.version) },
+            uniquingKeysWith: { first, _ in first }
         )
 
         let normalizedRequested = deviceName?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -495,9 +532,18 @@ public struct SimulatorPool: Sendable {
         }
 
         let sorted = candidates.sorted { lhs, rhs in
-            let lRank = runtimeOrder[lhs.runtimeIdentifier] ?? Int.max
-            let rRank = runtimeOrder[rhs.runtimeIdentifier] ?? Int.max
-            if lRank != rRank { return lRank < rRank }
+            if let lVer = runtimeVersionByID[lhs.runtimeIdentifier],
+               let rVer = runtimeVersionByID[rhs.runtimeIdentifier]
+            {
+                let cmp = compareVersions(lVer, rVer)
+                if cmp != .orderedSame {
+                    return cmp == .orderedDescending
+                }
+            } else {
+                let lRank = runtimeOrder[lhs.runtimeIdentifier] ?? Int.max
+                let rRank = runtimeOrder[rhs.runtimeIdentifier] ?? Int.max
+                if lRank != rRank { return lRank < rRank }
+            }
             if requestedName == nil {
                 let lTier = defaultDeviceTier(lhs.name)
                 let rTier = defaultDeviceTier(rhs.name)
@@ -506,6 +552,9 @@ public struct SimulatorPool: Sendable {
             let lShutdown = lhs.state.localizedCaseInsensitiveCompare("Shutdown") == .orderedSame
             let rShutdown = rhs.state.localizedCaseInsensitiveCompare("Shutdown") == .orderedSame
             if lShutdown != rShutdown { return lShutdown }
+            let lRank = runtimeOrder[lhs.runtimeIdentifier] ?? Int.max
+            let rRank = runtimeOrder[rhs.runtimeIdentifier] ?? Int.max
+            if lRank != rRank { return lRank < rRank }
             if lhs.runtimeIdentifier != rhs.runtimeIdentifier {
                 return lhs.runtimeIdentifier > rhs.runtimeIdentifier
             }

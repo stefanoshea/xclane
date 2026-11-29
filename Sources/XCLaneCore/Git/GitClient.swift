@@ -8,18 +8,20 @@ public enum GitClient {
     private static func runGit(
         _ arguments: [String],
         in repoPath: String,
+        noOptionalLocks: Bool = false,
         errorCode: XCLaneErrorCode = .syncFailed
     ) throws(XCLaneError) -> ProcessOutput {
+        let effectiveArgs = noOptionalLocks ? ["--no-optional-locks"] + arguments : arguments
         let output = try ProcessRunner.runSync(
             executable: "git",
-            arguments: arguments,
+            arguments: effectiveArgs,
             cwd: repoPath,
             env: gitEnv()
         )
         guard output.exitCode == 0 else {
             throw XCLaneError(
                 errorCode,
-                "git \(arguments.joined(separator: " ")) failed (exit \(output.exitCode)): \(output.stderr.trimmingCharacters(in: .whitespacesAndNewlines))",
+                "git \(effectiveArgs.joined(separator: " ")) failed (exit \(output.exitCode)): \(output.stderr.trimmingCharacters(in: .whitespacesAndNewlines))",
                 details: [
                     "cwd": repoPath,
                     "exitCode": "\(output.exitCode)",
@@ -30,28 +32,70 @@ public enum GitClient {
     }
 
     public static func resolveRepo(from path: String, root: String) throws(XCLaneError) -> RepoIdentity {
-        let toplevelOut = try runGit(
-            ["rev-parse", "--show-toplevel"],
-            in: path,
+        let resolvedCwd = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        let out = try runGit(
+            ["rev-parse", "--show-toplevel", "--git-common-dir"],
+            in: resolvedCwd,
+            noOptionalLocks: true,
             errorCode: .notARepository
         )
-        let rawWorktree = toplevelOut.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !rawWorktree.isEmpty else {
+        let lines = out.stdout
+            .split(whereSeparator: \.isNewline)
+            .map { String($0).trimmingCharacters(in: .whitespaces) }
+        guard lines.count >= 2 else {
             throw XCLaneError(.notARepository, "Directory is not inside a git worktree: \(path)")
+        }
+        return try makeRepoIdentity(
+            rawWorktree: lines[0],
+            rawCommonDir: lines[1],
+            from: resolvedCwd,
+            root: root
+        )
+    }
+
+    /// Resolves repository identity and `HEAD` commit hash in a single `git rev-parse` process.
+    public static func resolveRepoAndHead(
+        from path: String,
+        root: String
+    ) throws(XCLaneError) -> (repo: RepoIdentity, head: String) {
+        let resolvedCwd = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        let out = try runGit(
+            ["rev-parse", "--show-toplevel", "--git-common-dir", "HEAD"],
+            in: resolvedCwd,
+            noOptionalLocks: true,
+            errorCode: .notARepository
+        )
+        let lines = out.stdout
+            .split(whereSeparator: \.isNewline)
+            .map { String($0).trimmingCharacters(in: .whitespaces) }
+        guard lines.count >= 3, !lines[2].isEmpty else {
+            throw XCLaneError(.notARepository, "Directory is not inside a git worktree with a valid HEAD: \(path)")
+        }
+        let repo = try makeRepoIdentity(
+            rawWorktree: lines[0],
+            rawCommonDir: lines[1],
+            from: resolvedCwd,
+            root: root
+        )
+        return (repo: repo, head: lines[2])
+    }
+
+    private static func makeRepoIdentity(
+        rawWorktree: String,
+        rawCommonDir: String,
+        from resolvedCwd: String,
+        root: String
+    ) throws(XCLaneError) -> RepoIdentity {
+        guard !rawWorktree.isEmpty else {
+            throw XCLaneError(.notARepository, "Directory is not inside a git worktree: \(resolvedCwd)")
         }
         let worktree = URL(fileURLWithPath: rawWorktree).resolvingSymlinksInPath().path
 
-        let commonDirOut = try runGit(
-            ["rev-parse", "--git-common-dir"],
-            in: worktree,
-            errorCode: .notARepository
-        )
-        let rawCommonDir = commonDirOut.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         let commonURL: URL
         if rawCommonDir.hasPrefix("/") {
             commonURL = URL(fileURLWithPath: rawCommonDir).resolvingSymlinksInPath()
         } else {
-            commonURL = URL(fileURLWithPath: worktree)
+            commonURL = URL(fileURLWithPath: resolvedCwd)
                 .appendingPathComponent(rawCommonDir)
                 .standardizedFileURL
                 .resolvingSymlinksInPath()
@@ -69,7 +113,7 @@ public enum GitClient {
     }
 
     public static func headCommit(in repoPath: String) throws(XCLaneError) -> String {
-        let out = try runGit(["rev-parse", "HEAD"], in: repoPath)
+        let out = try runGit(["rev-parse", "HEAD"], in: repoPath, noOptionalLocks: true)
         return out.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -94,7 +138,7 @@ public enum GitClient {
         oids: inout [String: String],
         submodules: inout [String]
     ) throws(XCLaneError) {
-        let out = try runGit(["ls-files", "-s", "-z"], in: repoPath)
+        let out = try runGit(["ls-files", "-s", "-z"], in: repoPath, noOptionalLocks: true)
         let fm = FileManager.default
         for record in splitNUL(out.stdout) {
             guard let tabIdx = record.firstIndex(of: "\t") else { continue }
@@ -120,11 +164,13 @@ public enum GitClient {
         }
     }
 
-    /// Returns all dirty paths (modified, staged, deleted, renamed, untracked) from `git status --porcelain=v1 -z`.
-    public static func dirtyPaths(in repoPath: String) throws(XCLaneError) -> Set<String> {
-        let out = try runGit(["status", "--porcelain=v1", "-z"], in: repoPath)
+    /// Returns all dirty paths (modified, staged, deleted, renamed, untracked) AND untracked non-ignored paths
+    /// (excluding `xcuserdata` and `.DS_Store`) from a single `git status --porcelain=v1 -z -uall` invocation.
+    public static func worktreeStatus(in repoPath: String) throws(XCLaneError) -> (dirty: Set<String>, untracked: [String]) {
+        let out = try runGit(["status", "--porcelain=v1", "-z", "-uall"], in: repoPath, noOptionalLocks: true)
         let tokens = splitNUL(out.stdout)
-        var paths: Set<String> = []
+        var dirty: Set<String> = []
+        var untracked: [String] = []
         var i = 0
         while i < tokens.count {
             let entry = tokens[i]
@@ -137,17 +183,48 @@ public enum GitClient {
             let pathStart = entry.index(entry.startIndex, offsetBy: 3)
             let path = String(entry[pathStart...])
             if !path.isEmpty {
-                paths.insert(path)
+                dirty.insert(path)
+                if x == "?" && y == "?", !hasEphemeralUntrackedComponent(path) {
+                    untracked.append(path)
+                }
             }
             if x == "R" || x == "C" || y == "R" || y == "C" {
                 i += 1
                 if i < tokens.count && !tokens[i].isEmpty {
-                    paths.insert(tokens[i])
+                    dirty.insert(tokens[i])
                 }
             }
             i += 1
         }
-        return paths
+        untracked.sort()
+        return (dirty: dirty, untracked: untracked)
+    }
+
+    private static func hasEphemeralUntrackedComponent(_ relPath: String) -> Bool {
+        for component in relPath.split(separator: "/") {
+            if component == ".DS_Store" || component == "xcuserdata" {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Returns all dirty paths (modified, staged, deleted, renamed, untracked) from `git status --porcelain=v1 -z`.
+    public static func dirtyPaths(in repoPath: String) throws(XCLaneError) -> Set<String> {
+        try worktreeStatus(in: repoPath).dirty
+    }
+
+    /// Returns paths differing between the index and `HEAD` (staged changes).
+    public static func stagedPaths(in repoPath: String) throws(XCLaneError) -> Set<String> {
+        let out = try runGit(["diff-index", "--cached", "--name-only", "-z", "HEAD"], in: repoPath, noOptionalLocks: true)
+        return Set(splitNUL(out.stdout).filter { !$0.isEmpty })
+    }
+
+    /// Lists untracked non-ignored files in the top-level repository (excluding `xcuserdata` and `.DS_Store`).
+    public static func listUntrackedTopLevel(in repoPath: String) throws(XCLaneError) -> [String] {
+        let untrackedArgs = ["ls-files", "--others", "--exclude-standard", "--exclude=xcuserdata", "--exclude=.DS_Store", "-z"]
+        let out = try runGit(untrackedArgs, in: repoPath, noOptionalLocks: true)
+        return splitNUL(out.stdout).filter { !$0.isEmpty }.sorted()
     }
 
     /// Lists untracked non-ignored files in `repoPath`, optionally reusing pre-discovered submodule paths.
@@ -163,7 +240,7 @@ public enum GitClient {
         precomputedSubmodules: [String]? = nil
     ) throws(XCLaneError) -> [String] {
         let untrackedArgs = ["ls-files", "--others", "--exclude-standard", "--exclude=xcuserdata", "--exclude=.DS_Store", "-z"]
-        let out = try runGit(untrackedArgs, in: repoPath)
+        let out = try runGit(untrackedArgs, in: repoPath, noOptionalLocks: true)
         var results: [String] = []
         for rel in splitNUL(out.stdout) where !rel.isEmpty {
             results.append(prefix.isEmpty ? rel : "\(prefix)/\(rel)")
@@ -172,7 +249,7 @@ public enum GitClient {
         if let precomputedSubmodules, prefix.isEmpty {
             for subRel in precomputedSubmodules {
                 let subFull = URL(fileURLWithPath: repoPath).appendingPathComponent(subRel).path
-                let nestedOut = try runGit(untrackedArgs, in: subFull)
+                let nestedOut = try runGit(untrackedArgs, in: subFull, noOptionalLocks: true)
                 for rel in splitNUL(nestedOut.stdout) where !rel.isEmpty {
                     results.append("\(subRel)/\(rel)")
                 }
@@ -181,7 +258,7 @@ public enum GitClient {
         }
 
         // Find checked-out submodules (gitlink mode 160000 in current repo index)
-        let stageOut = try runGit(["ls-files", "-s", "-z"], in: repoPath)
+        let stageOut = try runGit(["ls-files", "-s", "-z"], in: repoPath, noOptionalLocks: true)
         let fm = FileManager.default
         for record in splitNUL(stageOut.stdout) {
             guard let tabIdx = record.firstIndex(of: "\t") else { continue }
@@ -205,35 +282,52 @@ public enum GitClient {
         guard !cleaned.isEmpty else { return [] }
         var args = ["ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--"]
         args.append(contentsOf: cleaned)
-        let out = try runGit(args, in: repoPath)
+        let out = try runGit(args, in: repoPath, noOptionalLocks: true)
         return splitNUL(out.stdout).filter { !$0.isEmpty }.sorted()
     }
 
     public static func diffNames(in repoPath: String, from: String, to: String) throws(XCLaneError) -> Set<String> {
         if from == to { return [] }
-        let out = try runGit(["diff", "--name-only", "-z", from, to], in: repoPath)
+        let out = try runGit(["diff", "--name-only", "-z", from, to], in: repoPath, noOptionalLocks: true)
         return Set(splitNUL(out.stdout).filter { !$0.isEmpty })
     }
 
+    @discardableResult
     public static func ensureDetachedWorktree(
         repoWorktree: String,
         slotSrc: String,
         head: String,
         cleanUntracked: Bool = false
-    ) throws(XCLaneError) {
+    ) throws(XCLaneError) -> Bool {
         let fm = FileManager.default
         let gitMarker = URL(fileURLWithPath: slotSrc).appendingPathComponent(".git").path
 
         if fm.fileExists(atPath: gitMarker) {
+            // Fast path for warm builds: if slot gitdir exists, is locked, and HEAD already matches, skip git spawns
+            if !cleanUntracked,
+               let gitDir = resolveWorktreeGitDir(gitMarker: gitMarker, slotSrc: slotSrc)
+            {
+                var isDir: ObjCBool = false
+                let lockFile = URL(fileURLWithPath: gitDir).appendingPathComponent("locked").path
+                let headFile = URL(fileURLWithPath: gitDir).appendingPathComponent("HEAD").path
+                if fm.fileExists(atPath: gitDir, isDirectory: &isDir), isDir.boolValue,
+                   fm.fileExists(atPath: lockFile),
+                   let currentHeadText = try? String(contentsOfFile: headFile, encoding: .utf8),
+                   currentHeadText.trimmingCharacters(in: .whitespacesAndNewlines) == head
+                {
+                    return false
+                }
+            }
+
             // Verify it's a working git worktree
             if let check = try? ProcessRunner.runSync(
                 executable: "git",
-                arguments: ["rev-parse", "--is-inside-work-tree"],
+                arguments: ["--no-optional-locks", "rev-parse", "--is-inside-work-tree"],
                 cwd: slotSrc,
                 env: gitEnv()
             ), check.exitCode == 0 {
                 // Skip spawning `git worktree lock` on warm builds if already locked
-                if !isWorktreeLockFilePresent(gitMarker: gitMarker) {
+                if !isWorktreeLockFilePresent(gitMarker: gitMarker, slotSrc: slotSrc) {
                     _ = try? ProcessRunner.runSync(
                         executable: "git",
                         arguments: ["worktree", "lock", "--reason", "xclane warm slot", slotSrc],
@@ -250,7 +344,7 @@ public enum GitClient {
                         try resetMixed(in: slotSrc, head: head)
                     }
                 }
-                return
+                return false
             }
             try? fm.removeItem(atPath: slotSrc)
         } else if fm.fileExists(atPath: slotSrc) {
@@ -273,6 +367,7 @@ public enum GitClient {
             ["worktree", "lock", "--reason", "xclane warm slot", slotSrc],
             in: repoWorktree
         )
+        return true
     }
 
     public static func unlockWorktree(in repoPath: String, slotSrc: String) {
@@ -304,7 +399,7 @@ public enum GitClient {
     }
 
     public static func listWorktreePaths(in repoPath: String) -> [String] {
-        guard let out = try? runGit(["worktree", "list", "--porcelain"], in: repoPath) else {
+        guard let out = try? runGit(["worktree", "list", "--porcelain"], in: repoPath, noOptionalLocks: true) else {
             return []
         }
         var paths: [String] = []
@@ -321,16 +416,26 @@ public enum GitClient {
         return paths
     }
 
-    private static func isWorktreeLockFilePresent(gitMarker: String) -> Bool {
+    private static func resolveWorktreeGitDir(gitMarker: String, slotSrc: String) -> String? {
         guard let text = try? String(contentsOfFile: gitMarker, encoding: .utf8) else {
-            return false
+            return nil
         }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("gitdir:") else {
-            return false
+            return nil
         }
         let gitDir = trimmed.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespaces)
-        guard !gitDir.isEmpty else { return false }
+        guard !gitDir.isEmpty else { return nil }
+        if gitDir.hasPrefix("/") {
+            return gitDir
+        }
+        return URL(fileURLWithPath: slotSrc).appendingPathComponent(gitDir).standardizedFileURL.path
+    }
+
+    private static func isWorktreeLockFilePresent(gitMarker: String, slotSrc: String) -> Bool {
+        guard let gitDir = resolveWorktreeGitDir(gitMarker: gitMarker, slotSrc: slotSrc) else {
+            return false
+        }
         let lockFile = URL(fileURLWithPath: gitDir).appendingPathComponent("locked").path
         return FileManager.default.fileExists(atPath: lockFile)
     }

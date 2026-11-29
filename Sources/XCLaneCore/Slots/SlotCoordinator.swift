@@ -136,6 +136,7 @@ public struct XcodeBuildRunRequest: Sendable {
     public let waitSeconds: Int?
     public let noYield: Bool
     public let noCache: Bool
+    public let forceCache: Bool
     public let simSlot: Bool?
     public let simDevice: String?
     public let simOS: String?
@@ -150,6 +151,7 @@ public struct XcodeBuildRunRequest: Sendable {
         waitSeconds: Int? = nil,
         noYield: Bool = false,
         noCache: Bool = false,
+        forceCache: Bool = false,
         simSlot: Bool? = nil,
         simDevice: String? = nil,
         simOS: String? = nil,
@@ -163,6 +165,7 @@ public struct XcodeBuildRunRequest: Sendable {
         self.waitSeconds = waitSeconds
         self.noYield = noYield
         self.noCache = noCache
+        self.forceCache = forceCache
         self.simSlot = simSlot
         self.simDevice = simDevice
         self.simOS = simOS
@@ -259,10 +262,14 @@ public struct SlotCoordinator: Sendable {
             )
         }
 
-        let repo = try GitClient.resolveRepo(from: request.cwd, root: root)
+        let setup = try await Self.resolveRepoHeadAndStatus(
+            cwd: request.cwd,
+            root: root
+        )
+        let repo = setup.repo
+        let head = setup.head
+        let currentDirty = setup.dirty
         let projectConfig = try ProjectConfig.load(repoRoot: repo.worktree)
-        let head = try GitClient.headCommit(in: repo.worktree)
-        let currentDirty = try GitClient.dirtyPaths(in: repo.worktree)
 
         if let productsDir = request.productsDir {
             let resolved = resolvePath(productsDir, against: request.cwd)
@@ -274,6 +281,7 @@ public struct SlotCoordinator: Sendable {
             repo: repo,
             config: config,
             disableCache: request.noCache,
+            forceCache: request.forceCache,
             createDirectories: false
         )
 
@@ -334,7 +342,7 @@ public struct SlotCoordinator: Sendable {
         let isWarmSlot = (initialState.head != nil)
         let previousFlavor = initialState.buildFlavor
         Housekeeping.recordRepo(repo)
-        try GitClient.ensureDetachedWorktree(
+        let isFreshCheckout = try GitClient.ensureDetachedWorktree(
             repoWorktree: repo.worktree,
             slotSrc: slotPaths.src,
             head: head,
@@ -351,7 +359,13 @@ public struct SlotCoordinator: Sendable {
             files: &state.files,
             includeIgnored: projectConfig.sync.includeIgnored,
             sameWorktree: sameWorktree,
-            precomputedDirty: currentDirty
+            precomputedDirty: currentDirty,
+            precomputedUntracked: setup.untracked,
+            precomputedTrackedOIDs: setup.trackedOIDs,
+            precomputedSubmodules: setup.submodules,
+            precomputedSrcStats: setup.srcStats,
+            freshCheckoutAtHead: isFreshCheckout,
+            stagedPaths: setup.stagedPaths
         )
         let postSyncNs = WorktreeMirror.currentRealtimeNs()
 
@@ -360,7 +374,10 @@ public struct SlotCoordinator: Sendable {
         state.usedAtEpochMs = Int64(Date().timeIntervalSince1970 * 1000)
         state.dirtyPaths = Array(currentDirty).sorted()
         state.buildFlavor = previewRewritten.flavor
-        try state.save(to: slotPaths.state)
+        try state.saveMetadata(to: slotPaths.state)
+        if syncResult.manifestMutated || !FileManager.default.fileExists(atPath: slotPaths.manifest) {
+            try SlotState.saveManifest(state.files, to: slotPaths.manifest)
+        }
 
         let rewritten = XcodeBuildArgs.rewrite(
             args: argsWithCache,
@@ -412,7 +429,7 @@ public struct SlotCoordinator: Sendable {
             onLog: onStatus
         )
         if !prepareResult.executed.isEmpty {
-            try state.save(to: slotPaths.state)
+            try state.saveMetadata(to: slotPaths.state)
         }
         let prepareEnd = Date()
 
@@ -436,12 +453,16 @@ public struct SlotCoordinator: Sendable {
             slotCwd: rewritten.cwd
         )
 
-        var finalArgs = rewritten.args
+        var finalArgs = SharedCacheManager.injectSlotPrefixMappings(
+            into: rewritten.args,
+            slotDir: slotPaths.dir
+        )
         SharedCacheManager.ensureCacheDirectories(
             for: finalArgs,
             repo: repo,
             config: config,
-            disableCache: request.noCache
+            disableCache: request.noCache,
+            forceCache: request.forceCache
         )
 
         let resolutionReason = SharedCacheManager.evaluatePackageResolution(
@@ -553,7 +574,15 @@ public struct SlotCoordinator: Sendable {
             }
         }
 
-        let activePermitCount = PermitPool.activeHolders(root: root, maxConcurrent: config.maxConcurrent).count
+        if rewritten.isTestAction, let lease = simLease, !lease.isBooted {
+            let udid = lease.udid
+            let prebootPool = SimulatorPool(root: root, config: config.simPool)
+            Task.detached(priority: .utility) {
+                prebootPool.prebootIfNeeded(udid: udid)
+            }
+        }
+
+        let activePermitCount = Self.activeXcodeBuildPermitCount(root: root, maxConcurrent: config.maxConcurrent)
         let (cappedArgs, cappedJobs) = Self.injectConcurrencyJobCapIfNeeded(
             into: finalArgs,
             activePermitCount: activePermitCount,
@@ -561,7 +590,7 @@ public struct SlotCoordinator: Sendable {
         )
         finalArgs = cappedArgs
         if let cappedJobs {
-            onStatus?("Slot \(slotPaths.n): capping -jobs to \(cappedJobs) (\(activePermitCount) concurrent build permits active)")
+            onStatus?("Slot \(slotPaths.n): capping -jobs to \(cappedJobs) (\(activePermitCount) concurrent xcodebuild permits active)")
         }
 
         // 7) Run xcodebuild with OutputPathMapper, log tee, env sanitization, and stall watchdog
@@ -571,6 +600,7 @@ public struct SlotCoordinator: Sendable {
         onStatus?("Slot \(slotPaths.n): running xcodebuild (log: \(logPath))")
         let bootstrapEnd = Date()
 
+        let diagnosticAccumulator = DiagnosticParser.StreamAccumulator()
         let processOut = try await ProcessRunner.runStreaming(
             argv: ["xcodebuild"] + finalArgs,
             cwd: rewritten.cwd,
@@ -578,6 +608,8 @@ public struct SlotCoordinator: Sendable {
             mapper: mapper,
             logPath: logPath,
             stallTimeoutSeconds: stallTimeout,
+            collectOutput: false,
+            onMappedLine: { diagnosticAccumulator.consume(line: $0) },
             onStdout: onStdout,
             onStderr: onStderr
         )
@@ -599,8 +631,7 @@ public struct SlotCoordinator: Sendable {
         }
         let writeBackEnd = Date()
 
-        let combined = processOut.stdout + "\n" + processOut.stderr
-        let parsed = DiagnosticParser.parse(output: combined)
+        let parsed = diagnosticAccumulator.finish()
 
         let flavorKey = rewritten.flavor.cacheKey
         let prevFlavorCompiled = initialState.flavorCompiledCounts[flavorKey]
@@ -613,21 +644,38 @@ public struct SlotCoordinator: Sendable {
             compiledSwiftFiles: parsed.compiledSwiftFiles
         )
 
+        let manifestChanged = !writeBackResult.returned.isEmpty
+            || !writeBackResult.deleted.isEmpty
+            || writeBackResult.manifestMutated
+        if manifestChanged {
+            try? SlotState.saveManifest(state.files, to: slotPaths.manifest)
+        }
+
+        var postBuildStateChanged = !writeBackResult.returned.isEmpty || !writeBackResult.deleted.isEmpty
         if processOut.exitCode == 0 {
             let postPkg = SharedCacheManager.computePackageResolvedHash(
                 in: slotPaths.src,
                 containerRelPath: rewritten.containerRelativePath,
                 slotCwd: rewritten.cwd
             )
-            if let postHash = postPkg.hash {
+            if let postHash = postPkg.hash, state.packageResolvedHash != postHash {
                 state.packageResolvedHash = postHash
+                postBuildStateChanged = true
             }
             if prevFlavorCompiled == nil || parsed.compiledSwiftFiles > (prevFlavorCompiled ?? -1) {
                 state.flavorCompiledCounts[flavorKey] = parsed.compiledSwiftFiles
+                postBuildStateChanged = true
             }
+            SharedCacheManager.refreshSourcePackagesSnapshotIfNeeded(
+                repo: repo,
+                sourceSlot: slotPaths,
+                packageResolvedHash: postPkg.hash
+            )
         }
-        state.usedAtEpochMs = Int64(Date().timeIntervalSince1970 * 1000)
-        try? state.save(to: slotPaths.state)
+        if postBuildStateChanged {
+            state.usedAtEpochMs = Int64(Date().timeIntervalSince1970 * 1000)
+            try? state.saveMetadata(to: slotPaths.state)
+        }
         let finalizeEnd = Date()
 
         var handedOutProducts: [String] = []
@@ -725,10 +773,14 @@ public struct SlotCoordinator: Sendable {
         }
 
         let startTime = Date()
-        let repo = try GitClient.resolveRepo(from: request.cwd, root: root)
+        let setup = try await Self.resolveRepoHeadAndStatus(
+            cwd: request.cwd,
+            root: root
+        )
+        let repo = setup.repo
+        let head = setup.head
+        let currentDirty = setup.dirty
         let projectConfig = try ProjectConfig.load(repoRoot: repo.worktree)
-        let head = try GitClient.headCommit(in: repo.worktree)
-        let currentDirty = try GitClient.dirtyPaths(in: repo.worktree)
 
         let effectiveWait = request.waitSeconds ?? config.waitSeconds
         let shouldYield = !request.noYield && config.yieldToXcodeGUI
@@ -777,7 +829,7 @@ public struct SlotCoordinator: Sendable {
 
         // 5) Worktree + mirror + prepare
         Housekeeping.recordRepo(repo)
-        try GitClient.ensureDetachedWorktree(
+        let isFreshCheckout = try GitClient.ensureDetachedWorktree(
             repoWorktree: repo.worktree,
             slotSrc: slotPaths.src,
             head: head,
@@ -794,7 +846,13 @@ public struct SlotCoordinator: Sendable {
             files: &state.files,
             includeIgnored: projectConfig.sync.includeIgnored,
             sameWorktree: sameWorktree,
-            precomputedDirty: currentDirty
+            precomputedDirty: currentDirty,
+            precomputedUntracked: setup.untracked,
+            precomputedTrackedOIDs: setup.trackedOIDs,
+            precomputedSubmodules: setup.submodules,
+            precomputedSrcStats: setup.srcStats,
+            freshCheckoutAtHead: isFreshCheckout,
+            stagedPaths: setup.stagedPaths
         )
         let postSyncNs = WorktreeMirror.currentRealtimeNs()
 
@@ -802,7 +860,10 @@ public struct SlotCoordinator: Sendable {
         state.head = head
         state.usedAtEpochMs = Int64(Date().timeIntervalSince1970 * 1000)
         state.dirtyPaths = Array(currentDirty).sorted()
-        try state.save(to: slotPaths.state)
+        try state.saveMetadata(to: slotPaths.state)
+        if syncResult.manifestMutated || !FileManager.default.fileExists(atPath: slotPaths.manifest) {
+            try SlotState.saveManifest(state.files, to: slotPaths.manifest)
+        }
 
         let slotCwd = mapSubpath(request.cwd, from: repo.worktree, to: slotPaths.src)
         var env = EnvSanitizer.sanitize(request.rawEnv, config: config.env, cwd: slotCwd)
@@ -819,7 +880,7 @@ public struct SlotCoordinator: Sendable {
             onLog: onStatus
         )
         if !prepareResult.executed.isEmpty {
-            try state.save(to: slotPaths.state)
+            try state.saveMetadata(to: slotPaths.state)
         }
         let prepareEnd = Date()
 
@@ -842,17 +903,23 @@ public struct SlotCoordinator: Sendable {
         let commandEnd = Date()
 
         // 7) Write-back
-        _ = try? WorktreeMirror.writeBack(
+        let writeBackResult = (try? WorktreeMirror.writeBack(
             slotSrc: slotPaths.src,
             worktree: repo.worktree,
             files: &state.files,
             terminatedBySignal: processOut.terminatedBySignal,
             submodules: syncResult.submodules,
             untrackedSinceNs: postSyncNs
-        )
+        )) ?? WriteBackResult()
         let writeBackEnd = Date()
-        state.usedAtEpochMs = Int64(Date().timeIntervalSince1970 * 1000)
-        try? state.save(to: slotPaths.state)
+        if !writeBackResult.returned.isEmpty
+            || !writeBackResult.deleted.isEmpty
+            || writeBackResult.manifestMutated
+        {
+            try? SlotState.saveManifest(state.files, to: slotPaths.manifest)
+            state.usedAtEpochMs = Int64(Date().timeIntervalSince1970 * 1000)
+            try? state.saveMetadata(to: slotPaths.state)
+        }
 
         let parsed = DiagnosticParser.parse(output: processOut.stdout + "\n" + processOut.stderr)
         let endTime = Date()
@@ -948,7 +1015,7 @@ public struct SlotCoordinator: Sendable {
 
         return numbers.sorted().map { n in
             let paths = repo.slotPaths(n)
-            let state = SlotState.load(from: paths.state)
+            let state = SlotState.loadMetadata(from: paths.state)
             let busy = KernelLock.isHeld(lockPath: paths.lock)
             let holder = busy ? KernelLock.holder(lockPath: paths.lock, ownerPath: paths.owner) : nil
             let sizeBytes: Int64? = sizes ? Housekeeping.directoryPhysicalSizeBytes(at: paths.dir) : nil
@@ -1140,6 +1207,116 @@ public struct SlotCoordinator: Sendable {
         return autoLease && isTestAction && !hasAnyDestination
     }
 
+    private struct RepoSetupSnapshot: Sendable {
+        let repo: RepoIdentity
+        let head: String
+        let dirty: Set<String>
+        let untracked: [String]?
+        let trackedOIDs: [String: String]?
+        let submodules: [String]?
+        let srcStats: [String: FileStatRecord]?
+        let stagedPaths: Set<String>
+    }
+
+    private static func resolveRepoHeadAndStatus(
+        cwd: String,
+        root: String
+    ) async throws -> RepoSetupSnapshot {
+        let gitMarker = URL(fileURLWithPath: cwd).appendingPathComponent(".git").path
+        if FileManager.default.fileExists(atPath: gitMarker) {
+            async let repoHeadTask: Result<(repo: RepoIdentity, head: String), Error> = Task.detached(priority: .userInitiated) {
+                Result { try GitClient.resolveRepoAndHead(from: cwd, root: root) }
+            }.value
+            async let untrackedTask: Result<[String], Error> = Task.detached(priority: .userInitiated) {
+                Result { try GitClient.listUntrackedTopLevel(in: cwd) }
+            }.value
+            async let stagedTask: Result<Set<String>, Error> = Task.detached(priority: .userInitiated) {
+                Result { try GitClient.stagedPaths(in: cwd) }
+            }.value
+
+            let indexSnap = GitIndexReader.read(worktree: cwd)
+            let (repo, head) = try await repoHeadTask.get()
+            if let indexSnap {
+                let staged = try await stagedTask.get()
+                let untracked = try await untrackedTask.get()
+                var dirty = indexSnap.unstagedDirty
+                dirty.formUnion(staged)
+                dirty.formUnion(untracked)
+                return RepoSetupSnapshot(
+                    repo: repo,
+                    head: head,
+                    dirty: dirty,
+                    untracked: untracked,
+                    trackedOIDs: indexSnap.trackedOIDs,
+                    submodules: [],
+                    srcStats: indexSnap.srcStats,
+                    stagedPaths: staged
+                )
+            }
+            let staged = (try? await stagedTask.get()) ?? []
+            let status = try GitClient.worktreeStatus(in: repo.worktree)
+            return RepoSetupSnapshot(
+                repo: repo,
+                head: head,
+                dirty: status.dirty,
+                untracked: status.untracked,
+                trackedOIDs: nil,
+                submodules: nil,
+                srcStats: nil,
+                stagedPaths: staged
+            )
+        }
+
+        let (repo, head) = try GitClient.resolveRepoAndHead(from: cwd, root: root)
+        let worktree = repo.worktree
+        async let untrackedTask: Result<[String], Error> = Task.detached(priority: .userInitiated) {
+            Result { try GitClient.listUntrackedTopLevel(in: worktree) }
+        }.value
+        async let stagedTask: Result<Set<String>, Error> = Task.detached(priority: .userInitiated) {
+            Result { try GitClient.stagedPaths(in: worktree) }
+        }.value
+
+        if let indexSnap = GitIndexReader.read(worktree: worktree) {
+            let staged = try await stagedTask.get()
+            let untracked = try await untrackedTask.get()
+            var dirty = indexSnap.unstagedDirty
+            dirty.formUnion(staged)
+            dirty.formUnion(untracked)
+            return RepoSetupSnapshot(
+                repo: repo,
+                head: head,
+                dirty: dirty,
+                untracked: untracked,
+                trackedOIDs: indexSnap.trackedOIDs,
+                submodules: [],
+                srcStats: indexSnap.srcStats,
+                stagedPaths: staged
+            )
+        }
+
+        let staged = (try? await stagedTask.get()) ?? []
+        let status = try GitClient.worktreeStatus(in: worktree)
+        return RepoSetupSnapshot(
+            repo: repo,
+            head: head,
+            dirty: status.dirty,
+            untracked: status.untracked,
+            trackedOIDs: nil,
+            submodules: nil,
+            srcStats: nil,
+            stagedPaths: staged
+        )
+    }
+
+    static func activeXcodeBuildPermitCount(root: String, maxConcurrent: Int) -> Int {
+        max(
+            1,
+            PermitPool.activeHolders(root: root, maxConcurrent: maxConcurrent)
+                .filter { $0.owner.label == "xcodebuild" }
+                .count
+        )
+    }
+
     static func injectConcurrencyJobCapIfNeeded(
         into args: [String],
         activePermitCount: Int,
@@ -1180,7 +1357,7 @@ public struct SlotCoordinator: Sendable {
             } else {
                 let candidates = (1...max(1, config.slots)).map { n -> SlotCandidate in
                     let paths = repo.slotPaths(n)
-                    return SlotCandidate(slotNumber: n, state: SlotState.load(from: paths.state))
+                    return SlotCandidate(slotNumber: n, state: SlotState.loadMetadata(from: paths.state))
                 }
                 orderedSlots = SlotSelector.orderSlots(
                     candidates: candidates,
@@ -1202,7 +1379,7 @@ public struct SlotCoordinator: Sendable {
                     label: label,
                     worktree: repo.worktree
                 ) {
-                    let state = SlotState.load(from: paths.state)
+                    let state = SlotState.loadWithManifest(statePath: paths.state, manifestPath: paths.manifest)
                     return (paths, held, state)
                 }
             }

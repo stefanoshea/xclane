@@ -177,27 +177,72 @@ public struct ParsedDiagnostics: Sendable, Equatable {
 }
 
 public enum DiagnosticParser {
-    public static func parse(output: String) -> ParsedDiagnostics {
-        let lines = output.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+    public final class StreamAccumulator: @unchecked Sendable {
+        private let lock = NSLock()
+        private var errors: [BuildDiagnostic] = []
+        private var warnings: [BuildDiagnostic] = []
+        private var seenDiagnostics = Set<BuildDiagnostic>()
+        private var cacheWarnings: [String] = []
+        private var seenCacheWarnings = Set<String>()
+        private var seenCompiledSwiftFiles = Set<String>()
+        private var passed = 0
+        private var failed = 0
+        private var skipped = 0
+        private var failures: [TestFailure] = []
+        private var xcTestFailureDetails: [String: (file: String?, line: Int?, message: String)] = [:]
+        private var swiftTestingIssues: [String: [(file: String?, line: Int?, message: String)]] = [:]
+        private var pendingUndefinedSymbols: String? = nil
 
-        var errors: [BuildDiagnostic] = []
-        var warnings: [BuildDiagnostic] = []
-        var seenDiagnostics = Set<BuildDiagnostic>()
-        var cacheWarnings: [String] = []
-        var seenCacheWarnings = Set<String>()
+        public init() {}
 
-        var seenCompiledSwiftFiles = Set<String>()
-        var passed = 0
-        var failed = 0
-        var skipped = 0
-        var failures: [TestFailure] = []
+        public func consume(line: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            consumeLocked(line: line)
+        }
 
-        // Track XCTest failure details (often printed right before `Test Case '...' failed`)
-        var xcTestFailureDetails: [String: (file: String?, line: Int?, message: String)] = [:]
-        // Track Swift Testing recorded issues by test name
-        var swiftTestingIssues: [String: [(file: String?, line: Int?, message: String)]] = [:]
+        public func finish() -> ParsedDiagnostics {
+            lock.lock()
+            defer { lock.unlock() }
 
-        func appendDiagnostic(_ diag: BuildDiagnostic) {
+            if let pending = pendingUndefinedSymbols {
+                appendDiagnostic(BuildDiagnostic(severity: .error, message: pending))
+                pendingUndefinedSymbols = nil
+            }
+
+            if !swiftTestingIssues.isEmpty {
+                for (testName, issues) in swiftTestingIssues.sorted(by: { $0.key < $1.key }) {
+                    for item in issues {
+                        failures.append(
+                            TestFailure(
+                                testName: testName,
+                                file: item.file,
+                                line: item.line,
+                                message: item.message
+                            )
+                        )
+                    }
+                }
+                swiftTestingIssues.removeAll()
+            }
+
+            let tests: TestSummary?
+            if passed > 0 || failed > 0 || skipped > 0 || !failures.isEmpty {
+                tests = TestSummary(passed: passed, failed: failed, skipped: skipped, failures: failures)
+            } else {
+                tests = nil
+            }
+
+            return ParsedDiagnostics(
+                errors: errors,
+                warnings: warnings,
+                cacheWarnings: cacheWarnings,
+                compiledSwiftFiles: seenCompiledSwiftFiles.count,
+                tests: tests
+            )
+        }
+
+        private func appendDiagnostic(_ diag: BuildDiagnostic) {
             guard seenDiagnostics.insert(diag).inserted else { return }
             switch diag.severity {
             case .error:
@@ -209,9 +254,36 @@ public enum DiagnosticParser {
             }
         }
 
-        var idx = 0
-        while idx < lines.count {
-            let line = lines[idx]
+        private static func mayBeInteresting(_ line: String) -> Bool {
+            line.contains(": error: ")
+                || line.contains(": warning: ")
+                || line.contains("SwiftCompile ")
+                || line.contains("CompileSwift ")
+                || line.contains("Test ")
+                || line.contains("recorded an issue at ")
+                || line.contains("xcodebuild: error:")
+                || line.contains("ld: error:")
+                || line.contains("Undefined symbols")
+                || line.contains(" encountered an error (")
+                || line.contains("DecodingError.")
+                || line.contains("Corrupted JSON")
+        }
+
+        private func consumeLocked(line: String) {
+            if let pending = pendingUndefinedSymbols {
+                pendingUndefinedSymbols = nil
+                let trimmedForQuote = line.trimmingCharacters(in: .whitespaces)
+                if trimmedForQuote.hasPrefix("\"") {
+                    appendDiagnostic(BuildDiagnostic(severity: .error, message: "\(pending) \(trimmedForQuote)"))
+                } else {
+                    appendDiagnostic(BuildDiagnostic(severity: .error, message: pending))
+                }
+            }
+
+            guard Self.mayBeInteresting(line) else {
+                return
+            }
+
             let trimmed = line.trimmingCharacters(in: .whitespaces)
 
             // 1. SwiftCompile count (deduplicated across dual Xcode 27 status lines and architectures; skips batch headers)
@@ -222,8 +294,7 @@ public enum DiagnosticParser {
             // 2. Swift Testing: recorded an issue
             if let issue = parseSwiftTestingIssue(trimmed) {
                 swiftTestingIssues[issue.testName, default: []].append((issue.file, issue.line, issue.message))
-                idx += 1
-                continue
+                return
             }
 
             // 3. Swift Testing: passed / failed / skipped
@@ -257,8 +328,7 @@ public enum DiagnosticParser {
                         )
                     }
                 }
-                idx += 1
-                continue
+                return
             }
 
             // 4. XCTest: Test Case '...' passed/failed/skipped
@@ -290,8 +360,7 @@ public enum DiagnosticParser {
                         )
                     }
                 }
-                idx += 1
-                continue
+                return
             }
 
             // 5. Compilation-cache / macro deserialization warnings
@@ -301,8 +370,7 @@ public enum DiagnosticParser {
                 if seenCacheWarnings.insert(trimmed).inserted {
                     cacheWarnings.append(trimmed)
                 }
-                idx += 1
-                continue
+                return
             }
 
             // 6. xcodebuild: error: ... or test runner launch crash ("encountered an error (...")
@@ -310,14 +378,12 @@ public enum DiagnosticParser {
                 let msg = String(trimmed.dropFirst("xcodebuild: error:".count))
                     .trimmingCharacters(in: .whitespaces)
                 appendDiagnostic(BuildDiagnostic(severity: .error, message: msg))
-                idx += 1
-                continue
+                return
             }
 
             if trimmed.contains(" encountered an error (") {
                 appendDiagnostic(BuildDiagnostic(severity: .error, message: trimmed))
-                idx += 1
-                continue
+                return
             }
 
             // 6. Linker errors: ld: error: ... or Undefined symbols ...
@@ -325,21 +391,12 @@ public enum DiagnosticParser {
                 let msg = String(trimmed.dropFirst("ld: error:".count))
                     .trimmingCharacters(in: .whitespaces)
                 appendDiagnostic(BuildDiagnostic(severity: .error, message: "ld: \(msg)"))
-                idx += 1
-                continue
+                return
             }
 
             if trimmed.hasPrefix("Undefined symbols for architecture") || trimmed.hasPrefix("Undefined symbols:") {
-                var fullMsg = trimmed
-                if idx + 1 < lines.count {
-                    let nextTrimmed = lines[idx + 1].trimmingCharacters(in: .whitespaces)
-                    if nextTrimmed.hasPrefix("\"") {
-                        fullMsg += " \(nextTrimmed)"
-                    }
-                }
-                appendDiagnostic(BuildDiagnostic(severity: .error, message: fullMsg))
-                idx += 1
-                continue
+                pendingUndefinedSymbols = trimmed
+                return
             }
 
             // 7. Swift / Clang file:line[:col]: error|warning: message
@@ -353,41 +410,17 @@ public enum DiagnosticParser {
                 } else {
                     appendDiagnostic(diag)
                 }
-                idx += 1
-                continue
-            }
-
-            idx += 1
-        }
-
-        // Flush any Swift Testing recorded issues that did not have a trailing failed line
-        for (testName, issues) in swiftTestingIssues.sorted(by: { $0.key < $1.key }) {
-            for item in issues {
-                failures.append(
-                    TestFailure(
-                        testName: testName,
-                        file: item.file,
-                        line: item.line,
-                        message: item.message
-                    )
-                )
+                return
             }
         }
+    }
 
-        let tests: TestSummary?
-        if passed > 0 || failed > 0 || skipped > 0 || !failures.isEmpty {
-            tests = TestSummary(passed: passed, failed: failed, skipped: skipped, failures: failures)
-        } else {
-            tests = nil
+    public static func parse(output: String) -> ParsedDiagnostics {
+        let accumulator = StreamAccumulator()
+        output.enumerateLines { line, _ in
+            accumulator.consume(line: line)
         }
-
-        return ParsedDiagnostics(
-            errors: errors,
-            warnings: warnings,
-            cacheWarnings: cacheWarnings,
-            compiledSwiftFiles: seenCompiledSwiftFiles.count,
-            tests: tests
-        )
+        return accumulator.finish()
     }
 
     // MARK: - Line Parsers

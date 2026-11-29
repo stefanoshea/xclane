@@ -11,40 +11,47 @@ Real-world timings, LLVM CAS cross-slot hit rates, parallel test isolation, and 
 
 ---
 
-## 1. Real-World Open-Source App (`Dimillian/IceCubesApp`, 1,761 Compiled Swift Files)
+## 1. Real-World Open-Source App (`mastodon/mastodon-ios`, 1,351 Compiled Swift Files)
 
-Measured with `xclane 0.2.4` on [`Dimillian/IceCubesApp`](https://github.com/Dimillian/IceCubesApp) at commit [`98098b9`](https://github.com/Dimillian/IceCubesApp/commit/98098b9) (`431` tracked `.swift` files across `IceCubesApp.xcodeproj`, 13 local SwiftPM packages, and remote dependencies -> **`1,761` compiled Swift files** on a cold build) across detached git worktrees (`wt-cold`, `wt-1`, `wt-2`, `wt-3`) with `IceCubesApp.xcconfig` copied from `IceCubesApp.xcconfig.template`:
+Measured with `xclane 0.3.0` (`slots: 3`, `maxConcurrent: 2`, `waitSeconds: 3600`, opt-in LLVM CAS off by default and tested explicitly with `--cache`) on [`mastodon/mastodon-ios`](https://github.com/mastodon/mastodon-ios) at commit [`f3dc8d3`](https://github.com/mastodon/mastodon-ios/commit/f3dc8d3) (`614` tracked `.swift` files across `Mastodon.xcodeproj`, local `MastodonSDK` SwiftPM packages, and remote dependencies -> **`1,351` compiled Swift files** on a cold build) across detached git worktrees (`wt-cold`, `wt-1`, `wt-2a`, `wt-2b`, `wt-edit`, `wt-3`):
 
 ```sh
-xcodebuild -project IceCubesApp.xcodeproj -scheme IceCubesApp \
+xcodebuild -project Mastodon.xcodeproj -scheme Mastodon \
   -destination 'generic/platform=iOS Simulator' \
-  CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO ONLY_ACTIVE_ARCH=YES \
+  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+  COMPILER_INDEX_STORE_ENABLE=NO ONLY_ACTIVE_ARCH=YES \
   -skipMacroValidation -skipPackagePluginValidation build
 ```
 
-| Scenario | Wall Time | Synced Files | Compiled Swift | Notes |
-| --- | ---: | ---: | ---: | --- |
-| Plain `xcodebuild` cold (`wt-cold`, isolated `-derivedDataPath`, no CAS) | **138.09s** | — | 1,761 | Baseline fresh worktree cold compile |
-| `xclane` Slot 1 cold (`wt-1`, CAS enabled) | **138.17s** | 1 | 1,761 | Seeds shared LLVM CAS (`sync`: `0.27s`, `setup`: `0.28s`) |
-| `xclane` Slot 1 warm from fresh worktree (`wt-2`, 0 edits, distinct agent env) | **9.26s** | 0 | 0 | **14.91x faster** than plain cold; `TERM_SESSION_ID` & `CLAUDE_CODE_SESSION_ID` stripped (`sync`: `0.09s`) |
-| `xclane` Slot 1 cross-worktree 1-file edit (`wt-2`, `IceCubesApp/App/Main/AppView.swift`) | **9.47s** | 1 | 1 | **14.58x faster** than plain cold; recompiles only the edited SwiftUI file |
-| `xclane` Slot 2 cold **with shared CAS + `SourcePackages` bootstrap** (`wt-3`) | **100.20s** | 1 | 1,761 | **1.38x faster** than plain cold (**1,850 / 2,632 cacheable tasks = 70% hits**, `bootstrap`: `0.11s`) |
+Plain `xcodebuild` cold baseline (`wt-cold`, isolated `-derivedDataPath`, `COMPILATION_CACHE_ENABLE_CACHING=NO`): **120.11s** (`3,072` `SwiftCompile` output lines, `1,351` compiled Swift files).
 
-Physical APFS allocation measured immediately after building 2 `IceCubesApp` slots (`xclane status --sizes --json`):
+| Scenario | Wall Time | Synced / Compiled | Speedup vs Plain Cold | Notes |
+| --- | ---: | ---: | ---: | --- |
+| Plain `xcodebuild` cold (`wt-cold`) | **120.11s** | — / `1,351` | 1.00x | Isolated `-derivedDataPath`, no CAS |
+| `xclane` Slot 1 cold (`wt-1`) | **126.58s** | `0` / `1,351` | 0.95x | Seeds global SwiftPM cache & `SourcePackages` APFS snapshot |
+| Fresh worktree `wt-2a` (agent A env) | **14.71s** | `0` / `0` | **8.17x faster** | Reuses warm Slot 1 cross-worktree (`0.15s` wrapper overhead) |
+| Fresh worktree `wt-2b` (agent B env) | **8.43s** | `0` / `0` | **14.25x faster** | Zero Swift files compiled (`0.18s` wrapper overhead) |
+| Cross-worktree 1-file edit (`ShareActivityProvider.swift`) | **19.13s** | `1` / `1` | **6.28x faster** | Mirrors and recompiles only the single edited file |
+| Cold Slot 2 without CAS (`wt-3`, Slot 1 held) | **110.17s** | `0` / `1,351` | **1.09x** | `0.09s` APFS `SourcePackages` snapshot + offline SPM |
+| Cold Slot 2 **with opt-in `--cache` CAS** (`wt-3`) | **58.37s** | `0` / `1,351` | **2.06x faster** | **`1,823 / 1,823` (`100%`) CAS task hits** via `*_OTHER_PREFIX_MAPPINGS` (**-51.80s** vs no-CAS) |
+| 2 parallel worktree builds (`wt-1` + `wt-2a`) | **25.02s** | — | — | Slots `[2, 1]` concurrently (`-jobs` auto-capped, 0 errors) |
+
+> Note: Pass `--cache` (or set `"enableCompilationCache": true`) for opt-in shared 10 GB LLVM CAS + `<slotDir>=/^slot` prefix mapping (`SWIFT_OTHER_PREFIX_MAPPINGS` / `CLANG_OTHER_PREFIX_MAPPINGS`). On `mastodon-ios`, `--cache` eliminates `51.80s` on Cold Slot 2 (`58.37s` vs `110.17s`, `100%` hits) at the cost of `+14.3s` on Slot 1 cold (`140.87s`), `+1.8s` on 1-file incremental edits (`20.88s`), and `2.54 GB` CAS storage, so `xclane` keeps CAS opt-in by default.
+
+Physical APFS allocation measured immediately after building 2 `mastodon-ios` slots (`xclane status --sizes --json`, default config):
 
 | Component | Physical Size | Notes |
 | --- | ---: | --- |
-| Build slots (`slots/1..2`, incl. APFS-cloned repo + `DerivedData` + `SourcePackages`) | **7.70 GiB** (`8.27 GB`) | `3.87 GiB` (Slot 1) + `3.83 GiB` (Slot 2); capped at `slots` (`3`) regardless of worktree count |
-| Shared LLVM compilation cache (`compilation-cache` CAS) | **2.80 GiB** (`3.00 GB`) | Shared across all slots; bounded by `compilationCacheLimitMB` (`10G`) |
-| Shared SwiftPM cache (`package-cache`) | **164.2 MiB** (`172.2 MB`) | Shared across all slots |
-| Build logs | **13.2 MiB** (`13.8 MB`) | Rotated daily (14-day retention) |
-| **Total sandbox footprint** (2 built `IceCubesApp` slots, 0 simulators leased) | **10.67 GiB** (`11.46 GB`) | Managed simulator clones (`~5 GB` each) leased only on `test` runs |
+| Build slots (`slots/1..2`, incl. APFS-cloned repo + `DerivedData` + `SourcePackages`) | **6.57 GiB** (`7.05 GB`) | Bounded by `slots` (`3`) regardless of worktree count |
+| Shared repo `SourcePackages` APFS snapshot (`cache/source-packages-snapshot`) | **354.0 MiB** (`371.2 MB`) | Enables instant offline Slot 2 bootstrap even while Slot 1 is locked |
+| Build logs | **18.5 MiB** (`19.4 MB`) | Rotated daily (max 20 logs/repo) |
+| **Total sandbox footprint** (2 built slots, 0 simulators leased) | **6.93 GiB** (`7.44 GB`) | Opt-in `--cache` CAS adds **2.37 GiB** (`2.54 GB`); simulators (`~5 GB` each) clone lazily on `test` |
 
 ---
 
 ## 2. Multi-Package `.xcworkspace` + SwiftPM (`WorkApp`, 55 Swift Files)
 
-Generated multi-package workspace containing `WorkApp.xcworkspace`, `WorkApp` + `WorkAppTests`, `WorkSmoke.xctestplan`, 4 chained local SwiftPM packages (`CoreKit`, `AnalyticsKit`, `FeatureFeed`, `FeatureProfile`), and 1 tagged git SwiftPM dependency (`RemoteDesignTokens`), across 2 git worktrees (`wt-1` and `wt-2` with 1 edited leaf file inside `Packages/FeatureFeed`):
+Generated multi-package workspace containing `WorkApp.xcworkspace`, `WorkApp` + `WorkAppTests`, `WorkSmoke.xctestplan`, 4 chained local SwiftPM packages (`CoreKit`, `AnalyticsKit`, `FeatureFeed`, `FeatureProfile`), and 1 tagged git SwiftPM dependency (`RemoteDesignTokens`), across 2 git worktrees (`wt-1` and `wt-2` with 1 edited leaf file inside `Packages/FeatureFeed`), with opt-in `--cache` (`enableCompilationCache: true`):
 
 ```sh
 swift build -c release
@@ -53,27 +60,27 @@ python3 scripts/run-benchmarks.py --bin .build/release/xclane --workspace --modu
 
 | Scenario | Wall Time | Synced Files | Compiled Swift | Notes |
 | --- | ---: | ---: | ---: | --- |
-| Plain `xcodebuild -workspace` cold (no CAS) | **13.13s** | — | — | Explicit `-destination id=<udid>` baseline |
-| Plain `xcodebuild -workspace` warm repeat | **2.28s** | — | — | Same worktree & `DerivedData` |
-| `xclane` Slot 1 cold (`wt-1`, CAS enabled) | **11.37s** | — | 66 | Resolves remote + local SPM packages & seeds shared CAS |
-| `xclane` Slot 1 warm repeat (`wt-1`, 0 edits) | **2.96s** | 0 | 0 | Zero files synced or compiled |
-| `xclane` Slot 1 cross-worktree (`wt-2`, 1 edited SPM file) | **3.96s** | 2 | 3 | **3.32x faster** than plain cold; recompiles only changed package leaf + dependents |
-| `xclane` Slot 2 cold **without CAS** (`--no-cache`, `wt-2`) | **13.17s** | — | — | Cold Slot 2 `DerivedData` + fresh SPM resolution |
-| `xclane` Slot 2 cold **with shared CAS + `SourcePackages` bootstrap** | **6.83s** | — | — | **1.93x faster** cold Slot 2 (**92 / 138 cacheable tasks = 67% hits**, 184 hit remarks) |
-| 2 parallel `.xcworkspace` builds (`wt-1` + `wt-2`) | **7.35s** | — | — | Slots `[3, 2]` concurrently (`-jobs 5` auto-cap, 0 errors) |
-| 2 parallel `-testPlan WorkSmoke` runs (`wt-1` + `wt-2`) | **69.35s** | — | — | Slots `[3, 2]`, auto-leased `xclane-*` simulators, `[2, 2]` XCTest + Swift Testing passed |
+| Plain `xcodebuild -workspace` cold (no CAS) | **13.63s** | — | — | Explicit `-destination id=<udid>` baseline |
+| Plain `xcodebuild -workspace` warm repeat | **2.02s** | — | — | Same worktree & `DerivedData` |
+| `xclane` Slot 1 cold (`wt-1`, CAS enabled) | **11.25s** | — | 66 | Resolves remote + local SPM packages & seeds shared CAS |
+| `xclane` Slot 1 warm repeat (`wt-1`, 0 edits) | **2.77s** | 0 | 0 | Zero files synced or compiled |
+| `xclane` Slot 1 cross-worktree (`wt-2`, 1 edited SPM file) | **3.94s** | 2 | 3 | **3.46x faster** than plain cold; recompiles only changed package leaf + dependents |
+| `xclane` Slot 2 cold **without CAS** (`--no-cache`, `wt-2`) | **13.83s** | — | — | Cold Slot 2 `DerivedData` + fresh SPM resolution |
+| `xclane` Slot 2 cold **with shared CAS + `SourcePackages` bootstrap** | **6.58s** | — | — | **2.10x faster** cold Slot 2 (**128 / 138 cacheable tasks = 93% hits**) |
+| 2 parallel `.xcworkspace` builds (`wt-1` + `wt-2`) | **14.16s** | — | — | Slots `[3, 2]` concurrently (`-jobs 5` auto-cap, 0 errors) |
+| 2 parallel `-testPlan WorkSmoke` runs (`wt-1` + `wt-2`) | **87.88s** | — | — | Slots `[3, 2]`, auto-leased & pre-booted `xclane-*` simulators, `[2, 2]` XCTest + Swift Testing passed |
 
 Physical APFS allocation immediately after the 3-slot + 2-simulator `.xcworkspace` run (`xclane status --sizes --json`):
-- Build slots (`slots/1..3` incl. APFS-cloned `SourcePackages` & `DerivedData`): **334.2 MB**
-- Shared repo CAS cache (`compilation-cache`): **214.4 MB**
-- Build logs: **1.8 MB**
-- 2 managed `iPhone 18 Pro` simulator clones: **9.99 GB** (`simPool.idleDays` auto-prunes idle clones)
+- Build slots (`slots/1..3` incl. APFS-cloned `SourcePackages` & `DerivedData`): **483.9 MB**
+- Shared repo CAS cache (`compilation-cache`): **185.0 MB**
+- Build logs: **2.1 MB**
+- 2 managed simulator clones: **9.07 GB** (`simPool.idleDays` auto-prunes idle clones)
 
 ---
 
 ## 3. Single-Project SwiftUI iOS App (`BenchApp`, 63 Swift Files)
 
-Generated single-project SwiftUI iOS app (`BenchApp.swift`, `Registry.swift`, 60 `Module*.swift` files, plus `BenchAppTests.swift` with XCTest and Swift Testing) across 2 git worktrees (`wt-1` and `wt-2` with 1 edited leaf file `Module000.swift`):
+Generated single-project SwiftUI iOS app (`BenchApp.swift`, `Registry.swift`, 60 `Module*.swift` files, plus `BenchAppTests.swift` with XCTest and Swift Testing) across 2 git worktrees (`wt-1` and `wt-2` with 1 edited leaf file `Module000.swift`), with opt-in `--cache` (`enableCompilationCache: true`):
 
 ```sh
 swift build -c release

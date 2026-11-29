@@ -11,6 +11,7 @@ private final class MockSimctlClient: SimctlRunning, @unchecked Sendable {
     private(set) var clonedCalls: [(udid: String, newName: String)] = []
     private(set) var createdCalls: [(name: String, deviceTypeIdentifier: String, runtimeIdentifier: String)] = []
     private(set) var deletedUDIDs: [String] = []
+    private(set) var bootedUDIDs: [String] = []
     private(set) var shutdownUDIDs: [String] = []
 
     init(devices: [SimctlDevice], runtimes: [SimctlRuntime]) {
@@ -86,6 +87,23 @@ private final class MockSimctlClient: SimctlRunning, @unchecked Sendable {
             )
         )
         return newUDID
+    }
+
+    func boot(udid: String) throws(XCLaneError) {
+        lock.lock()
+        defer { lock.unlock() }
+        bootedUDIDs.append(udid)
+        if let idx = devices.firstIndex(where: { $0.udid == udid }) {
+            let old = devices[idx]
+            devices[idx] = SimctlDevice(
+                udid: old.udid,
+                name: old.name,
+                state: "Booted",
+                isAvailable: old.isAvailable,
+                runtimeIdentifier: old.runtimeIdentifier,
+                deviceTypeIdentifier: old.deviceTypeIdentifier
+            )
+        }
     }
 
     func shutdown(udid: String) throws(XCLaneError) {
@@ -467,6 +485,65 @@ struct SimulatorPoolTests {
         let lease = try await pool.lease(deviceName: nil, platform: "iOS Simulator", waitSeconds: 0)
         #expect(mock.clonedCalls.first?.udid == "NEW-PRO")
         #expect(lease.name == "xclane-iPhone 19 Pro-1")
+        lease.release()
+    }
+
+    @Test("prefers idle Booted clone over more-recently-used Shutdown clone and preboots when requested")
+    func prefersBootedCloneAndPreboots() async throws {
+        let (root, mock, pool) = makeFixture(maxClones: 2)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let lease1 = try await pool.lease(
+            deviceName: "iPhone 18 Pro",
+            platform: "iOS Simulator",
+            waitSeconds: 0,
+            nowEpochMs: { 1_000_000 }
+        )
+        #expect(!lease1.isBooted)
+        pool.prebootIfNeeded(udid: lease1.udid)
+        #expect(mock.bootedUDIDs == [lease1.udid])
+
+        // Lease a second clone later (more recent, Shutdown)
+        let lease2 = try await pool.lease(
+            deviceName: "iPhone 18 Pro",
+            platform: "iOS Simulator",
+            waitSeconds: 0,
+            nowEpochMs: { 2_000_000 }
+        )
+        #expect(!lease2.isBooted)
+
+        lease1.release()
+        lease2.release()
+
+        // Next lease should pick Booted lease1 over Shutdown MRU lease2
+        let lease3 = try await pool.lease(
+            deviceName: "iPhone 18 Pro",
+            platform: "iOS Simulator",
+            waitSeconds: 0,
+            nowEpochMs: { 3_000_000 }
+        )
+        #expect(lease3.udid == lease1.udid)
+        #expect(lease3.isBooted)
+        lease3.release()
+    }
+
+    @Test("prefers iPhone Pro across distinct runtimes sharing the same OS version")
+    func prefersIPhoneProAcrossEqualVersionRuntimes() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xclane-simpool-equalver-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let rtA = SimctlRuntime(identifier: "com.apple.CoreSimulator.SimRuntime.iOS-27-2-A", name: "iOS 27.2", version: "27.2", platform: "iOS", isAvailable: true)
+        let rtB = SimctlRuntime(identifier: "com.apple.CoreSimulator.SimRuntime.iOS-27-2-B", name: "iOS 27.2", version: "27.2", platform: "iOS", isAvailable: true)
+        let devDuo = SimctlDevice(udid: "DEV-DUO", name: "iPhone Duo", state: "Shutdown", isAvailable: true, runtimeIdentifier: rtA.identifier)
+        let devPro = SimctlDevice(udid: "DEV-PRO", name: "iPhone 18 Pro", state: "Shutdown", isAvailable: true, runtimeIdentifier: rtB.identifier)
+
+        let mock = MockSimctlClient(devices: [devDuo, devPro], runtimes: [rtA, rtB])
+        let pool = SimulatorPool(root: root.path, config: SimPoolConfig(autoLease: true, maxClones: 2, idleDays: 7), simctl: mock)
+
+        let lease = try await pool.lease(deviceName: nil, platform: "iOS Simulator", waitSeconds: 0)
+        #expect(mock.clonedCalls.first?.udid == "DEV-PRO")
+        #expect(lease.name == "xclane-iPhone 18 Pro-1")
         lease.release()
     }
 }

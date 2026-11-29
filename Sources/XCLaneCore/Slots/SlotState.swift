@@ -60,6 +60,55 @@ public struct SlotState: Codable, Sendable, Equatable {
         self.files = try c.decodeIfPresent([String: MirroredFileState].self, forKey: .files) ?? [:]
     }
 
+    private struct MetadataPayload: Codable {
+        let source: String?
+        let head: String?
+        let usedAtEpochMs: Int64?
+        let dirtyPaths: [String]
+        let buildFlavor: BuildFlavor?
+        let packageResolvedHash: String?
+        let flavorCompiledCounts: [String: Int]
+        let prepared: [String: [String]]
+
+        init(fromDecoder decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.source = try c.decodeIfPresent(String.self, forKey: .source)
+            self.head = try c.decodeIfPresent(String.self, forKey: .head)
+            self.usedAtEpochMs = try c.decodeIfPresent(Int64.self, forKey: .usedAtEpochMs)
+            self.dirtyPaths = try c.decodeIfPresent([String].self, forKey: .dirtyPaths) ?? []
+            self.buildFlavor = try c.decodeIfPresent(BuildFlavor.self, forKey: .buildFlavor)
+            self.packageResolvedHash = try c.decodeIfPresent(String.self, forKey: .packageResolvedHash)
+            self.flavorCompiledCounts = try c.decodeIfPresent([String: Int].self, forKey: .flavorCompiledCounts) ?? [:]
+            self.prepared = try c.decodeIfPresent([String: [String]].self, forKey: .prepared) ?? [:]
+        }
+
+        init(from decoder: Decoder) throws {
+            try self.init(fromDecoder: decoder)
+        }
+
+        init(state: SlotState) {
+            self.source = state.source
+            self.head = state.head
+            self.usedAtEpochMs = state.usedAtEpochMs
+            self.dirtyPaths = state.dirtyPaths
+            self.buildFlavor = state.buildFlavor
+            self.packageResolvedHash = state.packageResolvedHash
+            self.flavorCompiledCounts = state.flavorCompiledCounts
+            self.prepared = state.prepared
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case source
+            case head
+            case usedAtEpochMs
+            case dirtyPaths
+            case buildFlavor
+            case packageResolvedHash
+            case flavorCompiledCounts
+            case prepared
+        }
+    }
+
     /// Forgiving load: returns an empty `SlotState` if the file is missing, unreadable, or corrupt.
     public static func load(from path: String) -> SlotState {
         guard FileManager.default.fileExists(atPath: path),
@@ -71,8 +120,67 @@ public struct SlotState: Codable, Sendable, Equatable {
         return decoded
     }
 
+    /// Loads slot metadata without parsing the per-file mirror table (`manifest.json`).
+    public static func loadMetadata(from statePath: String) -> SlotState {
+        guard FileManager.default.fileExists(atPath: statePath),
+              let data = try? Data(contentsOf: URL(fileURLWithPath: statePath)),
+              let meta = try? JSONDecoder().decode(MetadataPayload.self, from: data)
+        else {
+            return SlotState()
+        }
+        return SlotState(
+            source: meta.source,
+            head: meta.head,
+            usedAtEpochMs: meta.usedAtEpochMs,
+            dirtyPaths: meta.dirtyPaths,
+            buildFlavor: meta.buildFlavor,
+            packageResolvedHash: meta.packageResolvedHash,
+            flavorCompiledCounts: meta.flavorCompiledCounts,
+            prepared: meta.prepared,
+            files: [:]
+        )
+    }
+
+    /// Loads slot metadata together with the per-file manifest, falling back to legacy `state.json` `files`.
+    public static func loadWithManifest(statePath: String, manifestPath: String) -> SlotState {
+        if FileManager.default.fileExists(atPath: manifestPath) {
+            var state = loadMetadata(from: statePath)
+            if let data = try? Data(contentsOf: URL(fileURLWithPath: manifestPath)),
+               let manifest = try? JSONDecoder().decode([String: MirroredFileState].self, from: data)
+            {
+                state.files = manifest
+            }
+            return state
+        }
+        return load(from: statePath)
+    }
+
     /// Atomically writes `state.json` via a sibling temporary file + `rename(2)`.
     public func save(to path: String) throws(XCLaneError) {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try writeAtomically(self, to: path, encoder: encoder, kind: "slot state")
+    }
+
+    /// Atomically writes slot metadata (`state.json`) excluding the per-file `files` manifest.
+    public func saveMetadata(to statePath: String) throws(XCLaneError) {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try writeAtomically(MetadataPayload(state: self), to: statePath, encoder: encoder, kind: "slot metadata")
+    }
+
+    /// Atomically writes the per-file mirror manifest (`manifest.json`) without key sorting overhead.
+    public static func saveManifest(_ files: [String: MirroredFileState], to manifestPath: String) throws(XCLaneError) {
+        let state = SlotState()
+        try state.writeAtomically(files, to: manifestPath, encoder: JSONEncoder(), kind: "slot manifest")
+    }
+
+    private func writeAtomically<T: Encodable>(
+        _ value: T,
+        to path: String,
+        encoder: JSONEncoder,
+        kind: String
+    ) throws(XCLaneError) {
         let targetURL = URL(fileURLWithPath: path)
         let parentURL = targetURL.deletingLastPathComponent()
         do {
@@ -80,20 +188,18 @@ public struct SlotState: Codable, Sendable, Equatable {
         } catch {
             throw XCLaneError(
                 .stateInvalid,
-                "Failed to create slot state directory \(parentURL.path): \(error.localizedDescription)",
+                "Failed to create \(kind) directory \(parentURL.path): \(error.localizedDescription)",
                 details: ["path": path]
             )
         }
 
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
         let data: Data
         do {
-            data = try encoder.encode(self)
+            data = try encoder.encode(value)
         } catch {
             throw XCLaneError(
                 .stateInvalid,
-                "Failed to encode slot state: \(error.localizedDescription)",
+                "Failed to encode \(kind): \(error.localizedDescription)",
                 details: ["path": path]
             )
         }
@@ -108,7 +214,7 @@ public struct SlotState: Codable, Sendable, Equatable {
                 try? FileManager.default.removeItem(at: tmpURL)
                 throw XCLaneError(
                     .stateInvalid,
-                    "Failed to atomically replace slot state at \(path): \(String(cString: strerror(err)))",
+                    "Failed to atomically replace \(kind) at \(path): \(String(cString: strerror(err)))",
                     details: ["path": path]
                 )
             }
@@ -118,7 +224,7 @@ public struct SlotState: Codable, Sendable, Equatable {
             try? FileManager.default.removeItem(at: tmpURL)
             throw XCLaneError(
                 .stateInvalid,
-                "Failed to write slot state to \(path): \(error.localizedDescription)",
+                "Failed to write \(kind) to \(path): \(error.localizedDescription)",
                 details: ["path": path]
             )
         }

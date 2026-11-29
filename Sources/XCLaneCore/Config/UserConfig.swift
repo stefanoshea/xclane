@@ -83,7 +83,7 @@ public struct UserConfig: Codable, Sendable, Equatable {
         yieldToXcodeGUI: Bool = true,
         guiLeaseTimeoutSeconds: Int = 600,
         externalGuiLocks: [String] = [],
-        enableCompilationCache: Bool = true,
+        enableCompilationCache: Bool = false,
         compilationCacheLimitMB: Int = 10_240,
         sharePackageCache: Bool = true,
         slotIdleDays: Int = 30,
@@ -133,7 +133,7 @@ public struct UserConfig: Codable, Sendable, Equatable {
         self.yieldToXcodeGUI = try c.decodeIfPresent(Bool.self, forKey: .yieldToXcodeGUI) ?? true
         self.guiLeaseTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .guiLeaseTimeoutSeconds) ?? 600
         self.externalGuiLocks = try c.decodeIfPresent([String].self, forKey: .externalGuiLocks) ?? []
-        self.enableCompilationCache = try c.decodeIfPresent(Bool.self, forKey: .enableCompilationCache) ?? true
+        self.enableCompilationCache = try c.decodeIfPresent(Bool.self, forKey: .enableCompilationCache) ?? false
         self.compilationCacheLimitMB = try c.decodeIfPresent(Int.self, forKey: .compilationCacheLimitMB) ?? 10_240
         self.sharePackageCache = try c.decodeIfPresent(Bool.self, forKey: .sharePackageCache) ?? true
         self.slotIdleDays = try c.decodeIfPresent(Int.self, forKey: .slotIdleDays) ?? 30

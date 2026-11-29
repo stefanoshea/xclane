@@ -301,4 +301,156 @@ struct WorktreeMirrorTests {
         #expect(try String(contentsOfFile: "\(repoPath)/Colliding.txt", encoding: .utf8) == "worktree-version\n")
         #expect(try String(contentsOfFile: "\(repoPath)/FreshGenerated.txt", encoding: .utf8) == "fresh\n")
     }
+
+    @Test("resolveRepoAndHead and worktreeStatus return repo-root-relative paths from a subdirectory")
+    func subdirectoryResolveAndWorktreeStatus() throws {
+        let base = try makeTempDir("subdir-status")
+        defer { try? FileManager.default.removeItem(atPath: base) }
+
+        let repoPath = "\(base)/repo"
+        let root = "\(base)/xclane-root"
+        let subdir = "\(repoPath)/Sources/Feature"
+        let fm = FileManager.default
+        try fm.createDirectory(atPath: subdir, withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: "\(repoPath)/Other", withIntermediateDirectories: true)
+
+        let head = try initRepo(at: repoPath)
+        try "public let f = 1\n".write(toFile: "\(subdir)/Feature.swift", atomically: true, encoding: .utf8)
+        try "public let o = 2\n".write(toFile: "\(repoPath)/Other/Untracked.swift", atomically: true, encoding: .utf8)
+        try "ds".write(toFile: "\(repoPath)/.DS_Store", atomically: true, encoding: .utf8)
+
+        let (resolvedRepo, resolvedHead) = try GitClient.resolveRepoAndHead(from: subdir, root: root)
+        let status = try GitClient.worktreeStatus(in: subdir)
+
+        #expect(resolvedHead == head)
+        #expect(URL(fileURLWithPath: resolvedRepo.worktree).resolvingSymlinksInPath().path == URL(fileURLWithPath: repoPath).resolvingSymlinksInPath().path)
+        #expect(status.untracked == ["Other/Untracked.swift", "Sources/Feature/Feature.swift"])
+        #expect(status.dirty.contains("Other/Untracked.swift"))
+        #expect(status.dirty.contains("Sources/Feature/Feature.swift"))
+    }
+
+    @Test("GitIndexReader matches git on clean, modified, deleted, exec-changed, staged, and varied-length paths")
+    func gitIndexReaderMatchesGitOnCleanDirtyStagedDeletedExecAndVariedPathLengths() throws {
+        let base = try makeTempDir("index-reader")
+        defer { try? FileManager.default.removeItem(atPath: base) }
+
+        let repoPath = "\(base)/repo"
+        let wtPath = "\(base)/wt-linked"
+        let fm = FileManager.default
+        try fm.createDirectory(atPath: repoPath, withIntermediateDirectories: true)
+
+        _ = try git(["init", "-b", "main"], in: repoPath)
+        _ = try git(["config", "user.email", "test@xclane.local"], in: repoPath)
+        _ = try git(["config", "user.name", "XCLane Test"], in: repoPath)
+
+        // Create files of lengths 1..16 to hit all 8-byte entry padding remainders
+        for len in 1...16 {
+            let name = String(repeating: "a", count: len)
+            try "content-\(len)\n".write(toFile: "\(repoPath)/\(name)", atomically: true, encoding: .utf8)
+        }
+        try "#!/bin/sh\necho hi\n".write(toFile: "\(repoPath)/script.sh", atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: "\(repoPath)/script.sh")
+        try fm.createSymbolicLink(atPath: "\(repoPath)/link.txt", withDestinationPath: "a")
+
+        _ = try git(["add", "."], in: repoPath)
+        _ = try git(["commit", "-m", "init varied lengths"], in: repoPath)
+        _ = try git(["worktree", "add", "--detach", wtPath, "HEAD"], in: repoPath)
+
+        // Ensure index mtime is strictly newer than working tree files (avoid racy same-second flakes on clean check)
+        usleep(20_000)
+        _ = try git(["update-index", "--refresh"], in: wtPath)
+        // Touch index forward slightly after checkout files if needed: re-verify read matches git OIDs
+        let gitOIDs = try GitClient.listTrackedWithOIDs(in: wtPath)
+        let snap1 = try #require(GitIndexReader.read(worktree: wtPath))
+        #expect(snap1.trackedOIDs == gitOIDs)
+        #expect(snap1.srcStats.count == gitOIDs.count)
+        // Wait briefly and verify clean index after checkout
+        try "dirty-in-same-sec\n".write(toFile: "\(wtPath)/a", atomically: true, encoding: .utf8)
+        try fm.removeItem(atPath: "\(wtPath)/aa")
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: "\(wtPath)/script.sh")
+        try "staged-new\n".write(toFile: "\(wtPath)/staged.txt", atomically: true, encoding: .utf8)
+        _ = try git(["add", "staged.txt"], in: wtPath)
+
+        let snap2 = try #require(GitIndexReader.read(worktree: wtPath))
+        let staged = try GitClient.stagedPaths(in: wtPath)
+        #expect(snap2.unstagedDirty.contains("a"))
+        #expect(snap2.unstagedDirty.contains("aa"))
+        #expect(snap2.unstagedDirty.contains("script.sh"))
+        #expect(staged.contains("staged.txt"))
+        #expect(snap2.trackedOIDs["staged.txt"] != nil)
+        #expect(!snap2.unstagedDirty.contains("aaaa"))
+    }
+
+    @Test("freshCheckoutAtHead skips clean byte comparison while copying dirty, untracked, and staged files")
+    func freshCheckoutFastPathPopulatesFileStatesWithoutCopyingCleanFiles() throws {
+        let base = try makeTempDir("fresh-checkout-fastpath")
+        defer { try? FileManager.default.removeItem(atPath: base) }
+
+        let repoPath = "\(base)/repo"
+        let slotSrc = "\(base)/slots/1/src"
+        let fm = FileManager.default
+        try fm.createDirectory(atPath: repoPath, withIntermediateDirectories: true)
+
+        let head = try initRepo(at: repoPath)
+        let createdFresh = try GitClient.ensureDetachedWorktree(repoWorktree: repoPath, slotSrc: slotSrc, head: head)
+        #expect(createdFresh)
+
+        // Reuse returns false
+        let reused = try GitClient.ensureDetachedWorktree(repoWorktree: repoPath, slotSrc: slotSrc, head: head)
+        #expect(!reused)
+
+        let trackedOIDs = try GitClient.listTrackedWithOIDs(in: repoPath)
+        try "let a = 999 // dirty\n".write(toFile: "\(repoPath)/A.swift", atomically: true, encoding: .utf8)
+        try "let u = 1\n".write(toFile: "\(repoPath)/Untracked.swift", atomically: true, encoding: .utf8)
+        try "let s = 2\n".write(toFile: "\(repoPath)/Staged.swift", atomically: true, encoding: .utf8)
+        _ = try git(["add", "Staged.swift"], in: repoPath)
+
+        let snap = try #require(GitIndexReader.read(worktree: repoPath))
+        let staged = try GitClient.stagedPaths(in: repoPath)
+        let untracked = try GitClient.listUntrackedTopLevel(in: repoPath)
+        let dirty = snap.unstagedDirty.union(staged).union(untracked)
+
+        var files: [String: MirroredFileState] = [:]
+        let result = try WorktreeMirror.syncInto(
+            worktree: repoPath,
+            head: head,
+            slotSrc: slotSrc,
+            files: &files,
+            sameWorktree: false,
+            precomputedDirty: dirty,
+            precomputedUntracked: untracked,
+            precomputedTrackedOIDs: snap.trackedOIDs,
+            precomputedSubmodules: [],
+            precomputedSrcStats: snap.srcStats,
+            freshCheckoutAtHead: true,
+            stagedPaths: staged
+        )
+
+        // Copied: A.swift (dirty), Staged.swift (staged), Untracked.swift (untracked); clean B.swift & .gitignore skipped
+        #expect(result.copied == 3)
+        #expect(result.skippedContentMatch == trackedOIDs.count - 1)
+        #expect(files["B.swift"]?.gitOID == trackedOIDs["B.swift"])
+        #expect(try String(contentsOfFile: "\(slotSrc)/Staged.swift", encoding: .utf8) == "let s = 2\n")
+        #expect(try String(contentsOfFile: "\(slotSrc)/A.swift", encoding: .utf8) == "let a = 999 // dirty\n")
+        #expect(try String(contentsOfFile: "\(slotSrc)/Untracked.swift", encoding: .utf8) == "let u = 1\n")
+        #expect(result.manifestMutated)
+
+        // Warm no-op same-worktree repeat should report manifestMutated == false
+        let noopResult = try WorktreeMirror.syncInto(
+            worktree: repoPath,
+            head: head,
+            slotSrc: slotSrc,
+            files: &files,
+            sameWorktree: true,
+            precomputedDirty: dirty,
+            precomputedUntracked: untracked,
+            precomputedTrackedOIDs: snap.trackedOIDs,
+            precomputedSubmodules: [],
+            precomputedSrcStats: snap.srcStats,
+            freshCheckoutAtHead: false,
+            stagedPaths: staged
+        )
+        #expect(noopResult.copied == 0)
+        #expect(!noopResult.manifestMutated)
+    }
 }

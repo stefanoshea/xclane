@@ -36,6 +36,22 @@ public struct RepoIdentity: Sendable, Equatable {
         URL(fileURLWithPath: cacheDir).appendingPathComponent("dsym-cache").path
     }
 
+    public var sourcePackagesSnapshotDir: String {
+        URL(fileURLWithPath: cacheDir).appendingPathComponent("source-packages-snapshot").path
+    }
+
+    public var sourcePackagesSnapshotMetaPath: String {
+        URL(fileURLWithPath: cacheDir).appendingPathComponent("source-packages-snapshot.json").path
+    }
+
+    public var sourcePackagesSnapshotLockPath: String {
+        URL(fileURLWithPath: cacheDir).appendingPathComponent("source-packages-snapshot.lock").path
+    }
+
+    public var sourcePackagesSnapshotOwnerPath: String {
+        URL(fileURLWithPath: cacheDir).appendingPathComponent("source-packages-snapshot.owner.json").path
+    }
+
     public var slotsDir: String {
         URL(fileURLWithPath: dir).appendingPathComponent("slots").path
     }
@@ -52,6 +68,7 @@ public struct SlotPaths: Sendable, Equatable {
     public let src: String
     public let derivedData: String
     public let state: String
+    public let manifest: String
     public let lock: String
     public let owner: String
 
@@ -62,6 +79,7 @@ public struct SlotPaths: Sendable, Equatable {
         self.src = base.appendingPathComponent("src").path
         self.derivedData = base.appendingPathComponent("DerivedData").path
         self.state = base.appendingPathComponent("state.json").path
+        self.manifest = base.appendingPathComponent("manifest.json").path
         self.lock = base.appendingPathComponent("slot.lock").path
         self.owner = base.appendingPathComponent("owner.json").path
     }

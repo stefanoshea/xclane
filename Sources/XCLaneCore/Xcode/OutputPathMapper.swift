@@ -1,10 +1,32 @@
 import Foundation
 
+private final class ExistsCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [String: Bool] = [:]
+    private let maxEntries = 8192
+
+    func get(_ key: String) -> Bool? {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries[key]
+    }
+
+    func set(_ key: String, value: Bool) {
+        lock.lock()
+        if entries.count >= maxEntries {
+            entries.removeAll(keepingCapacity: true)
+        }
+        entries[key] = value
+        lock.unlock()
+    }
+}
+
 public struct OutputPathMapper: LineMapping, Sendable {
     public let slotSrc: String
     public let worktree: String
     private let prefixes: [String]
     private let fileExists: @Sendable (String) -> Bool
+    private let existsCache = ExistsCache()
 
     public init(
         slotSrc: String,
@@ -119,35 +141,76 @@ public struct OutputPathMapper: LineMapping, Sendable {
         return idx
     }
 
+    private func cachedFileExists(_ path: String) -> Bool {
+        if let cached = existsCache.get(path) {
+            return cached
+        }
+        let exists = fileExists(path)
+        existsCache.set(path, value: exists)
+        return exists
+    }
+
+    private func firstUnescapedWhitespace(in line: String, from start: String.Index, to end: String.Index) -> String.Index? {
+        var idx = start
+        while idx < end {
+            if line[idx].isWhitespace {
+                if idx > start, line[line.index(before: idx)] == "\\" {
+                    idx = line.index(after: idx)
+                    continue
+                }
+                return idx
+            }
+            idx = line.index(after: idx)
+        }
+        return nil
+    }
+
     private func resolveMappedPath(
         relativeSuffix: String,
         afterPrefix: String.Index,
         in line: String
     ) -> String.Index? {
-        // First try splitting at whitespace if present, trying longest-to-shortest space-delimited prefixes
-        // so both "My File.swift", "My\\ File.swift", and "/path/File.swift in target Foo" resolve cleanly.
-        let fullCandidate = worktree + Self.unescapeShellSpaces(relativeSuffix)
-        if fileExists(fullCandidate) {
-            return line.index(afterPrefix, offsetBy: relativeSuffix.count)
+        let end = line.index(afterPrefix, offsetBy: relativeSuffix.count)
+
+        guard let firstSpace = firstUnescapedWhitespace(in: line, from: afterPrefix, to: end) else {
+            let fullCandidate = worktree + Self.unescapeShellSpaces(relativeSuffix)
+            return cachedFileExists(fullCandidate) ? end : nil
         }
 
-        if relativeSuffix.contains(where: { $0.isWhitespace }) {
-            var currentEnd = line.index(afterPrefix, offsetBy: relativeSuffix.count)
-            while currentEnd > afterPrefix {
-                let slice = line[afterPrefix..<currentEnd]
-                guard let lastSpace = slice.lastIndex(where: { $0.isWhitespace }) else {
-                    break
-                }
-                if lastSpace > afterPrefix, line[line.index(before: lastSpace)] == "\\" {
-                    currentEnd = line.index(before: lastSpace)
-                    continue
-                }
-                let candidateRel = String(line[afterPrefix..<lastSpace])
-                if fileExists(worktree + Self.unescapeShellSpaces(candidateRel)) {
-                    return lastSpace
-                }
-                currentEnd = lastSpace
+        // Fast-path command lines (`<path> -flag ...` or long compiler invocations): check up to the first unescaped space first
+        let nextAfterSpace = line.index(after: firstSpace)
+        let followedByFlag = nextAfterSpace < end && line[nextAfterSpace] == "-"
+        if firstSpace == afterPrefix || followedByFlag || relativeSuffix.count > 256 {
+            let headCandidate = String(line[afterPrefix..<firstSpace])
+            if cachedFileExists(worktree + Self.unescapeShellSpaces(headCandidate)) {
+                return firstSpace
             }
+            if relativeSuffix.count > 256 {
+                return nil
+            }
+        }
+
+        // Shorter/ambiguous paths (e.g. "My File.swift", "My\ File.swift", "/path/File.swift in target Foo")
+        let fullCandidate = worktree + Self.unescapeShellSpaces(relativeSuffix)
+        if cachedFileExists(fullCandidate) {
+            return end
+        }
+
+        var currentEnd = end
+        while currentEnd > afterPrefix {
+            let slice = line[afterPrefix..<currentEnd]
+            guard let lastSpace = slice.lastIndex(where: { $0.isWhitespace }) else {
+                break
+            }
+            if lastSpace > afterPrefix, line[line.index(before: lastSpace)] == "\\" {
+                currentEnd = line.index(before: lastSpace)
+                continue
+            }
+            let candidateRel = String(line[afterPrefix..<lastSpace])
+            if cachedFileExists(worktree + Self.unescapeShellSpaces(candidateRel)) {
+                return lastSpace
+            }
+            currentEnd = lastSpace
         }
 
         return nil

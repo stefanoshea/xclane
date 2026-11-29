@@ -51,6 +51,7 @@ struct ConfigAndLayoutTests {
         let missingPath = dir.appendingPathComponent("missing.json").path
         let defaults = try UserConfig.load(from: missingPath)
         #expect(defaults == UserConfig())
+        #expect(defaults.enableCompilationCache == false)
         #expect(defaults.compilationCacheLimitMB == 10_240)
         #expect(defaults.slotIdleDays == 30)
 

@@ -77,6 +77,7 @@ def eval_cli_surface(xclane_bin: str, sandbox: Path) -> tuple[bool, str]:
         ["xcodebuild", "-h"],
         ["run", "--help"],
         ["sim", "--help"],
+        ["doctor", "--help"],
         ["slots", "--help"],
         ["slots", "warm", "--help"],
         ["gui-lock", "--help"],
@@ -86,10 +87,18 @@ def eval_cli_surface(xclane_bin: str, sandbox: Path) -> tuple[bool, str]:
         res = run([xclane_bin] + args, env=env)
         if res.returncode != 0 or not res.stdout.strip():
             return False, f"Command {args} failed (exit={res.returncode}): {res.stderr}"
+        if args == ["--version"] and "0.5.0" not in res.stdout:
+            return False, f"Expected version 0.5.0, got: {res.stdout}"
         if args == ["plugin", "--help"] and "uninstall" not in res.stdout:
             return False, f"plugin --help missing uninstall subcommand: {res.stdout}"
-        if args == ["xcodebuild", "--help"] and "--shards" not in res.stdout:
-            return False, f"xcodebuild --help missing --shards option: {res.stdout}"
+        if args == ["xcodebuild", "--help"]:
+            for flag in ("--shards", "--fast-agent", "--affected", "--index-store", "--no-shared-sdk-caches"):
+                if flag not in res.stdout:
+                    return False, f"xcodebuild --help missing {flag} option: {res.stdout}"
+        if args == ["sim", "--help"] and "slim" not in res.stdout:
+            return False, f"sim --help missing slim subcommand: {res.stdout}"
+        if args == ["doctor", "--help"] and "--profile" not in res.stdout:
+            return False, f"doctor --help missing --profile option: {res.stdout}"
         if args == ["slots", "warm", "--help"] and "--if-idle" not in res.stdout:
             return False, f"slots warm --help missing --if-idle option: {res.stdout}"
 
@@ -100,7 +109,7 @@ def eval_cli_surface(xclane_bin: str, sandbox: Path) -> tuple[bool, str]:
     if not parsed.get("ok"):
         return False, f"commands --json ok != true: {parsed}"
 
-    for sub in (["status", "--json"], ["doctor", "--json"]):
+    for sub in (["status", "--json"], ["doctor", "--json"], ["doctor", "--profile", "--json"]):
         res = run([xclane_bin] + sub, cwd=str(sandbox), env=env)
         if res.returncode != 0:
             return False, f"{sub} failed: {res.stderr}"

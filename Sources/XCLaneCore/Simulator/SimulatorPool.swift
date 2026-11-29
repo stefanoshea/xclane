@@ -511,29 +511,78 @@ public struct SimulatorPool: Sendable {
         let isShutdown = baseline.state.localizedCaseInsensitiveCompare("Shutdown") == .orderedSame
         let deviceTypeID = (baseline.deviceTypeIdentifier?.isEmpty == false) ? baseline.deviceTypeIdentifier : nil
 
+        let newUDID: String
         if isShutdown {
             do {
-                return try simctl.clone(udid: baseline.udid, newName: name)
+                newUDID = try simctl.clone(udid: baseline.udid, newName: name)
             } catch {
                 if let deviceTypeID {
-                    return try simctl.create(
+                    newUDID = try simctl.create(
                         name: name,
                         deviceTypeIdentifier: deviceTypeID,
                         runtimeIdentifier: baseline.runtimeIdentifier
                     )
+                } else {
+                    throw error
                 }
-                throw error
             }
-        }
-
-        if let deviceTypeID {
-            return try simctl.create(
+        } else if let deviceTypeID {
+            newUDID = try simctl.create(
                 name: name,
                 deviceTypeIdentifier: deviceTypeID,
                 runtimeIdentifier: baseline.runtimeIdentifier
             )
+        } else {
+            newUDID = try simctl.clone(udid: baseline.udid, newName: name)
         }
-        return try simctl.clone(udid: baseline.udid, newName: name)
+
+        if config.slimClones {
+            _ = try? SimulatorSlimmer.slim(udid: newUDID, name: name, simctl: simctl)
+        }
+        return newUDID
+    }
+
+    public func slimManagedSimulators(
+        udid targetUDID: String? = nil,
+        label: String = "xclane-slim"
+    ) throws(XCLaneError) -> [SimulatorSlimResult] {
+        let entries: [RegistryEntry] = try withRegistryLock { () throws(XCLaneError) -> [RegistryEntry] in
+            let registry = loadRegistry()
+            if let targetUDID {
+                guard let match = registry.simulators.first(where: { $0.udid == targetUDID }) else {
+                    throw XCLaneError(
+                        .simulatorUnavailable,
+                        "Simulator \(targetUDID) is not an xclane-managed clone; refusing to modify unmanaged simulators.",
+                        hint: "Run `xclane sim list` to inspect managed clones."
+                    )
+                }
+                return [match]
+            }
+            return registry.simulators.sorted { $0.name < $1.name }
+        }
+
+        var results: [SimulatorSlimResult] = []
+        for entry in entries {
+            guard let held = KernelLock.tryAcquire(
+                lockPath: lockPath(for: entry.udid),
+                ownerPath: ownerPath(for: entry.udid),
+                label: label
+            ) else {
+                if targetUDID != nil {
+                    throw XCLaneError(
+                        .simulatorUnavailable,
+                        "Managed simulator \(entry.name) (\(entry.udid)) is currently busy",
+                        retryable: true
+                    )
+                }
+                continue
+            }
+            defer { held.release() }
+
+            let res = try SimulatorSlimmer.slim(udid: entry.udid, name: entry.name, simctl: simctl)
+            results.append(res)
+        }
+        return results
     }
 
     func resolveBaselineDevice(

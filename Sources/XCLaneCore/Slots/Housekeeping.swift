@@ -19,6 +19,8 @@ public struct HousekeepingReport: Codable, Sendable, Equatable {
     public let prunedCacheItems: Int
     public let compilationCacheBytesBefore: Int64
     public let compilationCacheBytesAfter: Int64
+    public let prunedXCBuildDataCount: Int
+    public let reclaimedXCBuildDataBytes: Int64
 
     public init(
         removedOrphanRepos: [String] = [],
@@ -27,7 +29,9 @@ public struct HousekeepingReport: Codable, Sendable, Equatable {
         prunedSimulators: [String] = [],
         prunedCacheItems: Int = 0,
         compilationCacheBytesBefore: Int64 = 0,
-        compilationCacheBytesAfter: Int64 = 0
+        compilationCacheBytesAfter: Int64 = 0,
+        prunedXCBuildDataCount: Int = 0,
+        reclaimedXCBuildDataBytes: Int64 = 0
     ) {
         self.removedOrphanRepos = removedOrphanRepos
         self.expiredSlots = expiredSlots
@@ -36,6 +40,8 @@ public struct HousekeepingReport: Codable, Sendable, Equatable {
         self.prunedCacheItems = prunedCacheItems
         self.compilationCacheBytesBefore = compilationCacheBytesBefore
         self.compilationCacheBytesAfter = compilationCacheBytesAfter
+        self.prunedXCBuildDataCount = prunedXCBuildDataCount
+        self.reclaimedXCBuildDataBytes = reclaimedXCBuildDataBytes
     }
 }
 
@@ -48,6 +54,7 @@ public enum Housekeeping {
         "permits",
         "gui-leases",
         "simulators",
+        "shared-sdk",
         ".swept",
         ".last-env.json",
     ]
@@ -90,6 +97,8 @@ public enum Housekeeping {
         var prunedCacheItems = 0
         var totalCacheBefore: Int64 = 0
         var totalCacheAfter: Int64 = 0
+        var prunedXCBuildDataCount = 0
+        var reclaimedXCBuildDataBytes: Int64 = 0
 
         let entries = (try? fm.contentsOfDirectory(atPath: root)) ?? []
         for entry in entries.sorted() {
@@ -150,10 +159,23 @@ public enum Housekeeping {
                 prunedCacheItems += casMetrics.pruned
                 totalCacheBefore += casMetrics.beforeBytes
                 totalCacheAfter += casMetrics.afterBytes
+                for n in existingSlotNumbers(in: repoIdentity) {
+                    let xcbd = pruneStaleXCBuildData(in: repoIdentity.slotPaths(n).derivedData)
+                    prunedXCBuildDataCount += xcbd.prunedCount
+                    reclaimedXCBuildDataBytes += xcbd.reclaimedBytes
+                }
             } else {
                 let currentCasBytes = directoryPhysicalSizeBytes(at: repoIdentity.compilationCacheDir) ?? 0
                 totalCacheBefore += currentCasBytes
                 totalCacheAfter += currentCasBytes
+                for n in existingSlotNumbers(in: repoIdentity) {
+                    let paths = repoIdentity.slotPaths(n)
+                    if !KernelLock.isHeld(lockPath: paths.lock) {
+                        let xcbd = pruneStaleXCBuildData(in: paths.derivedData)
+                        prunedXCBuildDataCount += xcbd.prunedCount
+                        reclaimedXCBuildDataBytes += xcbd.reclaimedBytes
+                    }
+                }
             }
 
             // Rotate logs (keep newest 20)
@@ -176,8 +198,71 @@ public enum Housekeeping {
             prunedSimulators: prunedSims,
             prunedCacheItems: prunedCacheItems,
             compilationCacheBytesBefore: totalCacheBefore,
-            compilationCacheBytesAfter: totalCacheAfter
+            compilationCacheBytesAfter: totalCacheAfter,
+            prunedXCBuildDataCount: prunedXCBuildDataCount,
+            reclaimedXCBuildDataBytes: reclaimedXCBuildDataBytes
         )
+    }
+
+    static func activeXCBuildDataDirName(in xcbdURL: URL, fm: FileManager) -> String? {
+        guard let entries = try? fm.contentsOfDirectory(
+            at: xcbdURL,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return nil
+        }
+        let dirs = entries.filter { $0.pathExtension == "xcbuilddata" }
+        guard !dirs.isEmpty else { return nil }
+        let dirNames = Set(dirs.map(\.lastPathComponent))
+
+        let priorURL = xcbdURL.appendingPathComponent("prior-build-descriptions.txt")
+        if let raw = try? String(contentsOf: priorURL, encoding: .utf8) {
+            for candidateHash in raw.split(whereSeparator: \.isNewline).reversed() {
+                let candidateName = "\(candidateHash.trimmingCharacters(in: .whitespacesAndNewlines)).xcbuilddata"
+                if dirNames.contains(candidateName) {
+                    return candidateName
+                }
+            }
+        }
+
+        return dirs.sorted { lhs, rhs in
+            let lm = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let rm = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return lm > rm
+        }.first?.lastPathComponent
+    }
+
+    @discardableResult
+    public static func pruneStaleXCBuildData(
+        in derivedDataPath: String
+    ) -> (prunedCount: Int, reclaimedBytes: Int64) {
+        let fm = FileManager.default
+        let xcbdURL = URL(fileURLWithPath: derivedDataPath)
+            .appendingPathComponent("Build")
+            .appendingPathComponent("Intermediates.noindex")
+            .appendingPathComponent("XCBuildData")
+        guard fm.fileExists(atPath: xcbdURL.path),
+              let activeName = activeXCBuildDataDirName(in: xcbdURL, fm: fm),
+              let entries = try? fm.contentsOfDirectory(
+                  at: xcbdURL,
+                  includingPropertiesForKeys: nil,
+                  options: [.skipsHiddenFiles]
+              )
+        else {
+            return (0, 0)
+        }
+
+        var pruned = 0
+        var reclaimed: Int64 = 0
+        for item in entries where item.pathExtension == "xcbuilddata" && item.lastPathComponent != activeName {
+            let size = directoryPhysicalSizeBytes(at: item.path) ?? 0
+            if (try? fm.removeItem(at: item)) != nil {
+                pruned += 1
+                reclaimed += size
+            }
+        }
+        return (pruned, reclaimed)
     }
 
     @discardableResult

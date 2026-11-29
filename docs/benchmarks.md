@@ -133,3 +133,49 @@ Compares Agent 2 starting a fresh cross-worktree build (`wt-2`, 1 edited Swift f
 | Agent 2 hitting un-warmed cold Slot 3 (`wt-2`) | **13.08s** | — / `66` | Cold `DerivedData` full build |
 | `xclane slots warm --slot 2` (utility QoS replay) | **14.79s** | — | Replays `lastBuildArgs` with `taskpolicy -c utility -d throttle` |
 | Agent 2 hitting pre-warmed Slot 2 (`wt-2`) | **3.99s** | `2` / `2` | **3.28x faster** vs cold Slot 3 (recompiles only changed package leaf + app) |
+
+---
+
+## 5. `v0.5.0`: Zero-Config Optimization Engine, `--fast-agent`, `--affected`, Weighted Sharding & `sim slim`
+
+### Real-World App (`mastodon/mastodon-ios`, `1,351` Compiled Swift Files, Out-of-the-Box Defaults)
+
+Measured with the `xclane 0.5.0` release binary using plain `generic/platform=iOS Simulator` build arguments (no manually tuned Xcode build settings):
+
+| Mode | Cold Slot 1 | Cold Slot 2 | Warm 0-Edit | Warm 1-File Edit (`ShareActivityProvider.swift`) | Per-Slot `DerivedData` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `v0.4.0`-equivalent baseline (`--index-store --no-shared-sdk-caches ONLY_ACTIVE_ARCH=NO`) | **211.37s** | **232.96s** | **18.51s** | **21.53s** | `3,504.1 MB` / `3,501.0 MB` |
+| **`v0.5.0` zero-config default** (`disableIndexStore`, `shared-sdk`, `arm64`) | **113.21s** (**1.87x**) | **69.78s** (**3.34x**) | **15.55s** (**1.19x**) | **13.95s** (**1.54x**) | `1,415.0 MB` / `1,409.7 MB` (**-59.7%**) |
+| **`v0.5.0 --fast-agent`** (skips dSYMs, debug dylib, stdlib copy, validation) | **87.91s** (**2.40x**) | **67.72s** (**3.44x**) | **15.64s** (**1.18x**) | **14.11s** (**1.53x**) | `1,281.1 MB` / `1,277.0 MB` (**-63.4%**) |
+
+Shared `<root>/shared-sdk` allocation sits once at **`~632–634 MB`** across all slots and repositories rather than duplicating across every slot's `DerivedData`.
+
+### Diff-Aware Selective Testing (`--affected`) on Multi-Target `BenchMulti`
+
+Measured on a 5-target `.xcodeproj` (`CoreKit`, `FeatureUI`, `BenchMultiApp`, `CoreKitTests`, `FeatureUITests`):
+
+| Scenario | Wall Time | Scoped Targets | Passed | Speedup vs Full Warm |
+| --- | ---: | --- | ---: | ---: |
+| Full scheme test run (warm clone) | **12.83s** | All targets (`CoreKitTests`, `FeatureUITests`) | `2` | 1.00x |
+| `--affected` after editing `FeatureUI/FeatureUI.swift` | **6.08s** | `["FeatureUITests"]` (`CoreKitTests` skipped) | `1` | **2.11x faster** |
+| `--affected` after editing `README.md` only | **0.07s** | `[]` (`commandSeconds = 0.0s`) | `0` | **183.3x faster** |
+
+### History-Weighted Test Sharding (`--shards 2`, Skewed 11-Test / 5-Suite Fixture)
+
+Workload contains two slow XCTest suites (`SlowSuiteA`, `SlowSuiteB`: 2 × 2.5s each) alongside three fast suites (`FastSuiteA` with 5 tests; `FastSuiteB` and `FastSuiteC` with 1 test each):
+
+| Run | Mode | Wall Time | `commandSeconds` | Shard Worker Durations | Test Counts / Shard |
+| --- | --- | ---: | ---: | --- | --- |
+| Run 1 (cold `test-timings.json`) | Equal-count LPT fallback | **111.17s**\* | `101.75s` | `[8.39s, 28.92s]` (both slow suites landed on Shard 2) | `[6, 5]` |
+| Run 2 (warm `test-timings.json` EMA) | Duration-weighted LPT | **16.99s** | `15.48s` | **`[10.07s, 10.04s]`** (`0.03s` spread; **2.87x** max-shard win) | `[7, 4]` |
+
+_\* Run 1 includes initial cold `build-for-testing` and cloning/booting 2 fresh simulator clones alongside the `[8.39s, 28.92s]` shard execution; Run 2 compares steady-state warm shard execution (`[10.07s, 10.04s]`)._
+
+### Managed Simulator Slimming (`xclane sim slim`, `com.apple.gamed` Protected)
+
+Measured against freshly cloned, shutdown `iPhone 18 Pro` clones using `test-without-building` on pre-built `BenchApp`:
+
+| Clone Type | Disabled Daemons | First-Boot `test-without-building` `commandSeconds` | Warm Run 2 `commandSeconds` |
+| --- | ---: | ---: | ---: |
+| Stock `xclane-*` clone | `0` | **34.88s** | `3.87s` |
+| Slimmed clone (`xclane sim slim`) | `65` (`com.apple.gamed` kept) | **22.30s** (**1.56x faster**, `-36.1%`) | **`3.67s`** (0 regression) |

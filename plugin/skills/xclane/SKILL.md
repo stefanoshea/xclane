@@ -22,35 +22,39 @@ Use `xclane` for headless builds, test runs, and parallel worktree verification 
 
 ### MCP Tools (Preferred)
 
-- `xclane_build`: Build a scheme/target in a warm slot (`cwd`, `scheme`, `project`, `workspace`, `configuration`, `destination`, `extraArgs`, `productsDir`, `slot`, `noYield`, `noCache`, `background`).
-- `xclane_test`: Run tests in a warm slot with an automatically leased simulator clone or locked explicit `id=<UDID>` (`cwd`, `scheme`, `project`, `workspace`, `configuration`, `destination`, `testPlan`, `onlyTesting`, `skipTesting`, `shards`, `simSlot`, `simDevice`, `simOS`, `extraArgs`, `slot`, `noYield`, `background`).
+- `xclane_build`: Build a scheme/target in a warm slot (`cwd`, `scheme`, `project`, `workspace`, `configuration`, `destination`, `extraArgs`, `productsDir`, `slot`, `noYield`, `cache`, `noCache`, `indexStore`, `noSharedSDKCaches`, `fastAgent`, `background`).
+- `xclane_test`: Run tests in a warm slot with an automatically leased simulator clone or locked explicit `id=<UDID>` (`cwd`, `scheme`, `project`, `workspace`, `configuration`, `destination`, `testPlan`, `onlyTesting`, `skipTesting`, `shards`, `affected`, `affectedBase`, `simSlot`, `simDevice`, `simOS`, `extraArgs`, `slot`, `noYield`, `fastAgent`, `indexStore`, `noSharedSDKCaches`, `background`).
 - `xclane_run`: Run an arbitrary command inside a synced slot with sanitized environment variables (`command`, `cwd`, `slot`, `noYield`, `background`).
 - `xclane_job`: Inspect, wait on (`timeoutSeconds`), list, or cancel background jobs launched with `background: true` (`action`: `status` | `wait` | `list` | `cancel`, `jobId`, `timeoutSeconds`).
 - `xclane_status`: Inspect active build slots, permits, simulator leases, and GUI lock state (`cwd`, `sizes`).
-- `xclane_slots`: List, remove, prune, or pre-warm warm build slots (`action`: `list` | `remove` | `prune` | `warm`, `cwd`, `slot`, `count`, `all`, `force`, `ifIdle`, `lowPriority`, `confirm`, `sizes`, `background`).
-- `xclane_sim`: Inspect or prune managed simulator clones (`action`: `list` | `prune`, `idleDays`).
-- `xclane_doctor`: Diagnose toolchain, git repo, environment, and slot health (`cwd`, `checkEnv`).
+- `xclane_slots`: List, remove, prune, or pre-warm warm build slots (`action`: `list` | `remove` | `prune` | `warm`, `cwd`, `slot`, `count`, `all`, `force`, `ifIdle`, `lowPriority`, `confirm`, `sizes`, `fastAgent`, `indexStore`, `background`).
+- `xclane_sim`: Inspect, prune, or slim managed simulator clones (`action`: `list` | `prune` | `slim`, `idleDays`, `udid`).
+- `xclane_doctor`: Diagnose toolchain, git repo, environment, slot health, and build.db timings (`cwd`, `checkEnv`, `profile`).
 
 ### CLI Equivalents
 
 ```sh
 xclane xcodebuild -scheme App -destination 'generic/platform=iOS Simulator' build
+xclane xcodebuild --fast-agent -scheme App -destination 'generic/platform=iOS Simulator' build
 xclane xcodebuild -scheme App -destination 'platform=iOS Simulator,name=iPhone 18 Pro' test
+xclane xcodebuild --affected -scheme App -destination 'platform=iOS Simulator,name=iPhone 18 Pro' test
 xclane xcodebuild --shards 3 -scheme App -destination 'platform=iOS Simulator,name=iPhone 18 Pro' test
 xclane slots warm --if-idle --background
+xclane sim slim --all
 xclane run -- swift test
 xclane status --json
-xclane doctor --json
+xclane doctor --profile --json
 ```
 
 ## GUI Yielding, Simulator Slots & Troubleshooting
 
 - **GUI yielding**: By default, `xclane` checks `gui-lock` leases, configured external lockfiles, and active compiler/`XCBBuildService`/`SWBBuildService` processes owned by `Xcode.app` or Xcode 27's headless `Xcode Service.app`, yielding while Xcode is building. Pass `--no-yield` (or `noYield: true` in MCP) only when explicitly overriding GUI yield.
+- **Zero-config build optimizations (on by default)**: For `build`/`test`/`build-for-testing` actions (automatically skipped on `archive`, `install`, `exportArchive`, `clean`, and `analyze`), `xclane` disables the compiler index store (`COMPILER_INDEX_STORE_ENABLE=NO`), shares Apple SDK `MODULE_CACHE_DIR` / `SDK_STAT_CACHE_DIR` / `SDK_EXPLICIT_MODULES_OUTPUT_PATH` across all slots and repos, and narrows `generic/platform=*Simulator` builds on Apple Silicon to `ONLY_ACTIVE_ARCH=YES ARCHS=arm64`. Override with `--index-store`, `--no-shared-sdk-caches`, or explicit `ARCHS=`/`ONLY_ACTIVE_ARCH=NO`.
+- **`--fast-agent` preset (`fastAgent: true`)**: Skips debug symbol generation, debug dylib wrapping, Swift stdlib tool copy, and product validation for rapid agent edit-build-test loops while keeping XCTest and Swift Testing `file:line` diagnostics intact.
+- **Diff-aware `--affected` testing & history-weighted sharding**: `--affected` (or `--affected-base <ref>`) queries `XCBuildData/PIFCache` reverse dependencies from changed git paths to test only impacted test targets (skipping test execution when 0 test targets are impacted, falling back to full suite on manifest/config/unmatched edits). Multi-shard runs (`--shards N`) automatically balance suites by EMA duration history stored in `test-timings.json`.
 - **Background slot pre-warming (`xclane slots warm`)**: After building in Slot 1, pre-warm Slot 2 at low utility QoS (`--if-idle --background`) so a second parallel agent or worktree lands on an already-warm slot immediately. Without explicit args after `--`, `xclane slots warm` replays the repository's last successful build arguments.
-- **Parallel test sharding (`--shards N`)**: Builds once with `build-for-testing`, enumerates tests cleanly (XCTest + Swift Testing), and fans `test-without-building` across up to `N` isolated `xclane-*` simulator clones in parallel.
 - **Long cold builds (`background: true`)**: If a cold build might exceed your MCP client's tool call timeout, pass `background: true` to `xclane_build` / `xclane_test` / `xclane_run` and poll or wait with `xclane_job`.
-- **Simulator slots**: `xclane` lazily clones baseline simulators (`xclane-<Device>-<n>`) and leases them exclusively via `flock(2)` so parallel test runs do not race on a single booted simulator.
-- **Dual-arch note (`generic/platform=iOS Simulator`):** On Apple Silicon Macs, `generic/platform=iOS Simulator` builds both `arm64` and `x86_64`. For faster build-only checks, use a concrete simulator destination (`platform=iOS Simulator,name=...`) or pass `ARCHS=arm64 ONLY_ACTIVE_ARCH=YES` when appropriate.
+- **Simulator slots & slimming**: `xclane` lazily clones baseline simulators (`xclane-<Device>-<n>`) and leases them exclusively via `flock(2)` so parallel test runs do not race on a single booted simulator. Run `xclane sim slim --all` (or configure `simPool.slimClones: true`) to disable background daemons inside managed clones for faster first-boot simulator startup.
 - **Disabling caching:** `--no-cache` (or `noCache: true` in MCP) forces `COMPILATION_CACHE_ENABLE_CACHING=NO`.
-- **Diagnostics:** Run `xclane status --json` to see held permits/slots/simulators and `xclane doctor --env` to verify sanitized environment and toolchain paths.
+- **Diagnostics:** Run `xclane status --json` to see held permits/slots/simulators, `xclane doctor --env` to verify sanitized environment and toolchain paths, and `xclane doctor --profile` to inspect `build.db` slowest tasks and reclaimable `.xcbuilddata` directories.
 - **Hook bypass**: Set `XCLANE_HOOK=0` in the environment only if you need to temporarily disable the `PreToolUse`/`PostToolUse` hook.

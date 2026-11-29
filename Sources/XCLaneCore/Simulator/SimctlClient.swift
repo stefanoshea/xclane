@@ -53,8 +53,17 @@ public protocol SimctlRunning: Sendable {
     func clone(udid: String, newName: String) throws(XCLaneError) -> String
     func create(name: String, deviceTypeIdentifier: String, runtimeIdentifier: String) throws(XCLaneError) -> String
     func boot(udid: String) throws(XCLaneError)
+    func bootStatus(udid: String) throws(XCLaneError)
+    func listServices(udid: String) throws(XCLaneError) -> [String]
+    func disableService(udid: String, service: String) throws(XCLaneError)
     func shutdown(udid: String) throws(XCLaneError)
     func delete(udid: String) throws(XCLaneError)
+}
+
+public extension SimctlRunning {
+    func bootStatus(udid: String) throws(XCLaneError) {}
+    func listServices(udid: String) throws(XCLaneError) -> [String] { [] }
+    func disableService(udid: String, service: String) throws(XCLaneError) {}
 }
 
 public struct LiveSimctlClient: SimctlRunning, Sendable {
@@ -186,6 +195,30 @@ public struct LiveSimctlClient: SimctlRunning, Sendable {
             "simctl boot \(udid) failed: \(output.stderr.trimmingCharacters(in: .whitespacesAndNewlines))",
             details: ["udid": udid]
         )
+    }
+
+    public func bootStatus(udid: String) throws(XCLaneError) {
+        _ = try runSimctl(["bootstatus", udid, "-b"])
+    }
+
+    public func listServices(udid: String) throws(XCLaneError) -> [String] {
+        let output = try runSimctl(["spawn", udid, "launchctl", "list"])
+        var labels: [String] = []
+        let lines = output.stdout.split(whereSeparator: \.isNewline)
+        for line in lines.dropFirst() {
+            let cols = line.split(separator: "\t", omittingEmptySubsequences: false)
+            if cols.count >= 3 {
+                let label = cols[2].trimmingCharacters(in: .whitespaces)
+                if !label.isEmpty {
+                    labels.append(label)
+                }
+            }
+        }
+        return labels
+    }
+
+    public func disableService(udid: String, service: String) throws(XCLaneError) {
+        _ = try runSimctl(["spawn", udid, "launchctl", "disable", "system/\(service)"])
     }
 
     public func shutdown(udid: String) throws(XCLaneError) {

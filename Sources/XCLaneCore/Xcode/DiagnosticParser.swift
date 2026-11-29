@@ -111,6 +111,7 @@ public struct BuildSummary: Codable, Sendable, Equatable {
     public let timings: BuildTimings?
     public let tests: TestSummary?
     public let shards: [TestShardSummary]?
+    public let affectedTargets: [String]?
     public let products: [String]
     public let logPath: String?
 
@@ -132,6 +133,7 @@ public struct BuildSummary: Codable, Sendable, Equatable {
         timings: BuildTimings? = nil,
         tests: TestSummary? = nil,
         shards: [TestShardSummary]? = nil,
+        affectedTargets: [String]? = nil,
         products: [String] = [],
         logPath: String? = nil
     ) {
@@ -152,6 +154,7 @@ public struct BuildSummary: Codable, Sendable, Equatable {
         self.timings = timings
         self.tests = tests
         self.shards = shards
+        self.affectedTargets = affectedTargets
         self.products = products
         self.logPath = logPath
     }
@@ -163,19 +166,22 @@ public struct ParsedDiagnostics: Sendable, Equatable {
     public let cacheWarnings: [String]
     public let compiledSwiftFiles: Int
     public let tests: TestSummary?
+    public let suiteDurations: [String: Double]
 
     public init(
         errors: [BuildDiagnostic],
         warnings: [BuildDiagnostic],
         cacheWarnings: [String] = [],
         compiledSwiftFiles: Int,
-        tests: TestSummary?
+        tests: TestSummary?,
+        suiteDurations: [String: Double] = [:]
     ) {
         self.errors = errors
         self.warnings = warnings
         self.cacheWarnings = cacheWarnings
         self.compiledSwiftFiles = compiledSwiftFiles
         self.tests = tests
+        self.suiteDurations = suiteDurations
     }
 }
 
@@ -195,6 +201,7 @@ public enum DiagnosticParser {
         private var xcTestFailureDetails: [String: (file: String?, line: Int?, message: String)] = [:]
         private var swiftTestingIssues: [String: [(file: String?, line: Int?, message: String)]] = [:]
         private var pendingUndefinedSymbols: String? = nil
+        private var suiteDurations: [String: Double] = [:]
 
         public init() {}
 
@@ -241,7 +248,8 @@ public enum DiagnosticParser {
                 warnings: warnings,
                 cacheWarnings: cacheWarnings,
                 compiledSwiftFiles: seenCompiledSwiftFiles.count,
-                tests: tests
+                tests: tests,
+                suiteDurations: suiteDurations
             )
         }
 
@@ -263,6 +271,7 @@ public enum DiagnosticParser {
                 || line.contains("SwiftCompile ")
                 || line.contains("CompileSwift ")
                 || line.contains("Test ")
+                || line.contains("Suite ")
                 || line.contains("recorded an issue at ")
                 || line.contains("xcodebuild: error:")
                 || line.contains("ld: error:")
@@ -300,7 +309,13 @@ public enum DiagnosticParser {
                 return
             }
 
-            // 3. Swift Testing: passed / failed / skipped
+            // 3a. Swift Testing suite timing: ✔ Suite Name passed after 2.006 seconds
+            if let suiteTiming = parseSwiftTestingSuiteDuration(trimmed) {
+                suiteDurations[suiteTiming.suiteName] = suiteTiming.durationSeconds
+                return
+            }
+
+            // 3b. Swift Testing: passed / failed / skipped
             if let stResult = parseSwiftTestingResult(trimmed) {
                 switch stResult.outcome {
                 case .passed:
@@ -336,6 +351,11 @@ public enum DiagnosticParser {
 
             // 4. XCTest: Test Case '...' passed/failed/skipped
             if let xcResult = parseXCTestResult(trimmed) {
+                if let dur = xcResult.durationSeconds,
+                   let suiteKey = xcTestSuiteKey(from: xcResult.testName)
+                {
+                    suiteDurations[suiteKey, default: 0] += dur
+                }
                 switch xcResult.outcome {
                 case .passed:
                     passed += 1
@@ -528,23 +548,68 @@ public enum DiagnosticParser {
         return (testName, detail)
     }
 
-    private static func parseXCTestResult(_ line: String) -> (testName: String, outcome: TestOutcome)? {
+    private static func parseXCTestResult(_ line: String) -> (testName: String, outcome: TestOutcome, durationSeconds: Double?)? {
         guard line.hasPrefix("Test Case '") else { return nil }
         let afterPrefix = line.dropFirst("Test Case '".count)
         guard let endQuote = afterPrefix.firstIndex(of: "'") else { return nil }
         let testName = String(afterPrefix[..<endQuote])
         let rest = String(afterPrefix[afterPrefix.index(after: endQuote)...]).trimmingCharacters(in: .whitespaces)
+        let duration = extractSeconds(from: rest)
 
         if rest.hasPrefix("passed") {
-            return (testName, .passed)
+            return (testName, .passed, duration)
         }
         if rest.hasPrefix("failed") {
-            return (testName, .failed)
+            return (testName, .failed, duration)
         }
         if rest.hasPrefix("skipped") {
-            return (testName, .skipped)
+            return (testName, .skipped, duration)
         }
         return nil
+    }
+
+    private static func parseSwiftTestingSuiteDuration(_ line: String) -> (suiteName: String, durationSeconds: Double)? {
+        let rest: Substring
+        if line.hasPrefix("✔ Suite ") {
+            rest = line.dropFirst("✔ Suite ".count)
+        } else if line.hasPrefix("✘ Suite ") {
+            rest = line.dropFirst("✘ Suite ".count)
+        } else {
+            return nil
+        }
+        let suiteName: String
+        let trailing: String
+        if rest.first == "\"" {
+            let afterOpen = rest.dropFirst()
+            guard let closeQuote = afterOpen.firstIndex(of: "\"") else { return nil }
+            suiteName = String(afterOpen[..<closeQuote])
+            trailing = String(afterOpen[afterOpen.index(after: closeQuote)...])
+        } else if let passedRange = rest.range(of: " passed after ") {
+            suiteName = String(rest[..<passedRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+            trailing = String(rest[passedRange.lowerBound...])
+        } else if let failedRange = rest.range(of: " failed after ") {
+            suiteName = String(rest[..<failedRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+            trailing = String(rest[failedRange.lowerBound...])
+        } else {
+            return nil
+        }
+        guard !suiteName.isEmpty, let dur = extractSeconds(from: trailing) else { return nil }
+        return (suiteName, dur)
+    }
+
+    private static func xcTestSuiteKey(from testName: String) -> String? {
+        guard testName.hasPrefix("-["), testName.hasSuffix("]") else { return nil }
+        let inner = testName.dropFirst(2).dropLast()
+        guard let space = inner.firstIndex(of: " ") else { return nil }
+        let targetAndSuite = String(inner[..<space])
+        return targetAndSuite.replacingOccurrences(of: ".", with: "/")
+    }
+
+    private static func extractSeconds(from text: String) -> Double? {
+        guard let secondsIdx = text.range(of: " seconds") else { return nil }
+        let before = text[..<secondsIdx.lowerBound]
+        let token = before.split(whereSeparator: { $0 == " " || $0 == "(" }).last.map(String.init) ?? ""
+        return Double(token)
     }
 
     private static func parseSwiftTestingResult(

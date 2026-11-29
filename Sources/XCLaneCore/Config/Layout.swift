@@ -36,6 +36,10 @@ public struct RepoIdentity: Sendable, Equatable {
         URL(fileURLWithPath: cacheDir).appendingPathComponent("dsym-cache").path
     }
 
+    public var testTimingsPath: String {
+        URL(fileURLWithPath: cacheDir).appendingPathComponent("test-timings.json").path
+    }
+
     public var sourcePackagesSnapshotDir: String {
         URL(fileURLWithPath: cacheDir).appendingPathComponent("source-packages-snapshot").path
     }
@@ -142,6 +146,10 @@ public enum XCLaneLayout {
 
     public static func simulatorsDir(root: String) -> String {
         URL(fileURLWithPath: root).appendingPathComponent("simulators").path
+    }
+
+    public static func sharedSDKCachesDir(root: String) -> String {
+        URL(fileURLWithPath: root).appendingPathComponent("shared-sdk").path
     }
 
     public static func sweptStampPath(root: String) -> String {

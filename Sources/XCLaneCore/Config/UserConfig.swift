@@ -5,21 +5,24 @@ public struct SimPoolConfig: Codable, Sendable, Equatable {
     public var maxClones: Int
     public var defaultDeviceName: String?
     public var idleDays: Int
+    public var slimClones: Bool
 
     public init(
         autoLease: Bool = true,
         maxClones: Int = 3,
         defaultDeviceName: String? = nil,
-        idleDays: Int = 7
+        idleDays: Int = 7,
+        slimClones: Bool = false
     ) {
         self.autoLease = autoLease
         self.maxClones = maxClones
         self.defaultDeviceName = defaultDeviceName
         self.idleDays = idleDays
+        self.slimClones = slimClones
     }
 
     private enum CodingKeys: String, CodingKey {
-        case autoLease, maxClones, defaultDeviceName, idleDays
+        case autoLease, maxClones, defaultDeviceName, idleDays, slimClones
     }
 
     public init(from decoder: Decoder) throws {
@@ -28,6 +31,7 @@ public struct SimPoolConfig: Codable, Sendable, Equatable {
         self.maxClones = try c.decodeIfPresent(Int.self, forKey: .maxClones) ?? 3
         self.defaultDeviceName = try c.decodeIfPresent(String.self, forKey: .defaultDeviceName)
         self.idleDays = try c.decodeIfPresent(Int.self, forKey: .idleDays) ?? 7
+        self.slimClones = try c.decodeIfPresent(Bool.self, forKey: .slimClones) ?? false
     }
 }
 
@@ -70,6 +74,10 @@ public struct UserConfig: Codable, Sendable, Equatable {
     public var enableCompilationCache: Bool
     public var compilationCacheLimitMB: Int
     public var sharePackageCache: Bool
+    public var disableIndexStore: Bool
+    public var shareSDKCaches: Bool
+    public var singleArchSimulator: Bool
+    public var fastAgentMode: Bool
     public var slotIdleDays: Int
     public var root: String?
     public var simPool: SimPoolConfig
@@ -86,6 +94,10 @@ public struct UserConfig: Codable, Sendable, Equatable {
         enableCompilationCache: Bool = false,
         compilationCacheLimitMB: Int = 10_240,
         sharePackageCache: Bool = true,
+        disableIndexStore: Bool = true,
+        shareSDKCaches: Bool = true,
+        singleArchSimulator: Bool = true,
+        fastAgentMode: Bool = false,
         slotIdleDays: Int = 30,
         root: String? = nil,
         simPool: SimPoolConfig = SimPoolConfig(),
@@ -101,6 +113,10 @@ public struct UserConfig: Codable, Sendable, Equatable {
         self.enableCompilationCache = enableCompilationCache
         self.compilationCacheLimitMB = compilationCacheLimitMB
         self.sharePackageCache = sharePackageCache
+        self.disableIndexStore = disableIndexStore
+        self.shareSDKCaches = shareSDKCaches
+        self.singleArchSimulator = singleArchSimulator
+        self.fastAgentMode = fastAgentMode
         self.slotIdleDays = slotIdleDays
         self.root = root
         self.simPool = simPool
@@ -118,6 +134,10 @@ public struct UserConfig: Codable, Sendable, Equatable {
         case enableCompilationCache
         case compilationCacheLimitMB
         case sharePackageCache
+        case disableIndexStore
+        case shareSDKCaches
+        case singleArchSimulator
+        case fastAgentMode
         case slotIdleDays
         case root
         case simPool
@@ -136,6 +156,10 @@ public struct UserConfig: Codable, Sendable, Equatable {
         self.enableCompilationCache = try c.decodeIfPresent(Bool.self, forKey: .enableCompilationCache) ?? false
         self.compilationCacheLimitMB = try c.decodeIfPresent(Int.self, forKey: .compilationCacheLimitMB) ?? 10_240
         self.sharePackageCache = try c.decodeIfPresent(Bool.self, forKey: .sharePackageCache) ?? true
+        self.disableIndexStore = try c.decodeIfPresent(Bool.self, forKey: .disableIndexStore) ?? true
+        self.shareSDKCaches = try c.decodeIfPresent(Bool.self, forKey: .shareSDKCaches) ?? true
+        self.singleArchSimulator = try c.decodeIfPresent(Bool.self, forKey: .singleArchSimulator) ?? true
+        self.fastAgentMode = try c.decodeIfPresent(Bool.self, forKey: .fastAgentMode) ?? false
         self.slotIdleDays = try c.decodeIfPresent(Int.self, forKey: .slotIdleDays) ?? 30
         self.root = try c.decodeIfPresent(String.self, forKey: .root)
         self.simPool = try c.decodeIfPresent(SimPoolConfig.self, forKey: .simPool) ?? SimPoolConfig()

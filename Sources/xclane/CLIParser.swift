@@ -8,6 +8,11 @@ public struct XcodeBuildCommandOptions: Sendable, Equatable {
     public var noYield: Bool
     public var noCache: Bool
     public var forceCache: Bool
+    public var enableIndexStore: Bool?
+    public var noSharedSDKCaches: Bool
+    public var fastAgent: Bool?
+    public var affected: Bool
+    public var affectedBase: String?
     public var simSlot: Bool?
     public var simDevice: String?
     public var simOS: String?
@@ -26,6 +31,11 @@ public struct XcodeBuildCommandOptions: Sendable, Equatable {
         noYield: Bool = false,
         noCache: Bool = false,
         forceCache: Bool = false,
+        enableIndexStore: Bool? = nil,
+        noSharedSDKCaches: Bool = false,
+        fastAgent: Bool? = nil,
+        affected: Bool = false,
+        affectedBase: String? = nil,
         simSlot: Bool? = nil,
         simDevice: String? = nil,
         simOS: String? = nil,
@@ -43,6 +53,11 @@ public struct XcodeBuildCommandOptions: Sendable, Equatable {
         self.noYield = noYield
         self.noCache = noCache
         self.forceCache = forceCache
+        self.enableIndexStore = enableIndexStore
+        self.noSharedSDKCaches = noSharedSDKCaches
+        self.fastAgent = fastAgent
+        self.affected = affected
+        self.affectedBase = affectedBase
         self.simSlot = simSlot
         self.simDevice = simDevice
         self.simOS = simOS
@@ -101,6 +116,8 @@ public struct SlotsWarmOptions: Sendable, Equatable {
     public var background: Bool
     public var noCache: Bool
     public var forceCache: Bool
+    public var enableIndexStore: Bool?
+    public var fastAgent: Bool?
     public var waitSeconds: Int?
     public var noYield: Bool
     public var stallTimeoutSeconds: Int?
@@ -119,6 +136,8 @@ public struct SlotsWarmOptions: Sendable, Equatable {
         background: Bool = false,
         noCache: Bool = false,
         forceCache: Bool = false,
+        enableIndexStore: Bool? = nil,
+        fastAgent: Bool? = nil,
         waitSeconds: Int? = nil,
         noYield: Bool = false,
         stallTimeoutSeconds: Int? = nil,
@@ -136,6 +155,8 @@ public struct SlotsWarmOptions: Sendable, Equatable {
         self.background = background
         self.noCache = noCache
         self.forceCache = forceCache
+        self.enableIndexStore = enableIndexStore
+        self.fastAgent = fastAgent
         self.waitSeconds = waitSeconds
         self.noYield = noYield
         self.stallTimeoutSeconds = stallTimeoutSeconds
@@ -157,6 +178,7 @@ public enum SimSubcommand: Sendable, Equatable {
     case lease(device: String?, osVersion: String?, waitSeconds: Int?, json: Bool)
     case release(udid: String, json: Bool)
     case prune(idleDays: Int?, json: Bool)
+    case slim(udid: String?, all: Bool, json: Bool)
 }
 
 public enum GUILockSubcommand: Sendable, Equatable {
@@ -198,7 +220,7 @@ public enum CLICommand: Sendable, Equatable {
     case slots(SlotsSubcommand)
     case sim(SimSubcommand)
     case guiLock(GUILockSubcommand)
-    case doctor(fromDir: String?, json: Bool, checkEnv: Bool)
+    case doctor(fromDir: String?, json: Bool, checkEnv: Bool, profile: Bool)
     case commands(json: Bool)
     case plugin(PluginSubcommand)
     case version
@@ -206,7 +228,7 @@ public enum CLICommand: Sendable, Equatable {
 }
 
 public enum CLIParser {
-    public static let versionString = "0.4.0"
+    public static let versionString = "0.5.0"
 
     public static func parse(_ argv: [String]) throws(XCLaneError) -> CLICommand {
         let args = Array(argv.dropFirst())
@@ -225,11 +247,13 @@ public enum CLIParser {
                 rest,
                 valueFlags: [
                     "--from", "--slot", "--wait", "--sim-device", "--sim-os", "--shards",
-                    "--products", "--products-to", "--stall-timeout",
+                    "--products", "--products-to", "--stall-timeout", "--affected-base",
                 ],
                 boolFlags: [
-                    "--no-wait", "--no-yield", "--cache", "--no-cache", "--sim-slot", "--no-sim-slot",
-                    "--json", "--summary", "--quiet",
+                    "--no-wait", "--no-yield", "--cache", "--no-cache",
+                    "--index-store", "--no-index-store", "--no-shared-sdk-caches",
+                    "--fast-agent", "--no-fast-agent", "--affected",
+                    "--sim-slot", "--no-sim-slot", "--json", "--summary", "--quiet",
                 ]
             ) {
                 return .help(topic: "xcodebuild")
@@ -277,8 +301,9 @@ public enum CLIParser {
                     valueFlags: ["--from", "--slot", "--count", "--wait", "--stall-timeout"],
                     boolFlags: [
                         "--all", "--force", "--if-idle", "--low-priority", "--normal-priority",
-                        "--background", "--cache", "--no-cache", "--no-wait", "--no-yield",
-                        "--json", "--quiet",
+                        "--background", "--cache", "--no-cache",
+                        "--index-store", "--no-index-store", "--fast-agent", "--no-fast-agent",
+                        "--no-wait", "--no-yield", "--json", "--quiet",
                     ]
                 ) {
                     return .help(topic: "slots")
@@ -304,6 +329,7 @@ public enum CLIParser {
             var fromDir: String?
             var json = false
             var checkEnv = false
+            var profile = false
             var i = 0
             while i < rest.count {
                 let arg = rest[i]
@@ -311,12 +337,13 @@ public enum CLIParser {
                 case "--from": fromDir = try parseStringValue(args: rest, index: &i, flag: "--from")
                 case "--json": json = true
                 case "--env": checkEnv = true
+                case "--profile": profile = true
                 default:
                     throw XCLaneError(.usageError, "Unknown option for doctor: \(arg)")
                 }
                 i += 1
             }
-            return .doctor(fromDir: fromDir, json: json, checkEnv: checkEnv)
+            return .doctor(fromDir: fromDir, json: json, checkEnv: checkEnv, profile: profile)
         case "commands":
             if rest.contains("--help") || rest.contains("-h") {
                 return .help(topic: "commands")
@@ -371,6 +398,21 @@ public enum CLIParser {
             case "--no-cache":
                 opts.noCache = true
                 opts.forceCache = false
+            case "--index-store":
+                opts.enableIndexStore = true
+            case "--no-index-store":
+                opts.enableIndexStore = false
+            case "--no-shared-sdk-caches":
+                opts.noSharedSDKCaches = true
+            case "--fast-agent":
+                opts.fastAgent = true
+            case "--no-fast-agent":
+                opts.fastAgent = false
+            case "--affected":
+                opts.affected = true
+            case "--affected-base":
+                opts.affected = true
+                opts.affectedBase = try parseStringValue(args: args, index: &i, flag: "--affected-base")
             case "--sim-slot":
                 opts.simSlot = true
             case "--no-sim-slot":
@@ -545,6 +587,14 @@ public enum CLIParser {
                 case "--no-cache":
                     opts.noCache = true
                     opts.forceCache = false
+                case "--index-store":
+                    opts.enableIndexStore = true
+                case "--no-index-store":
+                    opts.enableIndexStore = false
+                case "--fast-agent":
+                    opts.fastAgent = true
+                case "--no-fast-agent":
+                    opts.fastAgent = false
                 case "--wait":
                     opts.waitSeconds = try parseIntValue(args: rest, index: &i, flag: "--wait", min: 0)
                 case "--no-wait":
@@ -648,8 +698,39 @@ public enum CLIParser {
                 i += 1
             }
             return .prune(idleDays: idleDays, json: json)
+        case "slim":
+            var udid: String?
+            var all = false
+            var json = false
+            var i = 0
+            while i < rest.count {
+                let arg = rest[i]
+                switch arg {
+                case "--udid":
+                    udid = try parseStringValue(args: rest, index: &i, flag: "--udid")
+                case "--all":
+                    all = true
+                case "--json":
+                    json = true
+                default:
+                    if udid == nil && !arg.hasPrefix("-") {
+                        udid = arg
+                    } else {
+                        throw XCLaneError(.usageError, "Unknown option for `sim slim`: \(arg)")
+                    }
+                }
+                i += 1
+            }
+            if !all && (udid == nil || udid?.isEmpty == true) {
+                throw XCLaneError(
+                    .usageError,
+                    "`sim slim` requires a simulator UDID or `--all`",
+                    hint: "Example: xclane sim slim --all"
+                )
+            }
+            return .slim(udid: udid, all: all, json: json)
         default:
-            throw XCLaneError(.usageError, "Unknown sim subcommand: \(sub)", hint: "Use list, lease, release, or prune.")
+            throw XCLaneError(.usageError, "Unknown sim subcommand: \(sub)", hint: "Use list, lease, release, prune, or slim.")
         }
     }
 
@@ -888,6 +969,13 @@ public enum CLIParser {
               --no-yield              Do not yield to Xcode GUI builds
               --cache                 Enable shared LLVM compilation cache (CAS) for this build
               --no-cache              Force-disable compilation cache for this build
+              --index-store           Keep compiler index store enabled (overrides default-off)
+              --no-index-store        Force-disable compiler index store
+              --no-shared-sdk-caches  Disable shared Apple SDK module & stat caches
+              --fast-agent            Skip dSYMs, debug dylib, stdlib copy & product validation
+              --no-fast-agent         Disable fast-agent mode even if enabled in config
+              --affected              Run only test targets impacted by git changes (via PIFCache)
+              --affected-base <ref>   Compare changes against git <ref> (implies --affected)
               --sim-slot              Force leasing an isolated simulator clone
               --no-sim-slot           Disable automatic simulator clone leasing
               --sim-device <name>     Override simulator device name
@@ -935,6 +1023,8 @@ public enum CLIParser {
                 --normal-priority     Run warming without utility QoS throttling
                 --background          Detach warming into a background process and return PID
                 --cache / --no-cache  Override shared CAS compilation cache
+                --index-store / --no-index-store
+                --fast-agent / --no-fast-agent
                 --wait <secs> / --no-wait / --no-yield / --stall-timeout <secs>
                 --json / --quiet
             """
@@ -947,6 +1037,17 @@ public enum CLIParser {
               lease [--device <name>] [--os <version>] [--wait <seconds>] [--json]
               release <udid> [--json]
               prune [--idle-days <n>] [--json]
+              slim [<udid> | --all] [--json]
+            """
+        case "doctor":
+            return """
+            Usage: xclane doctor [options]
+
+            Options:
+              --from <dir>            Worktree directory (defaults to current directory)
+              --env                   Check sanitized environment stability against last build
+              --profile               Profile latest build.db task timings and .xcbuilddata bloat
+              --json                  Output structured DoctorReport JSON envelope
             """
         case "gui-lock":
             return """
@@ -987,9 +1088,9 @@ public enum CLIParser {
               xclane mcp
               xclane status [--json] [--sizes]
               xclane slots list|remove|prune|warm
-              xclane sim list|lease|release|prune
+              xclane sim list|lease|release|prune|slim
               xclane gui-lock acquire|release|status
-              xclane doctor [--json] [--env]
+              xclane doctor [--json] [--env] [--profile]
               xclane commands [--json]
               xclane plugin install|uninstall [--client antigravity|claude|codex|all]
               xclane --version

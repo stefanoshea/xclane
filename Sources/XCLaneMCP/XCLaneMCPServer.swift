@@ -65,7 +65,7 @@ public final class XCLaneMCPServer: @unchecked Sendable {
 
     public init(
         serverName: String = "xclane",
-        serverVersion: String = "0.4.0",
+        serverVersion: String = "0.5.0",
         env: [String: String] = ProcessInfo.processInfo.environment,
         home: String? = nil,
         defaultCwd: String = FileManager.default.currentDirectoryPath,
@@ -471,7 +471,8 @@ public final class XCLaneMCPServer: @unchecked Sendable {
                 return try await handleSimTool(coordinator: coordinator, arguments: arguments)
             case "xclane_doctor":
                 let checkEnv = arguments["checkEnv"]?.boolValue ?? false
-                let report = await coordinator.doctor(from: cwd, checkEnv: checkEnv, rawEnv: env)
+                let profile = arguments["profile"]?.boolValue ?? false
+                let report = await coordinator.doctor(from: cwd, checkEnv: checkEnv, profile: profile, rawEnv: env)
                 let envelope = SuccessEnvelope(
                     data: report,
                     summary: report.ok ? "All doctor checks passed" : "Some doctor checks reported issues"
@@ -548,6 +549,11 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             noYield: arguments["noYield"]?.boolValue ?? false,
             noCache: arguments["noCache"]?.boolValue ?? false,
             forceCache: arguments["cache"]?.boolValue ?? false,
+            enableIndexStore: arguments["indexStore"]?.boolValue,
+            noSharedSDKCaches: arguments["noSharedSDKCaches"]?.boolValue ?? false,
+            fastAgent: arguments["fastAgent"]?.boolValue,
+            affected: arguments["affected"]?.boolValue ?? false,
+            affectedBase: arguments["affectedBase"]?.stringValue,
             simSlot: arguments["simSlot"]?.boolValue,
             simDevice: arguments["simDevice"]?.stringValue,
             simOS: arguments["simOS"]?.stringValue,
@@ -684,6 +690,8 @@ public final class XCLaneMCPServer: @unchecked Sendable {
                 noYield: arguments["noYield"]?.boolValue ?? false,
                 noCache: arguments["noCache"]?.boolValue ?? false,
                 forceCache: arguments["cache"]?.boolValue ?? false,
+                enableIndexStore: arguments["indexStore"]?.boolValue,
+                fastAgent: arguments["fastAgent"]?.boolValue,
                 stallTimeoutSeconds: arguments["stallTimeoutSeconds"]?.intValue,
                 explicitArgs: explicitArgs,
                 rawEnv: env
@@ -718,8 +726,19 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             let removed = try pool.prune(idleDays: arguments["idleDays"]?.intValue)
             let envelope = SuccessEnvelope(data: removed, summary: "Pruned \(removed.count) simulator clone(s)")
             return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
+        case "slim":
+            let udid = arguments["udid"]?.stringValue
+            if let udid {
+                try SimulatorPool.validateUDID(udid)
+            }
+            let results = try pool.slimManagedSimulators(udid: udid)
+            let envelope = SuccessEnvelope(
+                data: results,
+                summary: "Slimmed \(results.count) managed simulator clone(s)"
+            )
+            return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
         default:
-            throw XCLaneError(.usageError, "Unknown sim action: \(action) (expected list or prune)")
+            throw XCLaneError(.usageError, "Unknown sim action: \(action) (expected list, prune, or slim)")
         }
     }
 
@@ -955,6 +974,9 @@ public final class XCLaneMCPServer: @unchecked Sendable {
                     "noYield": prop("boolean", "Bypass Xcode GUI yield gate"),
                     "cache": prop("boolean", "Enable shared LLVM compilation cache (CAS)"),
                     "noCache": prop("boolean", "Force-disable compilation cache"),
+                    "indexStore": prop("boolean", "Keep compiler index store enabled (default false)"),
+                    "noSharedSDKCaches": prop("boolean", "Disable shared Apple SDK module and stat caches"),
+                    "fastAgent": prop("boolean", "Skip dSYMs, debug dylib, stdlib copy & product validation"),
                     "productsDir": prop("string", "Clone built products and remapped dSYMs to this directory"),
                     "background": prop("boolean", "Run asynchronously in the background and return a jobId immediately (poll with xclane_job) to avoid hard MCP tool timeouts on cold builds"),
                 ]
@@ -983,6 +1005,11 @@ public final class XCLaneMCPServer: @unchecked Sendable {
                     "noYield": prop("boolean", "Bypass Xcode GUI yield gate"),
                     "cache": prop("boolean", "Enable shared LLVM compilation cache (CAS)"),
                     "noCache": prop("boolean", "Force-disable compilation cache"),
+                    "indexStore": prop("boolean", "Keep compiler index store enabled (default false)"),
+                    "noSharedSDKCaches": prop("boolean", "Disable shared Apple SDK module and stat caches"),
+                    "fastAgent": prop("boolean", "Skip dSYMs, debug dylib, stdlib copy & product validation"),
+                    "affected": prop("boolean", "Run only test targets impacted by git changes (via PIFCache)"),
+                    "affectedBase": prop("string", "Compare changes against git ref (implies affected=true)"),
                     "background": prop("boolean", "Run asynchronously in the background and return a jobId immediately (poll with xclane_job) to avoid hard MCP tool timeouts"),
                 ]
             ),
@@ -1036,6 +1063,8 @@ public final class XCLaneMCPServer: @unchecked Sendable {
                     "noYield": prop("boolean", "Bypass Xcode GUI yield gate (action=warm)"),
                     "cache": prop("boolean", "Enable shared LLVM compilation cache (CAS) (action=warm)"),
                     "noCache": prop("boolean", "Force-disable compilation cache (action=warm)"),
+                    "indexStore": prop("boolean", "Keep compiler index store enabled when warming (action=warm)"),
+                    "fastAgent": prop("boolean", "Enable fast-agent build settings when warming (action=warm)"),
                     "project": prop("string", "Optional .xcodeproj path when overriding replay args (action=warm)"),
                     "workspace": prop("string", "Optional .xcworkspace path when overriding replay args (action=warm)"),
                     "scheme": prop("string", "Optional scheme name when overriding replay args (action=warm)"),
@@ -1047,18 +1076,20 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             ),
             toolDef(
                 name: "xclane_sim",
-                description: "List or prune xclane-managed simulator clones.",
+                description: "List, prune, or slim xclane-managed simulator clones.",
                 properties: [
-                    "action": prop("string", "Action to perform: list or prune"),
+                    "action": prop("string", "Action to perform: list, prune, or slim"),
                     "idleDays": prop("integer", "Idle days threshold for prune"),
+                    "udid": prop("string", "Managed simulator UDID to slim (action=slim; omit to slim all managed clones)"),
                 ]
             ),
             toolDef(
                 name: "xclane_doctor",
-                description: "Run xclane environment, toolchain, configuration, and env-stability diagnostics.",
+                description: "Run xclane environment, toolchain, configuration, build-profile, and env-stability diagnostics.",
                 properties: [
                     "cwd": prop("string", "Working directory to inspect"),
                     "checkEnv": prop("boolean", "Compare sanitized environment against last build"),
+                    "profile": prop("boolean", "Profile latest build.db task timings and .xcbuilddata bloat"),
                 ]
             ),
         ]

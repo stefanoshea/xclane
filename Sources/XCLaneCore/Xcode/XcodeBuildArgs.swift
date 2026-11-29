@@ -225,6 +225,27 @@ public enum XcodeBuildArgs {
         return false
     }
 
+    /// Extracts action verbs (such as `build`, `test`, `archive`, `clean`) while skipping
+    /// option flags and their values so scheme/target names matching action words are ignored.
+    public static func extractActions(from args: [String]) -> [String] {
+        var actions: [String] = []
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
+            if treeInputs.contains(arg) || outsidePaths.contains(arg) || valueTakingFlags.contains(arg),
+               i + 1 < args.count
+            {
+                i += 2
+                continue
+            }
+            if !arg.hasPrefix("-") && !arg.contains("=") {
+                actions.append(arg)
+            }
+            i += 1
+        }
+        return actions
+    }
+
     public static func rewrite(
         args: [String],
         cwd: String,

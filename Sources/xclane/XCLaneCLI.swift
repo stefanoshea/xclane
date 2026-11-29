@@ -61,9 +61,9 @@ struct XCLaneCLI {
                 CommandInfo(name: "mcp", summary: "Start the built-in stdio MCP JSON-RPC 2.0 server"),
                 CommandInfo(name: "status", summary: "Inspect active permits, Xcode GUI status, slots, and simulators"),
                 CommandInfo(name: "slots", summary: "Manage repository build slots (list, remove, prune, warm)"),
-                CommandInfo(name: "sim", summary: "Manage isolated simulator clones (list, lease, release, prune)"),
+                CommandInfo(name: "sim", summary: "Manage isolated simulator clones (list, lease, release, prune, slim)"),
                 CommandInfo(name: "gui-lock", summary: "Acquire, release, or inspect Xcode GUI yield leases"),
-                CommandInfo(name: "doctor", summary: "Check toolchain, config, and environment stability"),
+                CommandInfo(name: "doctor", summary: "Check toolchain, config, build DB profile, and env stability"),
                 CommandInfo(name: "commands", summary: "List available xclane subcommands"),
                 CommandInfo(name: "plugin", summary: "Install or uninstall xclane integrations for Antigravity, Claude Code, and Codex"),
             ]
@@ -92,6 +92,11 @@ struct XCLaneCLI {
                 noYield: opts.noYield,
                 noCache: opts.noCache,
                 forceCache: opts.forceCache,
+                enableIndexStore: opts.enableIndexStore,
+                noSharedSDKCaches: opts.noSharedSDKCaches,
+                fastAgent: opts.fastAgent,
+                affected: opts.affected,
+                affectedBase: opts.affectedBase,
                 simSlot: opts.simSlot,
                 simDevice: opts.simDevice,
                 simOS: opts.simOS,
@@ -190,7 +195,7 @@ struct XCLaneCLI {
                 if let storage = report.storage {
                     let mb = { (bytes: Int64) in bytes / (1024 * 1024) }
                     writeStdoutLine(
-                        "storage (physical): slots=\(mb(storage.slotsPhysicalBytes)) MB, cache=\(mb(storage.cachePhysicalBytes)) MB (compilation=\(mb(storage.compilationCachePhysicalBytes)) MB, packages=\(mb(storage.packageCachePhysicalBytes)) MB), logs=\(mb(storage.logsPhysicalBytes)) MB, simulators=\(mb(storage.simulatorsPhysicalBytes)) MB, total=\(mb(storage.totalPhysicalBytes)) MB"
+                        "storage (physical): slots=\(mb(storage.slotsPhysicalBytes)) MB, cache=\(mb(storage.cachePhysicalBytes)) MB (compilation=\(mb(storage.compilationCachePhysicalBytes)) MB, packages=\(mb(storage.packageCachePhysicalBytes)) MB), sharedSDK=\(mb(storage.sharedSDKCachePhysicalBytes)) MB, logs=\(mb(storage.logsPhysicalBytes)) MB, simulators=\(mb(storage.simulatorsPhysicalBytes)) MB, total=\(mb(storage.totalPhysicalBytes)) MB"
                     )
                 }
             }
@@ -232,7 +237,7 @@ struct XCLaneCLI {
                 if json {
                     writeStdoutLine(SuccessEnvelope(data: report, summary: "Prune complete").jsonString())
                 } else {
-                    writeStdoutLine("Pruned \(report.removedOrphanRepos.count) orphan repo(s), \(report.expiredSlots.count) slot(s), \(report.rotatedLogs) old log(s), \(report.prunedCacheItems) stale cache item(s), \(report.prunedSimulators.count) simulator(s)")
+                    writeStdoutLine("Pruned \(report.removedOrphanRepos.count) orphan repo(s), \(report.expiredSlots.count) slot(s), \(report.rotatedLogs) old log(s), \(report.prunedCacheItems) stale cache item(s), \(report.prunedSimulators.count) simulator(s), \(report.prunedXCBuildDataCount) stale .xcbuilddata dir(s) (\(Housekeeping.formatByteSize(report.reclaimedXCBuildDataBytes)))")
                     writeStdoutLine("Compilation cache: \(Housekeeping.formatByteSize(report.compilationCacheBytesBefore)) -> \(Housekeeping.formatByteSize(report.compilationCacheBytesAfter)) (limit: \(coordinator.config.compilationCacheLimitMB) MB/repo)")
                 }
                 return 0
@@ -260,6 +265,12 @@ struct XCLaneCLI {
                     childArgs.append(opts.lowPriority ? "--low-priority" : "--normal-priority")
                     if opts.forceCache { childArgs.append("--cache") }
                     if opts.noCache { childArgs.append("--no-cache") }
+                    if let idx = opts.enableIndexStore {
+                        childArgs.append(idx ? "--index-store" : "--no-index-store")
+                    }
+                    if let fast = opts.fastAgent {
+                        childArgs.append(fast ? "--fast-agent" : "--no-fast-agent")
+                    }
                     if let wait = opts.waitSeconds { childArgs += ["--wait", "\(wait)"] }
                     if opts.noYield { childArgs.append("--no-yield") }
                     if let stall = opts.stallTimeoutSeconds { childArgs += ["--stall-timeout", "\(stall)"] }
@@ -314,6 +325,8 @@ struct XCLaneCLI {
                     noYield: opts.noYield,
                     noCache: opts.noCache,
                     forceCache: opts.forceCache,
+                    enableIndexStore: opts.enableIndexStore,
+                    fastAgent: opts.fastAgent,
                     stallTimeoutSeconds: opts.stallTimeoutSeconds,
                     explicitArgs: opts.xcodebuildArgs,
                     rawEnv: env
@@ -419,6 +432,26 @@ struct XCLaneCLI {
                     writeStdoutLine("Pruned \(removed.count) simulator clone(s)")
                 }
                 return 0
+            case .slim(let udid, _, let json):
+                if let udid {
+                    try SimulatorPool.validateUDID(udid)
+                }
+                let results = try pool.slimManagedSimulators(udid: udid)
+                if json {
+                    writeStdoutLine(
+                        SuccessEnvelope(
+                            data: results,
+                            summary: "Slimmed \(results.count) managed simulator clone(s)"
+                        ).jsonString()
+                    )
+                } else if results.isEmpty {
+                    writeStdoutLine("No managed simulator clones found to slim.")
+                } else {
+                    for res in results {
+                        writeStdoutLine("\(res.name) (\(res.udid)): disabled \(res.disabledCount) service(s) (failed=\(res.failedCount))")
+                    }
+                }
+                return 0
             }
 
         case .guiLock(let sub):
@@ -461,10 +494,15 @@ struct XCLaneCLI {
                 return 0
             }
 
-        case .doctor(let fromDir, let json, let checkEnv):
+        case .doctor(let fromDir, let json, let checkEnv, let profile):
             let coordinator = try SlotCoordinator.loadDefault(env: env, home: home)
             let effectiveCwd = resolveDir(fromDir, against: cwd)
-            let report = await coordinator.doctor(from: effectiveCwd, checkEnv: checkEnv, rawEnv: env)
+            let report = await coordinator.doctor(
+                from: effectiveCwd,
+                checkEnv: checkEnv,
+                profile: profile,
+                rawEnv: env
+            )
             if json {
                 writeStdoutLine(SuccessEnvelope(data: report, summary: report.ok ? "All checks passed" : "Issues found").jsonString())
             } else {
@@ -472,6 +510,24 @@ struct XCLaneCLI {
                 writeStdoutLine("Root:   \(report.root)")
                 for check in report.checks {
                     writeStdoutLine("  [\(check.ok ? "OK" : "FAIL")] \(check.name): \(check.detail)")
+                }
+                if let prof = report.profile {
+                    writeStdoutLine("")
+                    writeStdoutLine("Build profile (slot \(prof.slot)):")
+                    writeStdoutLine("  build.db:    \(Housekeeping.formatByteSize(prof.buildDbSizeBytes)) (iteration=\(prof.iteration), rules=\(prof.totalRules), tasksInIter=\(prof.tasksInLatestIteration))")
+                    writeStdoutLine("  XCBuildData: \(prof.xcbuilddataCount) dir(s), total=\(Housekeeping.formatByteSize(prof.xcbuilddataTotalBytes)), reclaimable=\(Housekeeping.formatByteSize(prof.reclaimableXCBuildDataBytes))")
+                    if !prof.topSlowestTasks.isEmpty {
+                        writeStdoutLine("  slowest tasks:")
+                        for task in prof.topSlowestTasks.prefix(10) {
+                            writeStdoutLine("    \(String(format: "%6.2fs", task.durationSeconds))  \(task.task)")
+                        }
+                    }
+                    if !prof.recommendations.isEmpty {
+                        writeStdoutLine("  recommendations:")
+                        for rec in prof.recommendations {
+                            writeStdoutLine("    - \(rec)")
+                        }
+                    }
                 }
             }
             return report.ok ? 0 : 1
@@ -1229,6 +1285,10 @@ struct XCLaneCLI {
         writeStdoutLine("xclane \(statusText) | slot \(summary.slot) | \(String(format: "%.2fs", summary.durationSeconds)) | synced: \(summary.syncedFiles) | swiftCompile: \(summary.compiledSwiftFiles)")
         if let sim = summary.simulator {
             writeStdoutLine("simulator: \(sim)")
+        }
+        if let affected = summary.affectedTargets {
+            let desc = affected.isEmpty ? "none (0 impacted targets)" : affected.joined(separator: ", ")
+            writeStdoutLine("affected targets: \(desc)")
         }
         if let tests = summary.tests {
             writeStdoutLine("tests: \(tests.passed) passed, \(tests.failed) failed, \(tests.skipped) skipped")

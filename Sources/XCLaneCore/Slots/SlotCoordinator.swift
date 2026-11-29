@@ -39,6 +39,7 @@ public struct StorageBreakdown: Codable, Sendable, Equatable {
     public let cachePhysicalBytes: Int64
     public let compilationCachePhysicalBytes: Int64
     public let packageCachePhysicalBytes: Int64
+    public let sharedSDKCachePhysicalBytes: Int64
     public let logsPhysicalBytes: Int64
     public let simulatorsPhysicalBytes: Int64
     public let totalPhysicalBytes: Int64
@@ -48,6 +49,7 @@ public struct StorageBreakdown: Codable, Sendable, Equatable {
         cachePhysicalBytes: Int64,
         compilationCachePhysicalBytes: Int64 = 0,
         packageCachePhysicalBytes: Int64 = 0,
+        sharedSDKCachePhysicalBytes: Int64 = 0,
         logsPhysicalBytes: Int64,
         simulatorsPhysicalBytes: Int64
     ) {
@@ -55,9 +57,10 @@ public struct StorageBreakdown: Codable, Sendable, Equatable {
         self.cachePhysicalBytes = cachePhysicalBytes
         self.compilationCachePhysicalBytes = compilationCachePhysicalBytes
         self.packageCachePhysicalBytes = packageCachePhysicalBytes
+        self.sharedSDKCachePhysicalBytes = sharedSDKCachePhysicalBytes
         self.logsPhysicalBytes = logsPhysicalBytes
         self.simulatorsPhysicalBytes = simulatorsPhysicalBytes
-        self.totalPhysicalBytes = slotsPhysicalBytes + cachePhysicalBytes + logsPhysicalBytes + simulatorsPhysicalBytes
+        self.totalPhysicalBytes = slotsPhysicalBytes + cachePhysicalBytes + sharedSDKCachePhysicalBytes + logsPhysicalBytes + simulatorsPhysicalBytes
     }
 }
 
@@ -113,19 +116,22 @@ public struct DoctorReport: Codable, Sendable, Equatable {
     public let root: String
     public let checks: [DoctorCheck]
     public let envDiff: EnvDiffReport?
+    public let profile: BuildProfileReport?
 
     public init(
         ok: Bool,
         configPath: String,
         root: String,
         checks: [DoctorCheck],
-        envDiff: EnvDiffReport? = nil
+        envDiff: EnvDiffReport? = nil,
+        profile: BuildProfileReport? = nil
     ) {
         self.ok = ok
         self.configPath = configPath
         self.root = root
         self.checks = checks
         self.envDiff = envDiff
+        self.profile = profile
     }
 }
 
@@ -141,6 +147,8 @@ public struct SlotWarmRequest: Sendable {
     public let noYield: Bool
     public let noCache: Bool
     public let forceCache: Bool
+    public let enableIndexStore: Bool?
+    public let fastAgent: Bool?
     public let stallTimeoutSeconds: Int?
     public let explicitArgs: [String]
     public let rawEnv: [String: String]
@@ -157,6 +165,8 @@ public struct SlotWarmRequest: Sendable {
         noYield: Bool = false,
         noCache: Bool = false,
         forceCache: Bool = false,
+        enableIndexStore: Bool? = nil,
+        fastAgent: Bool? = nil,
         stallTimeoutSeconds: Int? = nil,
         explicitArgs: [String] = [],
         rawEnv: [String: String] = ProcessInfo.processInfo.environment
@@ -172,6 +182,8 @@ public struct SlotWarmRequest: Sendable {
         self.noYield = noYield
         self.noCache = noCache
         self.forceCache = forceCache
+        self.enableIndexStore = enableIndexStore
+        self.fastAgent = fastAgent
         self.stallTimeoutSeconds = stallTimeoutSeconds
         self.explicitArgs = explicitArgs
         self.rawEnv = rawEnv
@@ -248,6 +260,11 @@ public struct XcodeBuildRunRequest: Sendable {
     public let noYield: Bool
     public let noCache: Bool
     public let forceCache: Bool
+    public let enableIndexStore: Bool?
+    public let noSharedSDKCaches: Bool
+    public let fastAgent: Bool?
+    public let affected: Bool
+    public let affectedBase: String?
     public let simSlot: Bool?
     public let simDevice: String?
     public let simOS: String?
@@ -265,6 +282,11 @@ public struct XcodeBuildRunRequest: Sendable {
         noYield: Bool = false,
         noCache: Bool = false,
         forceCache: Bool = false,
+        enableIndexStore: Bool? = nil,
+        noSharedSDKCaches: Bool = false,
+        fastAgent: Bool? = nil,
+        affected: Bool = false,
+        affectedBase: String? = nil,
         simSlot: Bool? = nil,
         simDevice: String? = nil,
         simOS: String? = nil,
@@ -281,6 +303,11 @@ public struct XcodeBuildRunRequest: Sendable {
         self.noYield = noYield
         self.noCache = noCache
         self.forceCache = forceCache
+        self.enableIndexStore = enableIndexStore
+        self.noSharedSDKCaches = noSharedSDKCaches
+        self.fastAgent = fastAgent
+        self.affected = affected
+        self.affectedBase = affectedBase
         self.simSlot = simSlot
         self.simDevice = simDevice
         self.simOS = simOS
@@ -408,9 +435,18 @@ public struct SlotCoordinator: Sendable {
             forceCache: request.forceCache,
             createDirectories: false
         )
+        let argsWithOpt = SharedCacheManager.injectOptimizationArgs(
+            into: argsWithCache,
+            root: root,
+            config: config,
+            enableIndexStore: request.enableIndexStore,
+            disableSharedSDKCaches: request.noSharedSDKCaches,
+            fastAgent: request.fastAgent,
+            createDirectories: false
+        )
 
         let previewRewritten = XcodeBuildArgs.rewrite(
-            args: argsWithCache,
+            args: argsWithOpt,
             cwd: request.cwd,
             worktree: repo.worktree,
             slotSrc: repo.worktree,
@@ -504,7 +540,7 @@ public struct SlotCoordinator: Sendable {
         }
 
         let rewritten = XcodeBuildArgs.rewrite(
-            args: argsWithCache,
+            args: argsWithOpt,
             cwd: request.cwd,
             worktree: repo.worktree,
             slotSrc: slotPaths.src,
@@ -588,6 +624,70 @@ public struct SlotCoordinator: Sendable {
             disableCache: request.noCache,
             forceCache: request.forceCache
         )
+        SharedCacheManager.ensureSharedSDKCacheDirectories(
+            for: finalArgs,
+            root: root,
+            config: config,
+            disableSharedSDKCaches: request.noSharedSDKCaches
+        )
+
+        var resolvedAffectedTargets: [String]? = nil
+        let callerSpecifiedOnlyTesting = finalArgs.contains(where: { $0 == "-only-testing" || $0.hasPrefix("-only-testing:") })
+        if request.affected && rewritten.isTestAction && !callerSpecifiedOnlyTesting {
+            let changed = GitClient.changedPaths(
+                in: repo.worktree,
+                baseRef: request.affectedBase,
+                currentDirty: currentDirty
+            )
+            if let graph = loadPIFGraphForRepo(repo: repo, primarySlot: slotPaths, currentHead: head) {
+                let impact = graph.affectedTargets(forChangedPaths: changed)
+                if !impact.requiresFullTestFallback {
+                    resolvedAffectedTargets = impact.affectedTestTargets
+                    if impact.affectedTestTargets.isEmpty {
+                        onStatus?(
+                            "Slot \(slotPaths.n): --affected found 0 impacted test target(s) across \(changed.count) changed file(s); skipping test execution"
+                        )
+                        let endTime = Date()
+                        let emptyTimings = BuildTimings(
+                            setupSeconds: setupEnd.timeIntervalSince(startTime),
+                            acquireSeconds: acquireEnd.timeIntervalSince(setupEnd),
+                            checkoutSeconds: checkoutElapsed,
+                            syncSeconds: syncElapsed,
+                            prepareSeconds: prepareEnd.timeIntervalSince(acquireEnd) - checkoutElapsed - syncElapsed,
+                            bootstrapSeconds: endTime.timeIntervalSince(prepareEnd),
+                            commandSeconds: 0,
+                            writeBackSeconds: 0,
+                            finalizeSeconds: 0,
+                            handoutSeconds: 0
+                        )
+                        return BuildSummary(
+                            ok: true,
+                            exitCode: 0,
+                            slot: slotPaths.n,
+                            durationSeconds: endTime.timeIntervalSince(startTime),
+                            syncedFiles: syncResult.copied,
+                            compiledSwiftFiles: 0,
+                            warningsComplete: true,
+                            timings: emptyTimings,
+                            tests: TestSummary(passed: 0, failed: 0, skipped: 0, failures: []),
+                            affectedTargets: []
+                        )
+                    }
+                    for target in impact.affectedTestTargets {
+                        finalArgs.append("-only-testing:\(target)")
+                    }
+                    onStatus?(
+                        "Slot \(slotPaths.n): --affected running \(impact.affectedTestTargets.count) impacted test target(s): \(impact.affectedTestTargets.joined(separator: ", "))"
+                    )
+                } else {
+                    onStatus?(
+                        "Slot \(slotPaths.n): --affected falling back to full tests (\(impact.fallbackReason ?? "graph unavailable"))"
+                    )
+                }
+            } else {
+                onStatus?("Slot \(slotPaths.n): --affected found no PIFCache yet; running full test suite")
+            }
+        }
 
         let resolutionReason = SharedCacheManager.evaluatePackageResolution(
             args: finalArgs,
@@ -632,6 +732,7 @@ public struct SlotCoordinator: Sendable {
                 postSyncNs: postSyncNs,
                 rewritten: rewritten,
                 previousFlavor: previousFlavor,
+                affectedTargets: resolvedAffectedTargets,
                 finalArgs: finalArgs,
                 env: env,
                 effectiveWait: effectiveWait,
@@ -802,6 +903,9 @@ public struct SlotCoordinator: Sendable {
         let writeBackEnd = Date()
 
         let parsed = diagnosticAccumulator.finish()
+        if !parsed.suiteDurations.isEmpty {
+            TestTimingsStore.mergeAndSave(observed: parsed.suiteDurations, to: repo.testTimingsPath)
+        }
 
         let flavorKey = rewritten.flavor.cacheKey
         let prevFlavorCompiled = initialState.flavorCompiledCounts[flavorKey]
@@ -934,6 +1038,7 @@ public struct SlotCoordinator: Sendable {
             cacheWarnings: parsed.cacheWarnings,
             timings: timings,
             tests: parsed.tests,
+            affectedTargets: resolvedAffectedTargets,
             products: handedOutProducts,
             logPath: logPath
         )
@@ -1157,11 +1262,15 @@ public struct SlotCoordinator: Sendable {
                 let simDir = devicesRoot.appendingPathComponent(sim.udid).path
                 return acc + (Housekeeping.directoryPhysicalSizeBytes(at: simDir) ?? 0)
             }
+            let sharedSDKBytes = Housekeeping.directoryPhysicalSizeBytes(
+                at: XCLaneLayout.sharedSDKCachesDir(root: root)
+            ) ?? 0
             storage = StorageBreakdown(
                 slotsPhysicalBytes: slotsBytes,
                 cachePhysicalBytes: cacheBytes,
                 compilationCachePhysicalBytes: compilationCacheBytes,
                 packageCachePhysicalBytes: packageCacheBytes,
+                sharedSDKCachePhysicalBytes: sharedSDKBytes,
                 logsPhysicalBytes: logsBytes,
                 simulatorsPhysicalBytes: simsBytes
             )
@@ -1372,8 +1481,16 @@ public struct SlotCoordinator: Sendable {
             forceCache: request.forceCache,
             createDirectories: false
         )
+        let argsWithOptimizations = SharedCacheManager.injectOptimizationArgs(
+            into: argsWithCache,
+            root: root,
+            config: config,
+            enableIndexStore: request.enableIndexStore,
+            fastAgent: request.fastAgent,
+            createDirectories: false
+        )
         let previewRewritten = XcodeBuildArgs.rewrite(
-            args: argsWithCache,
+            args: argsWithOptimizations,
             cwd: request.cwd,
             worktree: repo.worktree,
             slotSrc: repo.worktree,
@@ -1446,6 +1563,8 @@ public struct SlotCoordinator: Sendable {
                         noYield: request.noYield,
                         noCache: request.noCache,
                         forceCache: request.forceCache,
+                        enableIndexStore: request.enableIndexStore,
+                        fastAgent: request.fastAgent,
                         simSlot: false,
                         lowPriority: request.lowPriority,
                         stallTimeoutSeconds: request.stallTimeoutSeconds,
@@ -1501,6 +1620,7 @@ public struct SlotCoordinator: Sendable {
     public func doctor(
         from cwd: String,
         checkEnv: Bool = false,
+        profile: Bool = false,
         rawEnv: [String: String] = ProcessInfo.processInfo.environment
     ) async -> DoctorReport {
         var checks: [DoctorCheck] = []
@@ -1578,13 +1698,66 @@ public struct SlotCoordinator: Sendable {
             )
         }
 
+        var profileReport: BuildProfileReport?
+        if profile {
+            if let repo = try? GitClient.resolveRepo(from: cwd, root: root) {
+                let candidateSlots = (1...max(1, config.slots)).map { n -> (Int, String, Int64) in
+                    let paths = repo.slotPaths(n)
+                    let state = SlotState.loadMetadata(from: paths.state)
+                    return (n, paths.derivedData, state.usedAtEpochMs ?? 0)
+                }.sorted { lhs, rhs in
+                    if lhs.2 != rhs.2 { return lhs.2 > rhs.2 }
+                    return lhs.0 < rhs.0
+                }
+                for candidate in candidateSlots {
+                    let dbPath = URL(fileURLWithPath: candidate.1)
+                        .appendingPathComponent("Build/Intermediates.noindex/XCBuildData/build.db")
+                        .path
+                    if FileManager.default.fileExists(atPath: dbPath) {
+                        profileReport = BuildDBProfiler.profile(
+                            slotNumber: candidate.0,
+                            derivedDataPath: candidate.1
+                        )
+                        break
+                    }
+                }
+                if let report = profileReport {
+                    let reclaimableMB = report.reclaimableXCBuildDataBytes / (1024 * 1024)
+                    checks.append(
+                        DoctorCheck(
+                            name: "build_profile",
+                            ok: true,
+                            detail: "Slot \(report.slot): \(report.tasksInLatestIteration) tasks (iter \(report.iteration)), \(report.xcbuilddataCount) .xcbuilddata dirs (\(reclaimableMB) MB reclaimable)"
+                        )
+                    )
+                } else {
+                    checks.append(
+                        DoctorCheck(
+                            name: "build_profile",
+                            ok: true,
+                            detail: "No XCBuildData/build.db found yet for repository \(repo.worktree)"
+                        )
+                    )
+                }
+            } else {
+                checks.append(
+                    DoctorCheck(
+                        name: "build_profile",
+                        ok: true,
+                        detail: "Skipped build_profile (not inside a git repository)"
+                    )
+                )
+            }
+        }
+
         let allOK = checks.allSatisfy(\.ok)
         return DoctorReport(
             ok: allOK,
             configPath: configPath,
             root: root,
             checks: checks,
-            envDiff: envDiff
+            envDiff: envDiff,
+            profile: profileReport
         )
     }
 
@@ -1787,6 +1960,7 @@ public struct SlotCoordinator: Sendable {
         postSyncNs: Int64,
         rewritten: RewrittenXcodeBuildArgs,
         previousFlavor: BuildFlavor?,
+        affectedTargets: [String]?,
         finalArgs: [String],
         env: [String: String],
         effectiveWait: Int,
@@ -1944,6 +2118,7 @@ public struct SlotCoordinator: Sendable {
                     handoutSeconds: 0
                 ),
                 tests: buildParsed.tests,
+                affectedTargets: affectedTargets,
                 logPath: buildLogPath
             )
         }
@@ -2008,9 +2183,15 @@ public struct SlotCoordinator: Sendable {
         }
 
         let enumeratedTests = try TestSharder.parseEnumeratedTests(from: enumData)
-        let shardPlans = TestSharder.partition(tests: enumeratedTests, shardCount: shardLeases.count)
+        let historicalTimings = TestTimingsStore.load(from: repo.testTimingsPath)
+        let shardPlans = TestSharder.partition(
+            tests: enumeratedTests,
+            shardCount: shardLeases.count,
+            suiteDurations: historicalTimings
+        )
 
         var shardSummaries: [TestShardSummary] = []
+        var observedDurations: [String: Double] = [:]
         if shardPlans.isEmpty {
             onStatus?("Slot \(slotPaths.n): enumeration found 0 enabled tests; skipping shard workers")
         } else {
@@ -2034,7 +2215,9 @@ public struct SlotCoordinator: Sendable {
                 responseFiles.append(respPath)
             }
 
-            shardSummaries = try await withThrowingTaskGroup(of: TestShardSummary.self) { group in
+            let shardResults = try await withThrowingTaskGroup(
+                of: (TestShardSummary, [String: Double]).self
+            ) { group in
                 for (idx, plan) in shardPlans.enumerated() {
                     let lease = shardLeases[idx]
                     let responseFilePath = responseFiles[idx]
@@ -2071,7 +2254,7 @@ public struct SlotCoordinator: Sendable {
                             onStderr: onStderr
                         )
                         let parsed = acc.finish()
-                        return TestShardSummary(
+                        let summary = TestShardSummary(
                             shard: plan.shardIndex,
                             simulator: lease.udid,
                             simulatorName: lease.name,
@@ -2084,14 +2267,24 @@ public struct SlotCoordinator: Sendable {
                             logPath: shardLogPath,
                             failures: parsed.tests?.failures ?? []
                         )
+                        return (summary, parsed.suiteDurations)
                     }
                 }
 
-                var collected: [TestShardSummary] = []
+                var collected: [(TestShardSummary, [String: Double])] = []
                 for try await item in group {
                     collected.append(item)
                 }
-                return collected.sorted { $0.shard < $1.shard }
+                return collected.sorted { $0.0.shard < $1.0.shard }
+            }
+            shardSummaries = shardResults.map(\.0)
+            for (_, durations) in shardResults {
+                for (suite, dur) in durations {
+                    observedDurations[suite] = dur
+                }
+            }
+            if !observedDurations.isEmpty {
+                TestTimingsStore.mergeAndSave(observed: observedDurations, to: repo.testTimingsPath)
             }
         }
 
@@ -2205,6 +2398,7 @@ public struct SlotCoordinator: Sendable {
                 finalizeSeconds: finalizeEnd.timeIntervalSince(writeBackEnd),
                 handoutSeconds: endTime.timeIntervalSince(finalizeEnd)
             ),
+            affectedTargets: affectedTargets,
             products: handedOutProducts,
             logPath: buildLogPath
         )
@@ -2321,5 +2515,32 @@ public struct SlotCoordinator: Sendable {
             return URL(fileURLWithPath: raw).standardizedFileURL.path
         }
         return URL(fileURLWithPath: base).appendingPathComponent(raw).standardizedFileURL.path
+    }
+
+    private func loadPIFGraphForRepo(repo: RepoIdentity, primarySlot: SlotPaths, currentHead: String) -> PIFGraph? {
+        if let direct = PIFGraph.load(from: primarySlot.derivedData, slotSrc: primarySlot.src) {
+            return direct
+        }
+        let candidates = (1...max(1, config.slots))
+            .filter { $0 != primarySlot.n }
+            .map { n -> (n: Int, paths: SlotPaths, state: SlotState) in
+                let paths = repo.slotPaths(n)
+                return (n, paths, SlotState.loadMetadata(from: paths.state))
+            }
+            .sorted { lhs, rhs in
+                let lhsHeadMatch = lhs.state.head == currentHead
+                let rhsHeadMatch = rhs.state.head == currentHead
+                if lhsHeadMatch != rhsHeadMatch { return lhsHeadMatch }
+                let lhsUsed = lhs.state.usedAtEpochMs ?? 0
+                let rhsUsed = rhs.state.usedAtEpochMs ?? 0
+                if lhsUsed != rhsUsed { return lhsUsed > rhsUsed }
+                return lhs.n < rhs.n
+            }
+        for candidate in candidates {
+            if let graph = PIFGraph.load(from: candidate.paths.derivedData, slotSrc: candidate.paths.src) {
+                return graph
+            }
+        }
+        return nil
     }
 }

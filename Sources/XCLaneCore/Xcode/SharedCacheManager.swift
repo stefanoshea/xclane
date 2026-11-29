@@ -195,6 +195,115 @@ public enum SharedCacheManager {
         return result
     }
 
+    private static let nonOptimizedActions: Set<String> = [
+        "archive",
+        "install",
+        "exportArchive",
+        "clean",
+        "analyze",
+    ]
+
+    public static func injectOptimizationArgs(
+        into args: [String],
+        root: String,
+        config: UserConfig,
+        enableIndexStore: Bool? = nil,
+        disableSharedSDKCaches: Bool = false,
+        fastAgent: Bool? = nil,
+        createDirectories: Bool = true
+    ) -> [String] {
+        if XcodeBuildArgs.needsNoProject(args) {
+            return args
+        }
+        let actions = XcodeBuildArgs.extractActions(from: args)
+        if actions.contains(where: { nonOptimizedActions.contains($0) }) {
+            return args
+        }
+
+        var result = args
+
+        func appendSettingIfMissing(_ key: String, value: String) {
+            if !result.contains(where: { $0.hasPrefix("\(key)=") }) {
+                result.append("\(key)=\(value)")
+            }
+        }
+
+        let effectiveDisableIndexStore = enableIndexStore.map { !$0 } ?? config.disableIndexStore
+        if effectiveDisableIndexStore {
+            appendSettingIfMissing("COMPILER_INDEX_STORE_ENABLE", value: "NO")
+        }
+
+        if !disableSharedSDKCaches && config.shareSDKCaches {
+            let sharedRoot = URL(fileURLWithPath: XCLaneLayout.sharedSDKCachesDir(root: root))
+            appendSettingIfMissing("MODULE_CACHE_DIR", value: sharedRoot.appendingPathComponent("ModuleCache.noindex").path)
+            appendSettingIfMissing("SDK_STAT_CACHE_DIR", value: sharedRoot.appendingPathComponent("SDKStatCaches").path)
+            appendSettingIfMissing(
+                "SDK_EXPLICIT_MODULES_OUTPUT_PATH",
+                value: sharedRoot.appendingPathComponent("SDKExplicitPrecompiledModules").path
+            )
+        }
+
+        #if arch(arm64)
+        let callerSetArch = args.contains("-arch")
+            || args.contains(where: { $0.hasPrefix("ONLY_ACTIVE_ARCH=") || $0.hasPrefix("ARCHS=") })
+        if config.singleArchSimulator,
+           !callerSetArch,
+           hasGenericSimulatorDestination(in: args)
+        {
+            appendSettingIfMissing("ONLY_ACTIVE_ARCH", value: "YES")
+            appendSettingIfMissing("ARCHS", value: "arm64")
+        }
+        #endif
+
+        if fastAgent ?? config.fastAgentMode {
+            appendSettingIfMissing("GCC_GENERATE_DEBUGGING_SYMBOLS", value: "NO")
+            appendSettingIfMissing("ENABLE_DEBUG_DYLIB", value: "NO")
+            appendSettingIfMissing("VALIDATE_PRODUCT", value: "NO")
+            appendSettingIfMissing("DONT_RUN_SWIFT_STDLIB_TOOL", value: "YES")
+        }
+
+        if createDirectories {
+            ensureSharedSDKCacheDirectories(for: result, root: root, config: config, disableSharedSDKCaches: disableSharedSDKCaches)
+        }
+
+        return result
+    }
+
+    public static func ensureSharedSDKCacheDirectories(
+        for args: [String],
+        root: String,
+        config: UserConfig,
+        disableSharedSDKCaches: Bool = false
+    ) {
+        guard !disableSharedSDKCaches && config.shareSDKCaches else { return }
+        let fm = FileManager.default
+        let sharedRoot = URL(fileURLWithPath: XCLaneLayout.sharedSDKCachesDir(root: root))
+        let specs: [(key: String, path: String)] = [
+            ("MODULE_CACHE_DIR", sharedRoot.appendingPathComponent("ModuleCache.noindex").path),
+            ("SDK_STAT_CACHE_DIR", sharedRoot.appendingPathComponent("SDKStatCaches").path),
+            ("SDK_EXPLICIT_MODULES_OUTPUT_PATH", sharedRoot.appendingPathComponent("SDKExplicitPrecompiledModules").path),
+        ]
+        for (key, dirPath) in specs where args.contains("\(key)=\(dirPath)") {
+            try? fm.createDirectory(atPath: dirPath, withIntermediateDirectories: true)
+        }
+    }
+
+    private static func hasGenericSimulatorDestination(in args: [String]) -> Bool {
+        var i = 0
+        while i < args.count {
+            if args[i] == "-destination", i + 1 < args.count {
+                let dest = args[i + 1]
+                if dest.localizedCaseInsensitiveContains("generic/platform="),
+                   dest.localizedCaseInsensitiveContains("Simulator")
+                {
+                    return true
+                }
+            }
+            i += 1
+        }
+        return false
+    }
+
     public static func ensureCacheDirectories(
         for args: [String],
         repo: RepoIdentity,

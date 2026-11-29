@@ -89,7 +89,9 @@ def eval_live_incremental_build(xclane_bin: str, sandbox: Path) -> tuple[bool, s
 
 def eval_live_cross_slot_cas(xclane_bin: str, sandbox: Path) -> tuple[bool, str]:
     env = make_sandbox_env(sandbox)
-    _, wt1, wt2 = init_ios_worktree_repo(sandbox, file_count=20)
+    _, wt1, _ = init_ios_worktree_repo(sandbox, file_count=20)
+    wt_clean = sandbox / "wt-clean"
+    run_cmd(["git", "worktree", "add", "--detach", str(wt_clean), "HEAD"], cwd=wt1).check_returncode()
     base_args = [
         "-project", "BenchApp.xcodeproj", "-scheme", "BenchApp",
         "-destination", "generic/platform=iOS Simulator",
@@ -111,8 +113,8 @@ def eval_live_cross_slot_cas(xclane_bin: str, sandbox: Path) -> tuple[bool, str]
     if cas_bytes <= 0:
         return False, f"compilation-cache directory is empty ({cas_bytes} bytes)"
 
-    # Slot 2 cold build with shared CAS already warm from Slot 1
-    r2 = run_cmd([xclane_bin, "xcodebuild", "--from", str(wt2), "--slot", "2", "--no-yield", "--cache", "--json", "--"] + base_args, env=env, timeout=240)
+    # Slot 2 cold build from another clean worktree at the same HEAD verifies SWIFT_OTHER_PREFIX_MAPPINGS cross-slot Swift CAS hits
+    r2 = run_cmd([xclane_bin, "xcodebuild", "--from", str(wt_clean), "--slot", "2", "--no-yield", "--cache", "--json", "--"] + base_args, env=env, timeout=240)
     j2 = parse_json_output(r2)
     if r2.returncode != 0 or not j2.get("ok"):
         return False, f"Slot 2 CAS build failed: {j2}"
@@ -674,6 +676,83 @@ final class ShardXCSuiteB: XCTestCase {
         cleanup_sandbox_simulators(Path(env["XCLANE_HOME"]), baseline_udids)
 
 
+def eval_live_v05_optimizations_affected_and_profile(xclane_bin: str, sandbox: Path) -> tuple[bool, str]:
+    env = make_sandbox_env(sandbox)
+    baseline_udids = list_all_simulator_udids()
+    _, wt1, _ = init_ios_worktree_repo(sandbox, file_count=10)
+
+    try:
+        # 1. Default build populates shared-sdk caches, disables Index.noindex, and writes build.db + PIFCache
+        r1 = run_cmd(
+            [
+                xclane_bin, "xcodebuild", "--from", str(wt1), "--no-yield", "--json", "--",
+                "-project", "BenchApp.xcodeproj", "-scheme", "BenchApp", "test",
+            ],
+            env=env, timeout=240,
+        )
+        j1 = parse_json_output(r1)
+        if r1.returncode != 0 or not j1.get("ok"):
+            return False, f"Initial v0.5 test run failed: {j1}"
+
+        shared_sdk = Path(env["XCLANE_HOME"]) / "shared-sdk"
+        if not (shared_sdk / "ModuleCache.noindex").is_dir() or not (shared_sdk / "SDKStatCaches").is_dir():
+            return False, f"Expected shared-sdk cache directories under {shared_sdk}"
+
+        # Verify COMPILER_INDEX_STORE_ENABLE=NO worked (no Index.noindex/DataStore populated)
+        index_stores = list((Path(env["XCLANE_HOME"])).glob("**/slots/*/derivedData/Index.noindex/v*/DataStore"))
+        if any(p.exists() for p in index_stores):
+            return False, f"Index.noindex DataStore unexpectedly created despite default disableIndexStore=true: {index_stores}"
+
+        # 2. doctor --profile --json inspects build.db
+        doc = run_cmd([xclane_bin, "doctor", "--profile", "--json", "--from", str(wt1)], env=env, timeout=30)
+        doc_json = parse_json_output(doc)
+        prof = doc_json.get("data", {}).get("profile")
+        if doc.returncode != 0 or not prof or prof.get("tasksInLatestIteration", 0) <= 0 or not prof.get("topSlowestTasks"):
+            return False, f"Expected non-empty build.db profile from doctor --profile, got {doc_json}"
+
+        # 3. --affected with doc-only edit skips tests (0 impacted test targets)
+        (wt1 / "NOTES.md").write_text("docs change only\n")
+        r_doc = run_cmd(
+            [
+                xclane_bin, "xcodebuild", "--from", str(wt1), "--affected", "--no-yield", "--json", "--",
+                "-project", "BenchApp.xcodeproj", "-scheme", "BenchApp", "test",
+            ],
+            env=env, timeout=120,
+        )
+        j_doc = parse_json_output(r_doc)
+        if r_doc.returncode != 0 or not j_doc.get("ok"):
+            return False, f"--affected doc-only failed: {j_doc}"
+        d_doc = j_doc["data"]
+        if d_doc.get("affectedTargets") != [] or d_doc.get("timings", {}).get("commandSeconds", -1) != 0:
+            return False, f"Expected 0 affectedTargets and 0s commandSeconds for docs edit, got {d_doc}"
+
+        # 4. --affected + --fast-agent with failing test source change runs BenchAppTests and preserves file:line diagnostics
+        test_file = wt1 / "BenchAppTests" / "BenchAppTests.swift"
+        orig = test_file.read_text()
+        test_file.write_text(orig.replace("XCTAssertGreaterThan(BenchRegistry.total, 0)", "XCTAssertEqual(1, 2)"))
+        r_fail = run_cmd(
+            [
+                xclane_bin, "xcodebuild", "--from", str(wt1), "--affected", "--fast-agent", "--no-yield", "--json", "--",
+                "-project", "BenchApp.xcodeproj", "-scheme", "BenchApp", "test",
+            ],
+            env=env, timeout=180,
+        )
+        j_fail = parse_json_output(r_fail)
+        d_fail = j_fail.get("data", {})
+        if r_fail.returncode == 0 or d_fail.get("affectedTargets") != ["BenchAppTests"]:
+            return False, f"Expected failing run scoped to ['BenchAppTests'], got rc={r_fail.returncode}, data={d_fail}"
+        failures = (d_fail.get("tests") or {}).get("failures") or []
+        if not failures or not failures[0].get("file") or not failures[0].get("line"):
+            return False, f"--fast-agent failed to preserve test failure file:line diagnostic: {failures}"
+
+        return True, (
+            f"shared-sdk active, profile tasks={prof['tasksInLatestIteration']}, "
+            f"doc-skip=0s, --affected+--fast-agent preserved {Path(failures[0]['file']).name}:{failures[0]['line']}"
+        )
+    finally:
+        cleanup_sandbox_simulators(Path(env["XCLANE_HOME"]), baseline_udids)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run Layer 1 (live Xcode) & Layer 2 (chaos) evals for xclane.")
     repo_root = Path(__file__).resolve().parent.parent
@@ -695,6 +774,7 @@ def main():
         ("live_xcworkspace_multipackage_spm_and_testplan", lambda sb: eval_live_xcworkspace_multipackage_spm_and_testplan(xclane_bin, sb)),
         ("live_slots_warm", lambda sb: eval_live_slots_warm(xclane_bin, sb)),
         ("live_parallel_test_sharding", lambda sb: eval_live_parallel_test_sharding(xclane_bin, sb)),
+        ("live_v05_optimizations_affected_and_profile", lambda sb: eval_live_v05_optimizations_affected_and_profile(xclane_bin, sb)),
         ("live_gui_idle_no_false_positive", lambda sb: eval_live_gui_idle_no_false_positive(xclane_bin, sb)),
         ("chaos_sigkill_recovery", lambda sb: eval_chaos_sigkill_recovery(xclane_bin, sb)),
         ("chaos_mcp_eof_cleanup", lambda sb: eval_chaos_mcp_eof_cleanup(xclane_bin, sb)),

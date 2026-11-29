@@ -149,7 +149,11 @@ public enum TestSharder {
         return identifier
     }
 
-    public static func partition(tests: [String], shardCount: Int) -> [TestShardPlan] {
+    public static func partition(
+        tests: [String],
+        shardCount: Int,
+        suiteDurations: [String: Double] = [:]
+    ) -> [TestShardPlan] {
         guard !tests.isEmpty else { return [] }
         let k = max(1, min(shardCount, tests.count))
 
@@ -158,22 +162,46 @@ public enum TestSharder {
             suiteMap[suiteKey(for: id), default: []].append(id)
         }
 
+        func weightForSuite(_ key: String, testCount: Int) -> Double {
+            if let exact = suiteDurations[key], exact > 0 {
+                return max(exact, 0.05)
+            }
+            if let slash = key.firstIndex(of: "/") {
+                let shortName = String(key[key.index(after: slash)...])
+                if let byShort = suiteDurations[shortName], byShort > 0 {
+                    return max(byShort, 0.05)
+                }
+            }
+            return Double(testCount)
+        }
+
         var buckets: [[String]] = Array(repeating: [], count: k)
+        var bucketWeights: [Double] = Array(repeating: 0, count: k)
 
         if suiteMap.count >= k {
             let sortedSuites = suiteMap.sorted { lhs, rhs in
+                let lw = weightForSuite(lhs.key, testCount: lhs.value.count)
+                let rw = weightForSuite(rhs.key, testCount: rhs.value.count)
+                if lw != rw {
+                    return lw > rw
+                }
                 if lhs.value.count != rhs.value.count {
                     return lhs.value.count > rhs.value.count
                 }
                 return lhs.key < rhs.key
             }
 
-            for (_, suiteTests) in sortedSuites {
+            for (key, suiteTests) in sortedSuites {
                 var bestIdx = 0
-                for idx in 1..<k where buckets[idx].count < buckets[bestIdx].count {
-                    bestIdx = idx
+                for idx in 1..<k {
+                    if bucketWeights[idx] < bucketWeights[bestIdx]
+                        || (bucketWeights[idx] == bucketWeights[bestIdx] && buckets[idx].count < buckets[bestIdx].count)
+                    {
+                        bestIdx = idx
+                    }
                 }
                 buckets[bestIdx].append(contentsOf: suiteTests)
+                bucketWeights[bestIdx] += weightForSuite(key, testCount: suiteTests.count)
             }
         } else {
             let sortedTests = tests.sorted()
@@ -446,6 +474,7 @@ public enum TestSharder {
                 failures: failures
             ),
             shards: orderedShards,
+            affectedTargets: buildSummary.affectedTargets,
             products: buildSummary.products,
             logPath: buildSummary.logPath
         )

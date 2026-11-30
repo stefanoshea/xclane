@@ -67,6 +67,7 @@ public struct UserConfig: Codable, Sendable, Equatable {
     public var slots: Int
     public var maxConcurrent: Int
     public var waitSeconds: Int
+    public var warmSlotWaitSeconds: Int
     public var stallTimeoutSeconds: Int
     public var yieldToXcodeGUI: Bool
     public var guiLeaseTimeoutSeconds: Int
@@ -87,6 +88,7 @@ public struct UserConfig: Codable, Sendable, Equatable {
         slots: Int = 3,
         maxConcurrent: Int = 3,
         waitSeconds: Int = 3600,
+        warmSlotWaitSeconds: Int = 60,
         stallTimeoutSeconds: Int = 300,
         yieldToXcodeGUI: Bool = true,
         guiLeaseTimeoutSeconds: Int = 600,
@@ -106,6 +108,7 @@ public struct UserConfig: Codable, Sendable, Equatable {
         self.slots = slots
         self.maxConcurrent = maxConcurrent
         self.waitSeconds = waitSeconds
+        self.warmSlotWaitSeconds = warmSlotWaitSeconds
         self.stallTimeoutSeconds = stallTimeoutSeconds
         self.yieldToXcodeGUI = yieldToXcodeGUI
         self.guiLeaseTimeoutSeconds = guiLeaseTimeoutSeconds
@@ -127,6 +130,7 @@ public struct UserConfig: Codable, Sendable, Equatable {
         case slots
         case maxConcurrent
         case waitSeconds
+        case warmSlotWaitSeconds
         case stallTimeoutSeconds
         case yieldToXcodeGUI
         case guiLeaseTimeoutSeconds
@@ -149,6 +153,7 @@ public struct UserConfig: Codable, Sendable, Equatable {
         self.slots = try c.decodeIfPresent(Int.self, forKey: .slots) ?? 3
         self.maxConcurrent = try c.decodeIfPresent(Int.self, forKey: .maxConcurrent) ?? 3
         self.waitSeconds = try c.decodeIfPresent(Int.self, forKey: .waitSeconds) ?? 3600
+        self.warmSlotWaitSeconds = try c.decodeIfPresent(Int.self, forKey: .warmSlotWaitSeconds) ?? 60
         self.stallTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .stallTimeoutSeconds) ?? 300
         self.yieldToXcodeGUI = try c.decodeIfPresent(Bool.self, forKey: .yieldToXcodeGUI) ?? true
         self.guiLeaseTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .guiLeaseTimeoutSeconds) ?? 600
@@ -205,6 +210,9 @@ public struct UserConfig: Codable, Sendable, Equatable {
         }
         if waitSeconds < 0 {
             throw XCLaneError(.stateInvalid, "\(path): waitSeconds must be >= 0", details: ["path": path])
+        }
+        if warmSlotWaitSeconds < 0 {
+            throw XCLaneError(.stateInvalid, "\(path): warmSlotWaitSeconds must be >= 0", details: ["path": path])
         }
         if stallTimeoutSeconds < 0 {
             throw XCLaneError(.stateInvalid, "\(path): stallTimeoutSeconds must be >= 0", details: ["path": path])

@@ -292,7 +292,7 @@ struct HousekeepingAndPrepareTests {
         #expect(!afterList.contains(slot1.src))
     }
 
-    @Test("pruneCompilationCacheWithMetrics enforces 1x limit and reports before/after metrics")
+    @Test("pruneCompilationCacheWithMetrics preserves 1x..2x caches and resets only above 2x limit")
     func pruneOversizedCompilationCache() throws {
         let root = try makeTempDir("cas-prune")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -307,7 +307,7 @@ struct HousekeepingAndPrepareTests {
         let casDir = URL(fileURLWithPath: repo.compilationCacheDir)
         try fm.createDirectory(at: casDir, withIntermediateDirectories: true)
 
-        // Write a ~1.2 MB blob -> between 1x (1 MB) and 1.5x (1.5 MB)
+        // Write a ~1.2 MB blob -> between 1x (1 MB) and 2x (2 MB)
         let blob = casDir.appendingPathComponent("blob.bin")
         let payload = Data(repeating: 0x41, count: 1_250_000)
         try payload.write(to: blob)
@@ -315,11 +315,26 @@ struct HousekeepingAndPrepareTests {
         // Under 10 MB limit -> untouched, before == after
         let under = Housekeeping.pruneCompilationCacheWithMetrics(in: casDir.path, limitMB: 10)
         #expect(under.pruned == 0)
+        #expect(under.reset == false)
         #expect(under.beforeBytes > 1_048_576)
         #expect(under.afterBytes == under.beforeBytes)
         #expect(fm.fileExists(atPath: blob.path))
 
-        // Over 1 MB limit (between 1x and 1.5x) -> sweep enforces 1x limit and reports before/after sizes
+        // Between 1x and 2x (1.25 MB vs 1 MB limit) -> stays intact (no full reset)
+        let between = try #require(
+            Housekeeping.sweepIfDue(
+                root: root.path,
+                config: UserConfig(compilationCacheLimitMB: 1),
+                force: true
+            )
+        )
+        #expect(between.compilationCacheReset == false)
+        #expect(between.compilationCacheBytesAfter > 1_048_576)
+        #expect(fm.fileExists(atPath: blob.path))
+
+        // Over 2x limit (~2.5 MB vs 1 MB limit) -> safety-valve reset wipes entries and reports compilationCacheReset
+        let blob2 = casDir.appendingPathComponent("blob2.bin")
+        try payload.write(to: blob2)
         let report = try #require(
             Housekeeping.sweepIfDue(
                 root: root.path,
@@ -327,9 +342,11 @@ struct HousekeepingAndPrepareTests {
                 force: true
             )
         )
+        #expect(report.compilationCacheReset == true)
         #expect(report.prunedCacheItems == 1)
-        #expect(report.compilationCacheBytesBefore > 1_048_576)
+        #expect(report.compilationCacheBytesBefore > 2 * 1_048_576)
         #expect(report.compilationCacheBytesAfter == 0)
         #expect(!fm.fileExists(atPath: blob.path))
+        #expect(!fm.fileExists(atPath: blob2.path))
     }
 }

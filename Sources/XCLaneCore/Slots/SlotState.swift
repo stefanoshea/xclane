@@ -12,6 +12,9 @@ public struct SlotState: Codable, Sendable, Equatable {
     public var flavorCompiledCounts: [String: Int]
     public var prepared: [String: [String]]
     public var lastBuildArgs: [String]?
+    public var lastBuiltAtEpochMs: Int64?
+    public var lastCommandSeconds: Double?
+    public var lastCacheEnabled: Bool?
     public var files: [String: MirroredFileState]
 
     public init(
@@ -24,6 +27,9 @@ public struct SlotState: Codable, Sendable, Equatable {
         flavorCompiledCounts: [String: Int] = [:],
         prepared: [String: [String]] = [:],
         lastBuildArgs: [String]? = nil,
+        lastBuiltAtEpochMs: Int64? = nil,
+        lastCommandSeconds: Double? = nil,
+        lastCacheEnabled: Bool? = nil,
         files: [String: MirroredFileState] = [:]
     ) {
         self.source = source
@@ -35,6 +41,9 @@ public struct SlotState: Codable, Sendable, Equatable {
         self.flavorCompiledCounts = flavorCompiledCounts
         self.prepared = prepared
         self.lastBuildArgs = lastBuildArgs
+        self.lastBuiltAtEpochMs = lastBuiltAtEpochMs
+        self.lastCommandSeconds = lastCommandSeconds
+        self.lastCacheEnabled = lastCacheEnabled
         self.files = files
     }
 
@@ -48,6 +57,9 @@ public struct SlotState: Codable, Sendable, Equatable {
         case flavorCompiledCounts
         case prepared
         case lastBuildArgs
+        case lastBuiltAtEpochMs
+        case lastCommandSeconds
+        case lastCacheEnabled
         case files
     }
 
@@ -62,6 +74,9 @@ public struct SlotState: Codable, Sendable, Equatable {
         self.flavorCompiledCounts = try c.decodeIfPresent([String: Int].self, forKey: .flavorCompiledCounts) ?? [:]
         self.prepared = try c.decodeIfPresent([String: [String]].self, forKey: .prepared) ?? [:]
         self.lastBuildArgs = try c.decodeIfPresent([String].self, forKey: .lastBuildArgs)
+        self.lastBuiltAtEpochMs = try c.decodeIfPresent(Int64.self, forKey: .lastBuiltAtEpochMs)
+        self.lastCommandSeconds = try c.decodeIfPresent(Double.self, forKey: .lastCommandSeconds)
+        self.lastCacheEnabled = try c.decodeIfPresent(Bool.self, forKey: .lastCacheEnabled)
         self.files = try c.decodeIfPresent([String: MirroredFileState].self, forKey: .files) ?? [:]
     }
 
@@ -75,6 +90,9 @@ public struct SlotState: Codable, Sendable, Equatable {
         let flavorCompiledCounts: [String: Int]
         let prepared: [String: [String]]
         let lastBuildArgs: [String]?
+        let lastBuiltAtEpochMs: Int64?
+        let lastCommandSeconds: Double?
+        let lastCacheEnabled: Bool?
 
         init(fromDecoder decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -87,6 +105,9 @@ public struct SlotState: Codable, Sendable, Equatable {
             self.flavorCompiledCounts = try c.decodeIfPresent([String: Int].self, forKey: .flavorCompiledCounts) ?? [:]
             self.prepared = try c.decodeIfPresent([String: [String]].self, forKey: .prepared) ?? [:]
             self.lastBuildArgs = try c.decodeIfPresent([String].self, forKey: .lastBuildArgs)
+            self.lastBuiltAtEpochMs = try c.decodeIfPresent(Int64.self, forKey: .lastBuiltAtEpochMs)
+            self.lastCommandSeconds = try c.decodeIfPresent(Double.self, forKey: .lastCommandSeconds)
+            self.lastCacheEnabled = try c.decodeIfPresent(Bool.self, forKey: .lastCacheEnabled)
         }
 
         init(from decoder: Decoder) throws {
@@ -103,6 +124,9 @@ public struct SlotState: Codable, Sendable, Equatable {
             self.flavorCompiledCounts = state.flavorCompiledCounts
             self.prepared = state.prepared
             self.lastBuildArgs = state.lastBuildArgs
+            self.lastBuiltAtEpochMs = state.lastBuiltAtEpochMs
+            self.lastCommandSeconds = state.lastCommandSeconds
+            self.lastCacheEnabled = state.lastCacheEnabled
         }
 
         private enum CodingKeys: String, CodingKey {
@@ -115,6 +139,9 @@ public struct SlotState: Codable, Sendable, Equatable {
             case flavorCompiledCounts
             case prepared
             case lastBuildArgs
+            case lastBuiltAtEpochMs
+            case lastCommandSeconds
+            case lastCacheEnabled
         }
     }
 
@@ -147,6 +174,9 @@ public struct SlotState: Codable, Sendable, Equatable {
             flavorCompiledCounts: meta.flavorCompiledCounts,
             prepared: meta.prepared,
             lastBuildArgs: meta.lastBuildArgs,
+            lastBuiltAtEpochMs: meta.lastBuiltAtEpochMs,
+            lastCommandSeconds: meta.lastCommandSeconds,
+            lastCacheEnabled: meta.lastCacheEnabled,
             files: [:]
         )
     }

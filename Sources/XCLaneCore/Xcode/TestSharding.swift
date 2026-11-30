@@ -466,6 +466,7 @@ public enum TestSharder {
             flavorSwitched: buildSummary.flavorSwitched,
             previousFlavor: buildSummary.previousFlavor,
             cacheWarnings: buildSummary.cacheWarnings,
+            cacheReset: buildSummary.cacheReset,
             timings: buildSummary.timings,
             tests: TestSummary(
                 passed: passed,

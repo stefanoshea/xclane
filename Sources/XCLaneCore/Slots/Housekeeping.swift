@@ -11,35 +11,69 @@ public struct RepoRecord: Codable, Sendable, Equatable {
     }
 }
 
+public struct RepoCompilationCacheSweep: Codable, Sendable, Equatable {
+    public let repoDir: String
+    public let beforeBytes: Int64
+    public let afterBytes: Int64
+    public let pruned: Bool
+    public let reset: Bool
+
+    public init(
+        repoDir: String,
+        beforeBytes: Int64,
+        afterBytes: Int64,
+        pruned: Bool,
+        reset: Bool
+    ) {
+        self.repoDir = repoDir
+        self.beforeBytes = beforeBytes
+        self.afterBytes = afterBytes
+        self.pruned = pruned
+        self.reset = reset
+    }
+}
+
 public struct HousekeepingReport: Codable, Sendable, Equatable {
     public let removedOrphanRepos: [String]
     public let expiredSlots: [String]
+    public let releasedOrphanSlots: [String]
+    public let prunedDerivedDataSlots: [String]
     public let rotatedLogs: Int
     public let prunedSimulators: [String]
     public let prunedCacheItems: Int
     public let compilationCacheBytesBefore: Int64
     public let compilationCacheBytesAfter: Int64
+    public let compilationCacheReset: Bool
+    public let compilationCacheDetails: [RepoCompilationCacheSweep]
     public let prunedXCBuildDataCount: Int
     public let reclaimedXCBuildDataBytes: Int64
 
     public init(
         removedOrphanRepos: [String] = [],
         expiredSlots: [String] = [],
+        releasedOrphanSlots: [String] = [],
+        prunedDerivedDataSlots: [String] = [],
         rotatedLogs: Int = 0,
         prunedSimulators: [String] = [],
         prunedCacheItems: Int = 0,
         compilationCacheBytesBefore: Int64 = 0,
         compilationCacheBytesAfter: Int64 = 0,
+        compilationCacheReset: Bool = false,
+        compilationCacheDetails: [RepoCompilationCacheSweep] = [],
         prunedXCBuildDataCount: Int = 0,
         reclaimedXCBuildDataBytes: Int64 = 0
     ) {
         self.removedOrphanRepos = removedOrphanRepos
         self.expiredSlots = expiredSlots
+        self.releasedOrphanSlots = releasedOrphanSlots
+        self.prunedDerivedDataSlots = prunedDerivedDataSlots
         self.rotatedLogs = rotatedLogs
         self.prunedSimulators = prunedSimulators
         self.prunedCacheItems = prunedCacheItems
         self.compilationCacheBytesBefore = compilationCacheBytesBefore
         self.compilationCacheBytesAfter = compilationCacheBytesAfter
+        self.compilationCacheReset = compilationCacheReset
+        self.compilationCacheDetails = compilationCacheDetails
         self.prunedXCBuildDataCount = prunedXCBuildDataCount
         self.reclaimedXCBuildDataBytes = reclaimedXCBuildDataBytes
     }
@@ -48,6 +82,8 @@ public struct HousekeepingReport: Codable, Sendable, Equatable {
 public enum Housekeeping {
     public static let sweepIntervalSeconds: TimeInterval = 86_400
     public static let excessSlotIdleMs: Int64 = 86_400_000
+    public static let missingSourceDerivedDataIdleMs: Int64 = 86_400_000
+    public static let compilationCacheHardResetMultiplier: Int64 = 2
     public static let maxLogsPerRepo = 20
 
     private static let reservedRootEntries: Set<String> = [
@@ -126,10 +162,13 @@ public enum Housekeeping {
         let nowMs = Int64(now.timeIntervalSince1970 * 1000)
         var removedOrphans: [String] = []
         var expiredSlots: [String] = []
+        var releasedOrphanSlots: [String] = []
+        var prunedDerivedDataSlots: [String] = []
         var rotatedLogs = 0
         var prunedCacheItems = 0
         var totalCacheBefore: Int64 = 0
         var totalCacheAfter: Int64 = 0
+        var cacheDetails: [RepoCompilationCacheSweep] = []
         var prunedXCBuildDataCount = 0
         var reclaimedXCBuildDataBytes: Int64 = 0
 
@@ -173,10 +212,56 @@ public enum Housekeeping {
                         if (try? removeSlotAtomically(repo: repoIdentity, slotNumber: n)) == true {
                             expiredSlots.append("\(entry)#\(n)")
                         }
+                        continue
                     }
                 } else if let dormantMs, let lastUsed = state.usedAtEpochMs, lastUsed > 0, nowMs - lastUsed > dormantMs {
                     if (try? removeSlotAtomically(repo: repoIdentity, slotNumber: n)) == true {
                         expiredSlots.append("\(entry)#\(n)")
+                    }
+                    continue
+                }
+
+                // Detach slots whose linked worktree was deleted, and clear stale DerivedData after 24h idle.
+                let sourceMissingPrecheck: Bool = {
+                    if let src = state.source, !src.isEmpty {
+                        return !fm.fileExists(atPath: src)
+                    }
+                    return false
+                }()
+                let unownedDerivedDataPrecheck = (state.source == nil && state.head != nil && fm.fileExists(atPath: paths.derivedData))
+                if sourceMissingPrecheck || unownedDerivedDataPrecheck {
+                    if let held = KernelLock.tryAcquire(
+                        lockPath: paths.lock,
+                        ownerPath: paths.owner,
+                        label: "xclane-housekeeping-orphan-wt"
+                    ) {
+                        defer { held.release() }
+                        var updated = SlotState.loadMetadata(from: paths.state)
+                        if let src = updated.source, !src.isEmpty {
+                            // Re-validate under lock in case another build rebound this slot concurrently.
+                            guard !fm.fileExists(atPath: src) else {
+                                continue
+                            }
+                            updated.source = nil
+                            let lastUsed = updated.usedAtEpochMs ?? 0
+                            if lastUsed > 0,
+                               nowMs - lastUsed > missingSourceDerivedDataIdleMs,
+                               clearSlotDerivedData(paths: paths, state: &updated, fileManager: fm)
+                            {
+                                prunedDerivedDataSlots.append("\(entry)#\(n)")
+                            }
+                            try? updated.saveMetadata(to: paths.state)
+                            releasedOrphanSlots.append("\(entry)#\(n)")
+                        } else if updated.head != nil {
+                            let lastUsed = updated.usedAtEpochMs ?? 0
+                            if lastUsed > 0,
+                               nowMs - lastUsed > missingSourceDerivedDataIdleMs,
+                               clearSlotDerivedData(paths: paths, state: &updated, fileManager: fm)
+                            {
+                                try? updated.saveMetadata(to: paths.state)
+                                prunedDerivedDataSlots.append("\(entry)#\(n)")
+                            }
+                        }
                     }
                 }
             }
@@ -192,6 +277,18 @@ public enum Housekeeping {
                 prunedCacheItems += casMetrics.pruned
                 totalCacheBefore += casMetrics.beforeBytes
                 totalCacheAfter += casMetrics.afterBytes
+                if casMetrics.pruned > 0 || casMetrics.reset {
+                    let normRepoDir = URL(fileURLWithPath: repoDir).standardizedFileURL.path
+                    cacheDetails.append(
+                        RepoCompilationCacheSweep(
+                            repoDir: normRepoDir,
+                            beforeBytes: casMetrics.beforeBytes,
+                            afterBytes: casMetrics.afterBytes,
+                            pruned: casMetrics.pruned > 0,
+                            reset: casMetrics.reset
+                        )
+                    )
+                }
             } else {
                 let currentCasBytes = directoryPhysicalSizeBytes(at: repoIdentity.compilationCacheDir) ?? 0
                 totalCacheBefore += currentCasBytes
@@ -229,11 +326,15 @@ public enum Housekeeping {
         return HousekeepingReport(
             removedOrphanRepos: removedOrphans,
             expiredSlots: expiredSlots,
+            releasedOrphanSlots: releasedOrphanSlots,
+            prunedDerivedDataSlots: prunedDerivedDataSlots,
             rotatedLogs: rotatedLogs,
             prunedSimulators: prunedSims,
             prunedCacheItems: prunedCacheItems,
             compilationCacheBytesBefore: totalCacheBefore,
             compilationCacheBytesAfter: totalCacheAfter,
+            compilationCacheReset: cacheDetails.contains(where: \.reset),
+            compilationCacheDetails: cacheDetails,
             prunedXCBuildDataCount: prunedXCBuildDataCount,
             reclaimedXCBuildDataBytes: reclaimedXCBuildDataBytes
         )
@@ -435,16 +536,16 @@ public enum Housekeeping {
     public static func pruneCompilationCacheWithMetrics(
         in cacheDir: String,
         limitMB: Int
-    ) -> (pruned: Int, beforeBytes: Int64, afterBytes: Int64) {
+    ) -> (pruned: Int, reset: Bool, beforeBytes: Int64, afterBytes: Int64) {
         let fm = FileManager.default
         let initialSize = directoryPhysicalSizeBytes(at: cacheDir) ?? 0
         guard limitMB > 0, fm.fileExists(atPath: cacheDir) else {
-            return (0, initialSize, initialSize)
+            return (0, false, initialSize, initialSize)
         }
 
         let limitBytes = Int64(limitMB) * 1024 * 1024
         guard initialSize > limitBytes else {
-            return (0, initialSize, initialSize)
+            return (0, false, initialSize, initialSize)
         }
 
         if let xcrunPath = ProcessRunner.resolveExecutable("xcrun", env: ProcessInfo.processInfo.environment) {
@@ -455,18 +556,24 @@ public enum Housekeeping {
         }
 
         let afterPruneSize = directoryPhysicalSizeBytes(at: cacheDir) ?? 0
-        if afterPruneSize > limitBytes {
+        let hardResetThreshold = limitBytes.multipliedReportingOverflow(by: compilationCacheHardResetMultiplier).overflow
+            ? Int64.max
+            : limitBytes * compilationCacheHardResetMultiplier
+        var didReset = false
+        if afterPruneSize > hardResetThreshold {
             if let entries = try? fm.contentsOfDirectory(atPath: cacheDir) {
                 for entry in entries {
                     let full = URL(fileURLWithPath: cacheDir).appendingPathComponent(entry).path
-                    try? fm.removeItem(atPath: full)
+                    if (try? fm.removeItem(atPath: full)) != nil {
+                        didReset = true
+                    }
                 }
             }
         }
 
         let finalSize = directoryPhysicalSizeBytes(at: cacheDir) ?? 0
-        let pruned = finalSize < initialSize ? 1 : 0
-        return (pruned, initialSize, finalSize)
+        let pruned = (didReset || finalSize < initialSize) ? 1 : 0
+        return (pruned, didReset, initialSize, finalSize)
     }
 
     public static func directoryPhysicalSizeBytes(at path: String) -> Int64? {
@@ -496,6 +603,24 @@ public enum Housekeeping {
             }
         }
         return total
+    }
+
+    @discardableResult
+    private static func clearSlotDerivedData(
+        paths: SlotPaths,
+        state: inout SlotState,
+        fileManager fm: FileManager
+    ) -> Bool {
+        guard fm.fileExists(atPath: paths.derivedData) else {
+            return false
+        }
+        try? fm.removeItem(atPath: paths.derivedData)
+        state.buildFlavor = nil
+        state.flavorCompiledCounts = [:]
+        state.lastBuiltAtEpochMs = nil
+        state.lastCacheEnabled = nil
+        state.packageResolvedHash = nil
+        return true
     }
 
     private static func hasAnyHeldSlot(in repoDir: String) -> Bool {

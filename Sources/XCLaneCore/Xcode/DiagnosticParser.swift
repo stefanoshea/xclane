@@ -108,6 +108,7 @@ public struct BuildSummary: Codable, Sendable, Equatable {
     public let flavorSwitched: Bool?
     public let previousFlavor: BuildFlavor?
     public let cacheWarnings: [String]
+    public let cacheReset: Bool?
     public let timings: BuildTimings?
     public let tests: TestSummary?
     public let shards: [TestShardSummary]?
@@ -132,6 +133,7 @@ public struct BuildSummary: Codable, Sendable, Equatable {
         flavorSwitched: Bool? = nil,
         previousFlavor: BuildFlavor? = nil,
         cacheWarnings: [String] = [],
+        cacheReset: Bool? = nil,
         timings: BuildTimings? = nil,
         tests: TestSummary? = nil,
         shards: [TestShardSummary]? = nil,
@@ -155,6 +157,7 @@ public struct BuildSummary: Codable, Sendable, Equatable {
         self.flavorSwitched = flavorSwitched
         self.previousFlavor = previousFlavor
         self.cacheWarnings = cacheWarnings
+        self.cacheReset = cacheReset
         self.timings = timings
         self.tests = tests
         self.shards = shards

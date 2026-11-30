@@ -184,18 +184,25 @@ struct XCLaneCLI {
                 if let wt = report.repoWorktree {
                     writeStdoutLine("repo: \(wt)")
                     for slot in report.slots {
-                        let stateDesc = slot.busy ? "BUSY" : (slot.head != nil ? "warm" : "cold")
-                        let sizeStr = slot.sizeBytes.map { " (\($0 / (1024 * 1024)) MB)" } ?? ""
-                        writeStdoutLine("  slot \(slot.slot): \(stateDesc)\(sizeStr) source=\(slot.source ?? "-")")
+                        writeStdoutLine("  " + formatSlotLine(slot))
                     }
                 }
                 if !report.simulators.isEmpty {
                     writeStdoutLine("simulators: \(report.simulators.count) managed")
                 }
                 if let storage = report.storage {
-                    let mb = { (bytes: Int64) in bytes / (1024 * 1024) }
+                    let mb = { (bytes: Int64) in (bytes + (512 * 1024)) / (1024 * 1024) }
+                    var cacheParts = [
+                        "compilation=\(mb(storage.compilationCachePhysicalBytes)) MB",
+                        "packages=\(mb(storage.packageCachePhysicalBytes)) MB",
+                        "sourcePackagesSnapshot=\(mb(storage.sourcePackagesSnapshotPhysicalBytes)) MB",
+                        "dsym=\(mb(storage.dsymCachePhysicalBytes)) MB",
+                    ]
+                    if mb(storage.otherCachePhysicalBytes) > 0 {
+                        cacheParts.append("other=\(mb(storage.otherCachePhysicalBytes)) MB")
+                    }
                     writeStdoutLine(
-                        "storage (physical): slots=\(mb(storage.slotsPhysicalBytes)) MB, cache=\(mb(storage.cachePhysicalBytes)) MB (compilation=\(mb(storage.compilationCachePhysicalBytes)) MB, packages=\(mb(storage.packageCachePhysicalBytes)) MB), sharedSDK=\(mb(storage.sharedSDKCachePhysicalBytes)) MB, logs=\(mb(storage.logsPhysicalBytes)) MB, simulators=\(mb(storage.simulatorsPhysicalBytes)) MB, total=\(mb(storage.totalPhysicalBytes)) MB"
+                        "storage (physical): slots=\(mb(storage.slotsPhysicalBytes)) MB, cache=\(mb(storage.cachePhysicalBytes)) MB (\(cacheParts.joined(separator: ", "))), sharedSDK=\(mb(storage.sharedSDKCachePhysicalBytes)) MB, logs=\(mb(storage.logsPhysicalBytes)) MB, simulators=\(mb(storage.simulatorsPhysicalBytes)) MB, total=\(mb(storage.totalPhysicalBytes)) MB"
                     )
                 }
             }
@@ -211,9 +218,7 @@ struct XCLaneCLI {
                     writeStdoutLine(SuccessEnvelope(data: slots, summary: "\(slots.count) slot(s)").jsonString())
                 } else {
                     for slot in slots {
-                        let stateDesc = slot.busy ? "BUSY" : (slot.head != nil ? "warm" : "cold")
-                        let sizeStr = slot.sizeBytes.map { " (\($0 / (1024 * 1024)) MB)" } ?? ""
-                        writeStdoutLine("slot \(slot.slot): \(stateDesc)\(sizeStr) source=\(slot.source ?? "-")")
+                        writeStdoutLine(formatSlotLine(slot))
                     }
                 }
                 return 0
@@ -238,7 +243,11 @@ struct XCLaneCLI {
                     writeStdoutLine(SuccessEnvelope(data: report, summary: "Prune complete").jsonString())
                 } else {
                     writeStdoutLine("Pruned \(report.removedOrphanRepos.count) orphan repo(s), \(report.expiredSlots.count) slot(s), \(report.rotatedLogs) old log(s), \(report.prunedCacheItems) stale cache item(s), \(report.prunedSimulators.count) simulator(s), \(report.prunedXCBuildDataCount) stale .xcbuilddata dir(s) (\(Housekeeping.formatByteSize(report.reclaimedXCBuildDataBytes)))")
-                    writeStdoutLine("Compilation cache: \(Housekeeping.formatByteSize(report.compilationCacheBytesBefore)) -> \(Housekeeping.formatByteSize(report.compilationCacheBytesAfter)) (limit: \(coordinator.config.compilationCacheLimitMB) MB/repo)")
+                    if !report.releasedOrphanSlots.isEmpty || !report.prunedDerivedDataSlots.isEmpty {
+                        writeStdoutLine("Orphan-worktree slots: detached \(report.releasedOrphanSlots.count), cleared DerivedData on \(report.prunedDerivedDataSlots.count)")
+                    }
+                    let resetTag = report.compilationCacheReset ? " [RESET]" : ""
+                    writeStdoutLine("Compilation cache: \(Housekeeping.formatByteSize(report.compilationCacheBytesBefore)) -> \(Housekeeping.formatByteSize(report.compilationCacheBytesAfter)) (limit: \(coordinator.config.compilationCacheLimitMB) MB/repo)\(resetTag)")
                 }
                 return 0
             case .warm(let opts):
@@ -1363,6 +1372,9 @@ struct XCLaneCLI {
         if !summary.cacheWarnings.isEmpty {
             writeStdoutLine("cache warnings: \(summary.cacheWarnings.count)")
         }
+        if summary.cacheReset == true {
+            writeStdoutLine("cache reset: true (shared compilation cache exceeded 2x limit and was reset)")
+        }
         if let t = summary.timings {
             writeStdoutLine(String(
                 format: "timings: setup=%.2fs acquire=%.2fs checkout=%.2fs sync=%.2fs prepare=%.2fs bootstrap=%.2fs cmd=%.2fs writeBack=%.2fs finalize=%.2fs handout=%.2fs",
@@ -1373,6 +1385,52 @@ struct XCLaneCLI {
         if let logPath = summary.logPath {
             writeStdoutLine("log: \(logPath)")
         }
+    }
+
+    private static func formatSlotLine(_ slot: SlotInfo, now: Date = Date()) -> String {
+        let stateDesc: String
+        if slot.busy {
+            if let scheme = slot.buildFlavor?.scheme, !scheme.isEmpty {
+                let mode = (slot.lastCacheEnabled == true) ? " --cache" : ""
+                stateDesc = "BUSY (\(scheme)\(mode))"
+            } else {
+                stateDesc = "BUSY"
+            }
+        } else if slot.status == "cold" {
+            stateDesc = "cold"
+        } else if slot.status == "synced" {
+            stateDesc = "synced, not built"
+        } else {
+            var parts: [String] = []
+            if let scheme = slot.buildFlavor?.scheme, !scheme.isEmpty {
+                let mode = (slot.lastCacheEnabled == true) ? " --cache" : ""
+                parts.append("\(scheme)\(mode)")
+            } else if slot.lastCacheEnabled == true {
+                parts.append("--cache")
+            }
+            if let ageMs = slot.lastBuiltAtEpochMs ?? slot.usedAtEpochMs {
+                parts.append(formatRelativeAge(epochMs: ageMs, now: now))
+            }
+            stateDesc = parts.isEmpty ? "warm" : "warm (\(parts.joined(separator: ", ")))"
+        }
+        let sizeStr = slot.sizeBytes.map { " (\($0 / (1024 * 1024)) MB)" } ?? ""
+        let sourceStr: String
+        if let src = slot.source, !src.isEmpty {
+            sourceStr = src + (slot.sourceMissing ? " (source missing)" : "")
+        } else if slot.head != nil {
+            sourceStr = "- (free)"
+        } else {
+            sourceStr = "-"
+        }
+        return "slot \(slot.slot): \(stateDesc)\(sizeStr) source=\(sourceStr)"
+    }
+
+    private static func formatRelativeAge(epochMs: Int64, now: Date = Date()) -> String {
+        let elapsed = max(0, Int(now.timeIntervalSince1970) - Int(epochMs / 1000))
+        if elapsed < 60 { return "just now" }
+        if elapsed < 3600 { return "\(elapsed / 60)m ago" }
+        if elapsed < 86_400 { return "\(elapsed / 3600)h ago" }
+        return "\(elapsed / 86_400)d ago"
     }
 
     private static func writeStdoutLine(_ line: String) {

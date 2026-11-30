@@ -3,10 +3,15 @@ import Foundation
 public struct SlotInfo: Codable, Sendable, Equatable {
     public let slot: Int
     public let busy: Bool
+    public let status: String
     public let holder: LockOwner?
     public let source: String?
+    public let sourceMissing: Bool
     public let head: String?
     public let usedAtEpochMs: Int64?
+    public let lastBuiltAtEpochMs: Int64?
+    public let lastCommandSeconds: Double?
+    public let lastCacheEnabled: Bool?
     public let buildFlavor: BuildFlavor?
     public let dirtyCount: Int
     public let sizeBytes: Int64?
@@ -14,20 +19,30 @@ public struct SlotInfo: Codable, Sendable, Equatable {
     public init(
         slot: Int,
         busy: Bool,
+        status: String? = nil,
         holder: LockOwner?,
         source: String?,
+        sourceMissing: Bool = false,
         head: String?,
         usedAtEpochMs: Int64?,
+        lastBuiltAtEpochMs: Int64? = nil,
+        lastCommandSeconds: Double? = nil,
+        lastCacheEnabled: Bool? = nil,
         buildFlavor: BuildFlavor?,
         dirtyCount: Int,
         sizeBytes: Int64? = nil
     ) {
         self.slot = slot
         self.busy = busy
+        self.status = status ?? (busy ? "busy" : (head == nil ? "cold" : (buildFlavor == nil ? "synced" : "warm")))
         self.holder = holder
         self.source = source
+        self.sourceMissing = sourceMissing
         self.head = head
         self.usedAtEpochMs = usedAtEpochMs
+        self.lastBuiltAtEpochMs = lastBuiltAtEpochMs
+        self.lastCommandSeconds = lastCommandSeconds
+        self.lastCacheEnabled = lastCacheEnabled
         self.buildFlavor = buildFlavor
         self.dirtyCount = dirtyCount
         self.sizeBytes = sizeBytes
@@ -39,6 +54,9 @@ public struct StorageBreakdown: Codable, Sendable, Equatable {
     public let cachePhysicalBytes: Int64
     public let compilationCachePhysicalBytes: Int64
     public let packageCachePhysicalBytes: Int64
+    public let sourcePackagesSnapshotPhysicalBytes: Int64
+    public let dsymCachePhysicalBytes: Int64
+    public let otherCachePhysicalBytes: Int64
     public let sharedSDKCachePhysicalBytes: Int64
     public let logsPhysicalBytes: Int64
     public let simulatorsPhysicalBytes: Int64
@@ -49,6 +67,9 @@ public struct StorageBreakdown: Codable, Sendable, Equatable {
         cachePhysicalBytes: Int64,
         compilationCachePhysicalBytes: Int64 = 0,
         packageCachePhysicalBytes: Int64 = 0,
+        sourcePackagesSnapshotPhysicalBytes: Int64 = 0,
+        dsymCachePhysicalBytes: Int64 = 0,
+        otherCachePhysicalBytes: Int64? = nil,
         sharedSDKCachePhysicalBytes: Int64 = 0,
         logsPhysicalBytes: Int64,
         simulatorsPhysicalBytes: Int64
@@ -57,6 +78,13 @@ public struct StorageBreakdown: Codable, Sendable, Equatable {
         self.cachePhysicalBytes = cachePhysicalBytes
         self.compilationCachePhysicalBytes = compilationCachePhysicalBytes
         self.packageCachePhysicalBytes = packageCachePhysicalBytes
+        self.sourcePackagesSnapshotPhysicalBytes = sourcePackagesSnapshotPhysicalBytes
+        self.dsymCachePhysicalBytes = dsymCachePhysicalBytes
+        let knownCache = compilationCachePhysicalBytes
+            + packageCachePhysicalBytes
+            + sourcePackagesSnapshotPhysicalBytes
+            + dsymCachePhysicalBytes
+        self.otherCachePhysicalBytes = otherCachePhysicalBytes ?? max(0, cachePhysicalBytes - knownCache)
         self.sharedSDKCachePhysicalBytes = sharedSDKCachePhysicalBytes
         self.logsPhysicalBytes = logsPhysicalBytes
         self.simulatorsPhysicalBytes = simulatorsPhysicalBytes
@@ -456,6 +484,7 @@ public struct SlotCoordinator: Sendable {
             forceCache: request.forceCache,
             createDirectories: false
         )
+        let currentCacheEnabled = !request.noCache && argsWithCache.contains("COMPILATION_CACHE_ENABLE_CACHING=YES")
         let argsWithOpt = SharedCacheManager.injectOptimizationArgs(
             into: argsWithCache,
             root: root,
@@ -480,7 +509,11 @@ public struct SlotCoordinator: Sendable {
         let shouldYield = !request.noYield && config.yieldToXcodeGUI
 
         // 1) Daily housekeeping sweep
-        Housekeeping.sweepIfDue(root: root, config: config)
+        let didResetCache = await runDailySweepAndReport(
+            repo: repo,
+            reportCacheEvents: currentCacheEnabled,
+            onStatus: onStatus
+        )
         let setupEnd = Date()
 
         // 2) Xcode GUI Yield Gate
@@ -519,7 +552,10 @@ public struct SlotCoordinator: Sendable {
         )
         defer { slotLock.release() }
         let acquireEnd = Date()
-        onStatus?("Slot \(slotPaths.n) acquired (\(initialState.head == nil ? "cold" : "warm"))")
+        let acquireLabel = initialState.head == nil
+            ? "cold"
+            : (initialState.buildFlavor == nil ? "synced, not built" : "warm")
+        onStatus?("Slot \(slotPaths.n) acquired (\(acquireLabel))")
 
         // 5) Ensure locked detached git worktree, sync files, save state, run PrepareRunner
         let isWarmSlot = (initialState.head != nil)
@@ -556,7 +592,6 @@ public struct SlotCoordinator: Sendable {
         state.head = head
         state.usedAtEpochMs = Int64(Date().timeIntervalSince1970 * 1000)
         state.dirtyPaths = Array(currentDirty).sorted()
-        state.buildFlavor = previewRewritten.flavor
         try state.saveMetadata(to: slotPaths.state)
         if syncResult.manifestMutated || !FileManager.default.fileExists(atPath: slotPaths.manifest) {
             try SlotState.saveManifest(state.files, to: slotPaths.manifest)
@@ -576,6 +611,11 @@ public struct SlotCoordinator: Sendable {
             onStatus?(
                 "Slot \(slotPaths.n): switched build flavor (\(flavorChangeDesc)); shared modules may rebuild"
             )
+            if let prevCache = initialState.lastCacheEnabled, prevCache != currentCacheEnabled {
+                onStatus?(
+                    "Slot \(slotPaths.n): switched cache mode (\(prevCache ? "--cache" : "default") -> \(currentCacheEnabled ? "--cache" : "default")); full rebuild expected — stick to one cache mode per repo to avoid duplicate DerivedData"
+                )
+            }
         }
 
         // Never pass XCLANE_WORKTREE into xcodebuild (Xcode hashes env into build plans),
@@ -692,6 +732,7 @@ public struct SlotCoordinator: Sendable {
                                 syncedFiles: syncResult.copied,
                                 compiledSwiftFiles: 0,
                                 warningsComplete: true,
+                                cacheReset: didResetCache ? true : nil,
                                 timings: emptyTimings,
                                 tests: TestSummary(passed: 0, failed: 0, skipped: 0, failures: []),
                                 affectedTargets: []
@@ -759,6 +800,8 @@ public struct SlotCoordinator: Sendable {
                 postSyncNs: postSyncNs,
                 rewritten: rewritten,
                 previousFlavor: previousFlavor,
+                currentCacheEnabled: currentCacheEnabled,
+                didResetCache: didResetCache,
                 affectedTargets: resolvedAffectedTargets,
                 finalArgs: finalArgs,
                 env: env,
@@ -952,39 +995,20 @@ public struct SlotCoordinator: Sendable {
             try? SlotState.saveManifest(state.files, to: slotPaths.manifest)
         }
 
-        var postBuildStateChanged = !writeBackResult.returned.isEmpty || !writeBackResult.deleted.isEmpty
-        if processOut.exitCode == 0 {
-            let postPkg = SharedCacheManager.computePackageResolvedHash(
-                in: slotPaths.src,
-                containerRelPath: rewritten.containerRelativePath,
-                slotCwd: rewritten.cwd
-            )
-            if let postHash = postPkg.hash, state.packageResolvedHash != postHash {
-                state.packageResolvedHash = postHash
-                postBuildStateChanged = true
-            }
-            if prevFlavorCompiled == nil || parsed.compiledSwiftFiles > (prevFlavorCompiled ?? -1) {
-                state.flavorCompiledCounts[flavorKey] = parsed.compiledSwiftFiles
-                postBuildStateChanged = true
-            }
-            if let canonicalWarm = XcodeBuildArgs.canonicalWarmArgs(
-                from: request.args,
-                cwd: request.cwd,
-                worktree: repo.worktree
-            ), state.lastBuildArgs != canonicalWarm {
-                state.lastBuildArgs = canonicalWarm
-                postBuildStateChanged = true
-            }
-            SharedCacheManager.refreshSourcePackagesSnapshotIfNeeded(
-                repo: repo,
-                sourceSlot: slotPaths,
-                packageResolvedHash: postPkg.hash
-            )
-        }
-        if postBuildStateChanged {
-            state.usedAtEpochMs = Int64(Date().timeIntervalSince1970 * 1000)
-            try? state.saveMetadata(to: slotPaths.state)
-        }
+        finalizeSlotStateAfterBuild(
+            buildSucceeded: processOut.exitCode == 0,
+            state: &state,
+            slotPaths: slotPaths,
+            repo: repo,
+            rewritten: rewritten,
+            rawArgs: request.args,
+            cwd: request.cwd,
+            currentCacheEnabled: currentCacheEnabled,
+            commandSeconds: commandEnd.timeIntervalSince(bootstrapEnd),
+            compiledSwiftFiles: parsed.compiledSwiftFiles,
+            prevFlavorCompiled: prevFlavorCompiled,
+            writeBackChanged: !writeBackResult.returned.isEmpty || !writeBackResult.deleted.isEmpty
+        )
         let finalizeEnd = Date()
 
         var handedOutProducts: [String] = []
@@ -1070,6 +1094,7 @@ public struct SlotCoordinator: Sendable {
             flavorSwitched: buildMeta.flavorSwitched,
             previousFlavor: buildMeta.previousFlavor,
             cacheWarnings: parsed.cacheWarnings,
+            cacheReset: didResetCache ? true : nil,
             timings: timings,
             tests: parsed.tests,
             affectedTargets: resolvedAffectedTargets,
@@ -1105,7 +1130,7 @@ public struct SlotCoordinator: Sendable {
         let shouldYield = !request.noYield && config.yieldToXcodeGUI
 
         // 1) Daily housekeeping sweep
-        Housekeeping.sweepIfDue(root: root, config: config)
+        _ = await runDailySweepAndReport(repo: repo, reportCacheEvents: false, onStatus: onStatus)
         let setupEnd = Date()
 
         // 2) Xcode GUI Yield Gate
@@ -1238,6 +1263,12 @@ public struct SlotCoordinator: Sendable {
         {
             try? SlotState.saveManifest(state.files, to: slotPaths.manifest)
             state.usedAtEpochMs = Int64(Date().timeIntervalSince1970 * 1000)
+            if state.lastCommandSeconds == nil {
+                state.lastCommandSeconds = commandEnd.timeIntervalSince(bootstrapEnd)
+            }
+            try? state.saveMetadata(to: slotPaths.state)
+        } else if state.lastCommandSeconds == nil {
+            state.lastCommandSeconds = commandEnd.timeIntervalSince(bootstrapEnd)
             try? state.saveMetadata(to: slotPaths.state)
         }
 
@@ -1296,6 +1327,8 @@ public struct SlotCoordinator: Sendable {
             let cacheBytes = repo.flatMap { Housekeeping.directoryPhysicalSizeBytes(at: $0.cacheDir) } ?? 0
             let compilationCacheBytes = repo.flatMap { Housekeeping.directoryPhysicalSizeBytes(at: $0.compilationCacheDir) } ?? 0
             let packageCacheBytes = repo.flatMap { Housekeeping.directoryPhysicalSizeBytes(at: $0.packageCacheDir) } ?? 0
+            let sourcePackagesSnapshotBytes = repo.flatMap { Housekeeping.directoryPhysicalSizeBytes(at: $0.sourcePackagesSnapshotDir) } ?? 0
+            let dsymCacheBytes = repo.flatMap { Housekeeping.directoryPhysicalSizeBytes(at: $0.dsymCacheDir) } ?? 0
             let logsBytes = repo.flatMap { Housekeeping.directoryPhysicalSizeBytes(at: $0.logsDir) } ?? 0
             let devicesRoot = URL(fileURLWithPath: XCLaneLayout.effectiveHome())
                 .appendingPathComponent("Library/Developer/CoreSimulator/Devices")
@@ -1311,6 +1344,8 @@ public struct SlotCoordinator: Sendable {
                 cachePhysicalBytes: cacheBytes,
                 compilationCachePhysicalBytes: compilationCacheBytes,
                 packageCachePhysicalBytes: packageCacheBytes,
+                sourcePackagesSnapshotPhysicalBytes: sourcePackagesSnapshotBytes,
+                dsymCachePhysicalBytes: dsymCacheBytes,
                 sharedSDKCachePhysicalBytes: sharedSDKBytes,
                 logsPhysicalBytes: logsBytes,
                 simulatorsPhysicalBytes: simsBytes
@@ -1344,11 +1379,13 @@ public struct SlotCoordinator: Sendable {
         var numbers = Set(1...max(1, config.slots))
         numbers.formUnion(Housekeeping.existingSlotNumbers(in: repo))
 
+        let fm = FileManager.default
         return numbers.sorted().map { n in
             let paths = repo.slotPaths(n)
             let state = SlotState.loadMetadata(from: paths.state)
             let busy = KernelLock.isHeld(lockPath: paths.lock)
             let holder = busy ? KernelLock.holder(lockPath: paths.lock, ownerPath: paths.owner) : nil
+            let sourceMissing = state.source.map { !$0.isEmpty && !fm.fileExists(atPath: $0) } ?? false
             let sizeBytes: Int64? = sizes ? Housekeeping.directoryPhysicalSizeBytes(at: paths.dir) : nil
 
             return SlotInfo(
@@ -1356,8 +1393,12 @@ public struct SlotCoordinator: Sendable {
                 busy: busy,
                 holder: holder,
                 source: state.source,
+                sourceMissing: sourceMissing,
                 head: state.head,
                 usedAtEpochMs: state.usedAtEpochMs,
+                lastBuiltAtEpochMs: state.lastBuiltAtEpochMs,
+                lastCommandSeconds: state.lastCommandSeconds,
+                lastCacheEnabled: state.lastCacheEnabled,
                 buildFlavor: state.buildFlavor,
                 dirtyCount: state.dirtyPaths.count,
                 sizeBytes: sizeBytes
@@ -2073,6 +2114,89 @@ public struct SlotCoordinator: Sendable {
 
     // MARK: - Private Helpers
 
+    private func runDailySweepAndReport(
+        repo: RepoIdentity,
+        reportCacheEvents: Bool,
+        onStatus: (@Sendable (String) -> Void)?
+    ) async -> Bool {
+        let rootPath = root
+        let cfg = config
+        let sweepReport = (try? await Self.runBlockingOffPool {
+            Housekeeping.sweepIfDue(root: rootPath, config: cfg)
+        }.get()) ?? nil
+        guard reportCacheEvents else { return false }
+        let normRepoDir = URL(fileURLWithPath: repo.dir).standardizedFileURL.path
+        let resolvedRepoDir = URL(fileURLWithPath: repo.dir).resolvingSymlinksInPath().standardizedFileURL.path
+        guard let detail = sweepReport?.compilationCacheDetails.first(where: {
+            $0.repoDir == normRepoDir || $0.repoDir == resolvedRepoDir
+        }) else {
+            return false
+        }
+        if detail.reset {
+            onStatus?(
+                "Housekeeping reset oversized shared compilation cache (\(Housekeeping.formatByteSize(detail.beforeBytes)) -> \(Housekeeping.formatByteSize(detail.afterBytes)))"
+            )
+            return true
+        }
+        if detail.pruned {
+            onStatus?(
+                "Housekeeping pruned shared compilation cache (\(Housekeeping.formatByteSize(detail.beforeBytes)) -> \(Housekeeping.formatByteSize(detail.afterBytes)))"
+            )
+        }
+        return false
+    }
+
+    private func finalizeSlotStateAfterBuild(
+        buildSucceeded: Bool,
+        state: inout SlotState,
+        slotPaths: SlotPaths,
+        repo: RepoIdentity,
+        rewritten: RewrittenXcodeBuildArgs,
+        rawArgs: [String],
+        cwd: String,
+        currentCacheEnabled: Bool,
+        commandSeconds: Double,
+        compiledSwiftFiles: Int,
+        prevFlavorCompiled: Int?,
+        writeBackChanged: Bool
+    ) {
+        if buildSucceeded {
+            state.buildFlavor = rewritten.flavor
+            state.lastCommandSeconds = commandSeconds
+            state.lastBuiltAtEpochMs = Int64(Date().timeIntervalSince1970 * 1000)
+            state.lastCacheEnabled = currentCacheEnabled
+
+            let postPkg = SharedCacheManager.computePackageResolvedHash(
+                in: slotPaths.src,
+                containerRelPath: rewritten.containerRelativePath,
+                slotCwd: rewritten.cwd
+            )
+            if let postHash = postPkg.hash, state.packageResolvedHash != postHash {
+                state.packageResolvedHash = postHash
+            }
+            let flavorKey = rewritten.flavor.cacheKey
+            if prevFlavorCompiled == nil || compiledSwiftFiles > (prevFlavorCompiled ?? -1) {
+                state.flavorCompiledCounts[flavorKey] = compiledSwiftFiles
+            }
+            if let canonicalWarm = XcodeBuildArgs.canonicalWarmArgs(
+                from: rawArgs,
+                cwd: cwd,
+                worktree: repo.worktree
+            ), state.lastBuildArgs != canonicalWarm {
+                state.lastBuildArgs = canonicalWarm
+            }
+            SharedCacheManager.refreshSourcePackagesSnapshotIfNeeded(
+                repo: repo,
+                sourceSlot: slotPaths,
+                packageResolvedHash: postPkg.hash
+            )
+        }
+        if buildSucceeded || writeBackChanged {
+            state.usedAtEpochMs = Int64(Date().timeIntervalSince1970 * 1000)
+            try? state.saveMetadata(to: slotPaths.state)
+        }
+    }
+
     private func runShardedTests(
         requestedShards: Int,
         request: XcodeBuildRunRequest,
@@ -2086,6 +2210,8 @@ public struct SlotCoordinator: Sendable {
         postSyncNs: Int64,
         rewritten: RewrittenXcodeBuildArgs,
         previousFlavor: BuildFlavor?,
+        currentCacheEnabled: Bool,
+        didResetCache: Bool,
         affectedTargets: [String]?,
         finalArgs: [String],
         env: [String: String],
@@ -2212,10 +2338,20 @@ public struct SlotCoordinator: Sendable {
             if !wb.returned.isEmpty || !wb.deleted.isEmpty || wb.manifestMutated {
                 try? SlotState.saveManifest(state.files, to: slotPaths.manifest)
             }
-            if !wb.returned.isEmpty || !wb.deleted.isEmpty {
-                state.usedAtEpochMs = Int64(Date().timeIntervalSince1970 * 1000)
-                try? state.saveMetadata(to: slotPaths.state)
-            }
+            finalizeSlotStateAfterBuild(
+                buildSucceeded: false,
+                state: &state,
+                slotPaths: slotPaths,
+                repo: repo,
+                rewritten: rewritten,
+                rawArgs: request.args,
+                cwd: request.cwd,
+                currentCacheEnabled: currentCacheEnabled,
+                commandSeconds: commandEnd.timeIntervalSince(bootstrapEnd),
+                compiledSwiftFiles: buildParsed.compiledSwiftFiles,
+                prevFlavorCompiled: initialState.flavorCompiledCounts[flavorKey],
+                writeBackChanged: !wb.returned.isEmpty || !wb.deleted.isEmpty
+            )
             let endTime = Date()
             let buildWarningsNote: String? = buildMeta.warningsComplete
                 ? nil
@@ -2237,6 +2373,7 @@ public struct SlotCoordinator: Sendable {
                 flavorSwitched: buildMeta.flavorSwitched,
                 previousFlavor: buildMeta.previousFlavor,
                 cacheWarnings: buildParsed.cacheWarnings,
+                cacheReset: didResetCache ? true : nil,
                 timings: BuildTimings(
                     setupSeconds: setupEnd.timeIntervalSince(startTime),
                     acquireSeconds: acquireEnd.timeIntervalSince(setupEnd),
@@ -2462,39 +2599,20 @@ public struct SlotCoordinator: Sendable {
             try? SlotState.saveManifest(state.files, to: slotPaths.manifest)
         }
 
-        var postBuildStateChanged = !writeBackResult.returned.isEmpty || !writeBackResult.deleted.isEmpty
-        if allShardsOK {
-            let postPkg = SharedCacheManager.computePackageResolvedHash(
-                in: slotPaths.src,
-                containerRelPath: rewritten.containerRelativePath,
-                slotCwd: rewritten.cwd
-            )
-            if let postHash = postPkg.hash, state.packageResolvedHash != postHash {
-                state.packageResolvedHash = postHash
-                postBuildStateChanged = true
-            }
-            if prevFlavorCompiled == nil || buildParsed.compiledSwiftFiles > (prevFlavorCompiled ?? -1) {
-                state.flavorCompiledCounts[flavorKey] = buildParsed.compiledSwiftFiles
-                postBuildStateChanged = true
-            }
-            if let canonicalWarm = XcodeBuildArgs.canonicalWarmArgs(
-                from: request.args,
-                cwd: request.cwd,
-                worktree: repo.worktree
-            ), state.lastBuildArgs != canonicalWarm {
-                state.lastBuildArgs = canonicalWarm
-                postBuildStateChanged = true
-            }
-            SharedCacheManager.refreshSourcePackagesSnapshotIfNeeded(
-                repo: repo,
-                sourceSlot: slotPaths,
-                packageResolvedHash: postPkg.hash
-            )
-        }
-        if postBuildStateChanged {
-            state.usedAtEpochMs = Int64(Date().timeIntervalSince1970 * 1000)
-            try? state.saveMetadata(to: slotPaths.state)
-        }
+        finalizeSlotStateAfterBuild(
+            buildSucceeded: allShardsOK,
+            state: &state,
+            slotPaths: slotPaths,
+            repo: repo,
+            rewritten: rewritten,
+            rawArgs: request.args,
+            cwd: request.cwd,
+            currentCacheEnabled: currentCacheEnabled,
+            commandSeconds: commandEnd.timeIntervalSince(bootstrapEnd),
+            compiledSwiftFiles: buildParsed.compiledSwiftFiles,
+            prevFlavorCompiled: prevFlavorCompiled,
+            writeBackChanged: !writeBackResult.returned.isEmpty || !writeBackResult.deleted.isEmpty
+        )
         let finalizeEnd = Date()
 
         var handedOutProducts: [String] = []
@@ -2529,6 +2647,7 @@ public struct SlotCoordinator: Sendable {
             flavorSwitched: buildMeta.flavorSwitched,
             previousFlavor: buildMeta.previousFlavor,
             cacheWarnings: buildParsed.cacheWarnings,
+            cacheReset: didResetCache ? true : nil,
             timings: BuildTimings(
                 setupSeconds: setupEnd.timeIntervalSince(startTime),
                 acquireSeconds: acquireEnd.timeIntervalSince(setupEnd),
@@ -2568,30 +2687,22 @@ public struct SlotCoordinator: Sendable {
         let deadline = Date().addingTimeInterval(TimeInterval(max(waitSeconds, 0)))
         var attempt = 0
         var lastMessageAt: Date?
+        var warmWaitStart: Date?
+
+        func nextBackoffMs() -> Int {
+            let backoffMs: Int
+            switch attempt {
+            case 0..<3: backoffMs = 100
+            case 3..<7: backoffMs = 250
+            default: backoffMs = 500
+            }
+            attempt += 1
+            return backoffMs
+        }
 
         while true {
-            let orderedSlots: [Int]
             if let requestedSlot {
-                orderedSlots = [requestedSlot]
-            } else {
-                let candidates = (1...max(1, config.slots)).map { n -> SlotCandidate in
-                    let paths = repo.slotPaths(n)
-                    return SlotCandidate(slotNumber: n, state: SlotState.loadMetadata(from: paths.state))
-                }
-                orderedSlots = SlotSelector.orderSlots(
-                    candidates: candidates,
-                    worktree: repo.worktree,
-                    head: head,
-                    flavor: flavor,
-                    currentDirtyPaths: currentDirtyPaths,
-                    diffFilesBetween: { fromHead, toHead in
-                        (try? GitClient.diffNames(in: repo.worktree, from: fromHead, to: toHead)) ?? []
-                    }
-                )
-            }
-
-            for n in orderedSlots {
-                let paths = repo.slotPaths(n)
+                let paths = repo.slotPaths(requestedSlot)
                 if let held = KernelLock.tryAcquire(
                     lockPath: paths.lock,
                     ownerPath: paths.owner,
@@ -2600,6 +2711,138 @@ public struct SlotCoordinator: Sendable {
                 ) {
                     let state = SlotState.loadWithManifest(statePath: paths.state, manifestPath: paths.manifest)
                     return (paths, held, state)
+                }
+            } else {
+                let slotCount = max(1, config.slots)
+                let ranked = try await Self.runBlockingOffPool {
+                    let localFM = FileManager.default
+                    let candidates = (1...slotCount).map { n -> SlotCandidate in
+                        let paths = repo.slotPaths(n)
+                        let state = SlotState.loadMetadata(from: paths.state)
+                        let missing = state.source.map { !$0.isEmpty && !localFM.fileExists(atPath: $0) } ?? false
+                        return SlotCandidate(slotNumber: n, state: state, sourceMissing: missing)
+                    }
+                    return SlotSelector.rankSlots(
+                        candidates: candidates,
+                        worktree: repo.worktree,
+                        head: head,
+                        flavor: flavor,
+                        currentDirtyPaths: currentDirtyPaths,
+                        diffFilesBetween: { fromHead, toHead in
+                            (try? GitClient.diffNames(in: repo.worktree, from: fromHead, to: toHead)) ?? []
+                        }
+                    )
+                }.get()
+
+                func isWaitWorthy(_ slot: RankedSlot) -> Bool {
+                    flavor != nil && slot.tier <= 1 && slot.state.buildFlavor != nil
+                }
+
+                let bestBusyIndex = ranked.firstIndex { slot in
+                    isWaitWorthy(slot) && KernelLock.isHeld(lockPath: repo.slotPaths(slot.slotNumber).lock)
+                }
+
+                let prefixLimit = bestBusyIndex ?? ranked.count
+                for idx in 0..<prefixLimit {
+                    let slot = ranked[idx]
+                    let paths = repo.slotPaths(slot.slotNumber)
+                    if let held = KernelLock.tryAcquire(
+                        lockPath: paths.lock,
+                        ownerPath: paths.owner,
+                        label: label,
+                        worktree: repo.worktree
+                    ) {
+                        let state = SlotState.loadWithManifest(statePath: paths.state, manifestPath: paths.manifest)
+                        return (paths, held, state)
+                    }
+                }
+
+                if let bestBusyIndex {
+                    let bestBusy = ranked[bestBusyIndex]
+                    let tail = ranked[(bestBusyIndex + 1)...]
+                    let firstFree = tail.first { slot in
+                        !KernelLock.isHeld(lockPath: repo.slotPaths(slot.slotNumber).lock)
+                    }
+                    let noWaitFreeTierCeiling = (flavor != nil) ? 1 : 0
+
+                    if let firstFree, firstFree.tier <= noWaitFreeTierCeiling {
+                        for slot in tail where slot.tier <= noWaitFreeTierCeiling {
+                            let paths = repo.slotPaths(slot.slotNumber)
+                            if let held = KernelLock.tryAcquire(
+                                lockPath: paths.lock,
+                                ownerPath: paths.owner,
+                                label: label,
+                                worktree: repo.worktree
+                            ) {
+                                let state = SlotState.loadWithManifest(statePath: paths.state, manifestPath: paths.manifest)
+                                return (paths, held, state)
+                            }
+                        }
+                    }
+
+                    if let firstFree, firstFree.tier > noWaitFreeTierCeiling {
+                        let maxWarmWait = Double(min(config.warmSlotWaitSeconds, max(waitSeconds, 0)))
+                        let effectiveWarmWait: Double
+                        if maxWarmWait <= 0 {
+                            effectiveWarmWait = 0
+                        } else if let lastCmd = bestBusy.state.lastCommandSeconds, lastCmd > 0 {
+                            effectiveWarmWait = min(maxWarmWait, max(1.0, ceil(lastCmd * 1.2)))
+                        } else {
+                            effectiveWarmWait = maxWarmWait
+                        }
+
+                        let now = Date()
+                        if effectiveWarmWait > 0 {
+                            let waitOrigin = warmWaitStart ?? now
+                            warmWaitStart = waitOrigin
+                            let warmDeadline = min(deadline, waitOrigin.addingTimeInterval(effectiveWarmWait))
+                            if now < warmDeadline {
+                                if lastMessageAt == nil || now.timeIntervalSince(lastMessageAt!) >= 5.0 {
+                                    if let lastCmd = bestBusy.state.lastCommandSeconds, lastCmd > 0 {
+                                        onWaitMessage?(
+                                            "Waiting for warm slot \(bestBusy.slotNumber) (busy, last build \(Int(round(lastCmd)))s, up to \(Int(round(effectiveWarmWait)))s)..."
+                                        )
+                                    } else {
+                                        onWaitMessage?(
+                                            "Waiting for warm slot \(bestBusy.slotNumber) (busy, up to \(Int(round(effectiveWarmWait)))s)..."
+                                        )
+                                    }
+                                    lastMessageAt = now
+                                }
+
+                                let backoffMs = nextBackoffMs()
+                                let remainingWarmMs = max(1, Int(warmDeadline.timeIntervalSince(Date()) * 1000))
+                                try await Task.sleep(for: .milliseconds(min(backoffMs, remainingWarmMs)))
+                                continue
+                            }
+                        }
+
+                        for slot in tail {
+                            let paths = repo.slotPaths(slot.slotNumber)
+                            if let held = KernelLock.tryAcquire(
+                                lockPath: paths.lock,
+                                ownerPath: paths.owner,
+                                label: label,
+                                worktree: repo.worktree
+                            ) {
+                                let state = SlotState.loadWithManifest(statePath: paths.state, manifestPath: paths.manifest)
+                                if slot.state.head == nil {
+                                    onWaitMessage?(
+                                        "Slot \(bestBusy.slotNumber) busy; using cold slot \(slot.slotNumber) (expect a full build)"
+                                    )
+                                } else if slot.state.buildFlavor == nil {
+                                    onWaitMessage?(
+                                        "Slot \(bestBusy.slotNumber) busy; using synced slot \(slot.slotNumber) (not built yet; expect a full build)"
+                                    )
+                                } else {
+                                    onWaitMessage?(
+                                        "Slot \(bestBusy.slotNumber) busy; using slot \(slot.slotNumber) (different flavor)"
+                                    )
+                                }
+                                return (paths, held, state)
+                            }
+                        }
+                    }
                 }
             }
 
@@ -2620,14 +2863,7 @@ public struct SlotCoordinator: Sendable {
                 lastMessageAt = now
             }
 
-            let backoffMs: Int
-            switch attempt {
-            case 0..<3: backoffMs = 100
-            case 3..<7: backoffMs = 250
-            default: backoffMs = 500
-            }
-            attempt += 1
-
+            let backoffMs = nextBackoffMs()
             let remainingMs = max(1, Int(deadline.timeIntervalSince(Date()) * 1000))
             try await Task.sleep(for: .milliseconds(min(backoffMs, remainingMs)))
         }

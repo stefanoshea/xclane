@@ -25,6 +25,8 @@ public struct ProcessOutput: Sendable, Equatable {
 }
 
 public enum ProcessRunner {
+    public static let defaultSignalGracePeriodSeconds: Double = 5.0
+
     public static func resolveExecutable(_ name: String, env: [String: String]) -> String? {
         guard !name.isEmpty else { return nil }
         let fm = FileManager.default
@@ -147,7 +149,9 @@ public enum ProcessRunner {
         stallTimeoutSeconds: Int = 0,
         processInspector: ProcessInspecting = DarwinProcessInspector(),
         forwardSignals: Bool = true,
+        signalGracePeriodSeconds: Double = defaultSignalGracePeriodSeconds,
         collectOutput: Bool = true,
+        onSpawn: (@Sendable (Int32) -> Void)? = nil,
         onMappedLine: (@Sendable (String) -> Void)? = nil,
         onStdout: @escaping @Sendable (Data) -> Void,
         onStderr: @escaping @Sendable (Data) -> Void
@@ -218,10 +222,16 @@ public enum ProcessRunner {
         }
 
         let childPID = process.processIdentifier
+        onSpawn?(childPID)
 
         // Signal forwarding for SIGINT, SIGTERM, SIGHUP
         let signalForwarder: SignalForwarder? = forwardSignals
-            ? SignalForwarder(childPID: childPID, processInspector: processInspector)
+            ? SignalForwarder(
+                childPID: childPID,
+                processInspector: processInspector,
+                gracePeriodSeconds: signalGracePeriodSeconds,
+                isRootExited: { exitGate.hasExitedSnapshot() }
+            )
             : nil
 
         // Drain stdout & stderr concurrently
@@ -304,7 +314,17 @@ public enum ProcessRunner {
                     consecutiveStalledSamples += 1
                     if consecutiveStalledSamples >= requiredConsecutiveSamples {
                         stallFlag.set(true)
-                        Self.terminateProcessTree(rootPID: childPID, inspector: processInspector)
+                        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                            DispatchQueue.global(qos: .userInitiated).async {
+                                Self.terminateProcessTree(
+                                    rootPID: childPID,
+                                    inspector: processInspector,
+                                    gracePeriodSeconds: 0.5,
+                                    isRootExited: { exitGate.hasExitedSnapshot() }
+                                )
+                                cont.resume()
+                            }
+                        }
                         break
                     }
                 }
@@ -322,7 +342,14 @@ public enum ProcessRunner {
                 }
             }
         } onCancel: {
-            Self.terminateProcessTree(rootPID: childPID, inspector: processInspector)
+            DispatchQueue.global(qos: .userInitiated).async {
+                Self.terminateProcessTree(
+                    rootPID: childPID,
+                    inspector: processInspector,
+                    gracePeriodSeconds: signalGracePeriodSeconds,
+                    isRootExited: { exitGate.hasExitedSnapshot() }
+                )
+            }
         }
 
         watchdogTask?.cancel()
@@ -403,14 +430,106 @@ public enum ProcessRunner {
         return (deltaCPUNs: deltaCPUNs, treeChanged: treeChanged)
     }
 
-    static func terminateProcessTree(rootPID: Int32, inspector: ProcessInspecting) {
-        let pids = inspector.descendantPIDs(of: rootPID)
-        for pid in pids where pid > 0 {
+    static func simulateForwardedSignal(_ sig: Int32, forChildPID childPID: Int32? = nil) {
+        SignalRegistry.shared.dispatch(signal: sig, forChildPID: childPID)
+    }
+
+    static func terminateProcessTree(
+        rootPID: Int32,
+        inspector: ProcessInspecting,
+        gracePeriodSeconds: Double = defaultSignalGracePeriodSeconds,
+        isRootExited: (@Sendable () -> Bool)? = nil
+    ) {
+        let trackedPIDs = inspector.descendantPIDs(of: rootPID)
+        gracefulTerminate(
+            rootPID: rootPID,
+            signal: SIGTERM,
+            trackedPIDs: trackedPIDs,
+            inspector: inspector,
+            gracePeriodSeconds: gracePeriodSeconds,
+            isRootExited: isRootExited ?? { false }
+        )
+    }
+
+    fileprivate static func gracefulTerminate(
+        rootPID: Int32,
+        signal: Int32,
+        trackedPIDs: Set<Int32>,
+        inspector: any ProcessInspecting,
+        gracePeriodSeconds: Double,
+        isRootExited: @Sendable () -> Bool,
+        shouldAbort: (@Sendable () -> Bool)? = nil
+    ) {
+        if shouldAbort?() == true {
+            return
+        }
+        if rootPID > 0, !isRootExited() {
+            _ = Darwin.kill(rootPID, signal)
+        }
+        if gracePeriodSeconds > 0 {
+            let deadline = ContinuousClock.now.advanced(by: .milliseconds(Int64(gracePeriodSeconds * 1000)))
+            while ContinuousClock.now < deadline {
+                if shouldAbort?() == true {
+                    return
+                }
+                let allPIDs = trackedPIDs.union(inspector.descendantPIDs(of: rootPID))
+                let anyAlive = allPIDs.contains { pid in
+                    pid > 0 && !(pid == rootPID && isRootExited()) && inspector.isProcessAlive(pid)
+                }
+                if !anyAlive {
+                    return
+                }
+                usleep(50_000)
+            }
+        }
+        if shouldAbort?() == true {
+            return
+        }
+        escalateRemainingPIDs(
+            rootPID: rootPID,
+            trackedPIDs: trackedPIDs,
+            inspector: inspector,
+            isRootExited: isRootExited,
+            shouldAbort: shouldAbort
+        )
+    }
+
+    fileprivate static func escalateRemainingPIDs(
+        rootPID: Int32,
+        trackedPIDs: Set<Int32>,
+        inspector: any ProcessInspecting,
+        isRootExited: @Sendable () -> Bool,
+        shouldAbort: (@Sendable () -> Bool)? = nil
+    ) {
+        if shouldAbort?() == true {
+            return
+        }
+        let allPIDs = trackedPIDs.union(inspector.descendantPIDs(of: rootPID))
+        let alive = allPIDs.filter { pid in
+            pid > 0 && !(pid == rootPID && isRootExited()) && inspector.isProcessAlive(pid)
+        }
+        guard !alive.isEmpty else { return }
+        for pid in alive {
             _ = Darwin.kill(pid, SIGTERM)
         }
-        usleep(200_000)
-        for pid in pids where pid > 0 && inspector.isProcessAlive(pid) {
-            _ = Darwin.kill(pid, SIGKILL)
+        for _ in 0..<8 {
+            if shouldAbort?() == true {
+                return
+            }
+            if !alive.contains(where: { pid in
+                !(pid == rootPID && isRootExited()) && inspector.isProcessAlive(pid)
+            }) {
+                return
+            }
+            usleep(25_000)
+        }
+        if shouldAbort?() == true {
+            return
+        }
+        for pid in alive {
+            if !(pid == rootPID && isRootExited()) && inspector.isProcessAlive(pid) {
+                _ = Darwin.kill(pid, SIGKILL)
+            }
         }
     }
 }
@@ -618,6 +737,10 @@ private final class ProcessExitGate: @unchecked Sendable {
         }
     }
 
+    func hasExitedSnapshot() -> Bool {
+        checkExited()
+    }
+
     private func checkExited() -> Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -642,11 +765,16 @@ private final class SignalRegistry: @unchecked Sendable {
     private struct Entry {
         let childPID: Int32
         let inspector: any ProcessInspecting
+        let gracePeriodSeconds: Double
+        let isRootExited: @Sendable () -> Bool
         let onSignal: @Sendable (Int32) -> Void
+        var signalCount: Int = 0
+        var cancelGraceFlag: LockedBoolBox? = nil
     }
 
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "xclane.signal-forwarder")
+    private let escalationQueue = DispatchQueue(label: "xclane.signal-escalation", attributes: .concurrent)
     private var entries: [UUID: Entry] = [:]
     private var sources: [DispatchSourceSignal] = []
     private var previousHandlers: [(Int32, sig_t?)] = []
@@ -654,12 +782,20 @@ private final class SignalRegistry: @unchecked Sendable {
     func register(
         childPID: Int32,
         inspector: any ProcessInspecting,
+        gracePeriodSeconds: Double,
+        isRootExited: @escaping @Sendable () -> Bool,
         onSignal: @escaping @Sendable (Int32) -> Void
     ) -> UUID {
         let token = UUID()
         lock.lock()
         let shouldInstall = entries.isEmpty
-        entries[token] = Entry(childPID: childPID, inspector: inspector, onSignal: onSignal)
+        entries[token] = Entry(
+            childPID: childPID,
+            inspector: inspector,
+            gracePeriodSeconds: gracePeriodSeconds,
+            isRootExited: isRootExited,
+            onSignal: onSignal
+        )
         if shouldInstall {
             for sig in [SIGINT, SIGTERM, SIGHUP] {
                 let prev = Darwin.signal(sig, SIG_IGN)
@@ -678,7 +814,8 @@ private final class SignalRegistry: @unchecked Sendable {
 
     func unregister(token: UUID) {
         lock.lock()
-        entries.removeValue(forKey: token)
+        let removed = entries.removeValue(forKey: token)
+        removed?.cancelGraceFlag?.set(true)
         guard entries.isEmpty else {
             lock.unlock()
             return
@@ -701,15 +838,69 @@ private final class SignalRegistry: @unchecked Sendable {
         }
     }
 
-    private func dispatch(signal sig: Int32) {
+    private func isRegistered(_ token: UUID) -> Bool {
         lock.lock()
-        let snapshot = Array(entries.values)
+        defer { lock.unlock() }
+        return entries[token] != nil
+    }
+
+    fileprivate func dispatch(signal sig: Int32, forChildPID targetChildPID: Int32? = nil) {
+        lock.lock()
+        var snapshot: [(token: UUID, entry: Entry, isFirstSignal: Bool, cancelFlag: LockedBoolBox)] = []
+        for token in Array(entries.keys) {
+            guard var entry = entries[token] else { continue }
+            if let targetChildPID, entry.childPID != targetChildPID {
+                continue
+            }
+            entry.signalCount += 1
+            let isFirst = entry.signalCount == 1
+            if isFirst {
+                let flag = LockedBoolBox()
+                entry.cancelGraceFlag = flag
+                entries[token] = entry
+                snapshot.append((token, entry, true, flag))
+            } else {
+                entry.cancelGraceFlag?.set(true)
+                let flag = entry.cancelGraceFlag ?? LockedBoolBox()
+                entries[token] = entry
+                snapshot.append((token, entry, false, flag))
+            }
+        }
         lock.unlock()
-        for entry in snapshot {
+
+        for item in snapshot {
+            let entry = item.entry
             entry.onSignal(sig)
-            let pids = entry.inspector.descendantPIDs(of: entry.childPID)
-            for pid in pids where pid > 0 {
-                _ = Darwin.kill(pid, sig)
+            let token = item.token
+
+            if item.isFirstSignal {
+                let grace = entry.gracePeriodSeconds
+                let cancelFlag = item.cancelFlag
+                escalationQueue.async { [weak self] in
+                    guard let self, self.isRegistered(token) else { return }
+                    let trackedPIDs = entry.inspector.descendantPIDs(of: entry.childPID)
+                    ProcessRunner.gracefulTerminate(
+                        rootPID: entry.childPID,
+                        signal: sig,
+                        trackedPIDs: trackedPIDs,
+                        inspector: entry.inspector,
+                        gracePeriodSeconds: grace,
+                        isRootExited: entry.isRootExited,
+                        shouldAbort: { cancelFlag.get() || !self.isRegistered(token) }
+                    )
+                }
+            } else {
+                escalationQueue.async { [weak self] in
+                    guard let self, self.isRegistered(token) else { return }
+                    let trackedPIDs = entry.inspector.descendantPIDs(of: entry.childPID)
+                    ProcessRunner.escalateRemainingPIDs(
+                        rootPID: entry.childPID,
+                        trackedPIDs: trackedPIDs,
+                        inspector: entry.inspector,
+                        isRootExited: entry.isRootExited,
+                        shouldAbort: { !self.isRegistered(token) }
+                    )
+                }
             }
         }
     }
@@ -721,12 +912,19 @@ private final class SignalForwarder: @unchecked Sendable {
     private var forwardedSignal: Int32? = nil
     private var stopped = false
 
-    init(childPID: Int32, processInspector: ProcessInspecting) {
+    init(
+        childPID: Int32,
+        processInspector: ProcessInspecting,
+        gracePeriodSeconds: Double = ProcessRunner.defaultSignalGracePeriodSeconds,
+        isRootExited: @escaping @Sendable () -> Bool = { false }
+    ) {
         let box = LockedSignalBox()
         self.signalBox = box
         self.token = SignalRegistry.shared.register(
             childPID: childPID,
             inspector: processInspector,
+            gracePeriodSeconds: gracePeriodSeconds,
+            isRootExited: isRootExited,
             onSignal: { sig in
                 box.record(sig)
             }

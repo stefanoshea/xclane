@@ -77,12 +77,12 @@ struct SlotSelectorTests {
             diffFilesBetween: { _, _ in ["x.swift"] }
         )
 
-        // Tier 0 (5) -> Tier 1 same-worktree diff flavor (3) -> Tier 2 cross-worktree same flavor (4)
-        // -> Tier 3 cold (1) -> Tier 4 cross-worktree warm diff flavor (2)
-        #expect(order == [5, 3, 4, 1, 2])
+        // Tier 0 (5) -> Tier 1 cross-worktree same flavor (4) -> Tier 2 same-worktree diff flavor (3)
+        // -> Tier 3 cold (1) -> Tier 5 cross-worktree warm diff flavor (2)
+        #expect(order == [5, 4, 3, 1, 2])
     }
 
-    @Test("Tier 2 sorts by true diff count (git diff U slot dirty U current dirty), then LRU")
+    @Test("Tier 1 sorts by true diff count (git diff U slot dirty U current dirty), then LRU")
     func tier1TrueDiffAndLRU() {
         let candidates: [SlotCandidate] = [
             // Diff = {"a.swift", "b.swift", "c.swift"} -> 3

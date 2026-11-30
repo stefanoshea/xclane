@@ -3,22 +3,31 @@ import Foundation
 public struct SlotCandidate: Sendable, Equatable {
     public let slotNumber: Int
     public let state: SlotState
+    public let sourceMissing: Bool
 
-    public init(slotNumber: Int, state: SlotState) {
+    public init(slotNumber: Int, state: SlotState, sourceMissing: Bool = false) {
         self.slotNumber = slotNumber
         self.state = state
+        self.sourceMissing = sourceMissing
+    }
+}
+
+public struct RankedSlot: Sendable, Equatable {
+    public let slotNumber: Int
+    public let tier: Int
+    public let state: SlotState
+    public let sourceMissing: Bool
+
+    public init(slotNumber: Int, tier: Int, state: SlotState, sourceMissing: Bool = false) {
+        self.slotNumber = slotNumber
+        self.tier = tier
+        self.state = state
+        self.sourceMissing = sourceMissing
     }
 }
 
 public enum SlotSelector {
     /// Orders candidate slot numbers from best to worst for the given worktree and build flavor.
-    ///
-    /// Tiers:
-    /// - Tier 0: `state.source == worktree && state.buildFlavor == flavor` (MRU first)
-    /// - Tier 1: `state.source == worktree` (different flavor — prefers matching `(scheme, configuration, destinationFamily)`, then MRU first)
-    /// - Tier 2: different worktree with `state.head != nil && state.buildFlavor == flavor`, sorted by true diff count asc, then LRU asc
-    /// - Tier 3: cold slot (`state.head == nil`), sorted by slot number asc
-    /// - Tier 4: different worktree warm slot (`state.head != nil`) with a different flavor, sorted by true diff count asc, then LRU asc
     public static func orderSlots(
         candidates: [SlotCandidate],
         worktree: String,
@@ -27,9 +36,47 @@ public enum SlotSelector {
         currentDirtyPaths: Set<String>,
         diffFilesBetween: (String, String) -> Set<String>
     ) -> [Int] {
+        rankSlots(
+            candidates: candidates,
+            worktree: worktree,
+            head: head,
+            flavor: flavor,
+            currentDirtyPaths: currentDirtyPaths,
+            diffFilesBetween: diffFilesBetween
+        ).map(\.slotNumber)
+    }
+
+    /// Ranks candidate slots from best to worst with tier numbers for warm-slot wait decisions.
+    ///
+    /// When `flavor != nil` (`xcodebuild`):
+    /// - Tier 0: `sameWorktree && sameFlavor` (MRU first)
+    /// - Tier 1: `!sameWorktree && state.head != nil && sameFlavor` (diffCount asc, unowned first, LRU asc)
+    /// - Tier 2: `sameWorktree && !sameFlavor` (`sameCoreFlavor` first, then MRU)
+    /// - Tier 3: Cold slot (`state.head == nil`) or unowned synced-only slot (`isUnowned && state.buildFlavor == nil`)
+    /// - Tier 4: Unowned warm slot (`isUnowned && state.head != nil && !sameFlavor`, diffCount asc, LRU asc)
+    /// - Tier 5: Active other-worktree warm slot (`!isUnowned && !sameWorktree && state.head != nil && !sameFlavor`)
+    ///
+    /// When `flavor == nil` (`xclane run`):
+    /// - Tier 0: `sameWorktree && state.buildFlavor == nil` (MRU)
+    /// - Tier 1: `sameWorktree && state.buildFlavor != nil` (MRU)
+    /// - Tier 2: `!sameWorktree && state.head != nil && state.buildFlavor == nil` (diffCount asc, unowned first, LRU asc)
+    /// - Tier 3: Cold slot (`state.head == nil`)
+    /// - Tier 4: Unowned warm slot (`isUnowned && state.head != nil && state.buildFlavor != nil`)
+    /// - Tier 5: Active other-worktree warm slot (`!isUnowned && !sameWorktree && state.head != nil && state.buildFlavor != nil`)
+    public static func rankSlots(
+        candidates: [SlotCandidate],
+        worktree: String,
+        head: String? = nil,
+        flavor: BuildFlavor?,
+        currentDirtyPaths: Set<String>,
+        diffFilesBetween: (String, String) -> Set<String>
+    ) -> [RankedSlot] {
         struct RankedCandidate {
             let slotNumber: Int
             let tier: Int
+            let state: SlotState
+            let sourceMissing: Bool
+            let isUnowned: Bool
             let sameCoreFlavor: Bool
             let diffCount: Int
             let usedAtEpochMs: Int64
@@ -59,7 +106,8 @@ public enum SlotSelector {
 
         let ranked: [RankedCandidate] = candidates.map { candidate in
             let state = candidate.state
-            let sameWorktree = state.source == worktree
+            let isUnowned = (state.source == nil || candidate.sourceMissing)
+            let sameWorktree = (!isUnowned && state.source == worktree)
             let sameFlavor: Bool
             if let buildFlavor = state.buildFlavor, let flavor {
                 sameFlavor = buildFlavor.isEquivalent(to: flavor)
@@ -74,30 +122,78 @@ public enum SlotSelector {
 
             let tier: Int
             let diffCount: Int
-            if sameWorktree && sameFlavor {
-                tier = 0
-                diffCount = 0
-            } else if sameWorktree {
-                tier = 1
-                diffCount = 0
-            } else if state.head != nil && sameFlavor {
-                tier = 2
-                diffCount = trueDiffCount(for: state)
-            } else if state.head == nil {
-                tier = 3
-                diffCount = 0
+            if let _ = flavor {
+                if sameWorktree && sameFlavor {
+                    tier = 0
+                    diffCount = 0
+                } else if !sameWorktree && state.head != nil && sameFlavor {
+                    tier = 1
+                    diffCount = trueDiffCount(for: state)
+                } else if sameWorktree {
+                    tier = 2
+                    diffCount = 0
+                } else if state.head == nil || (isUnowned && state.buildFlavor == nil) {
+                    tier = 3
+                    diffCount = 0
+                } else if isUnowned {
+                    tier = 4
+                    diffCount = trueDiffCount(for: state)
+                } else {
+                    tier = 5
+                    diffCount = trueDiffCount(for: state)
+                }
             } else {
-                tier = 4
-                diffCount = trueDiffCount(for: state)
+                if sameWorktree && state.buildFlavor == nil {
+                    tier = 0
+                    diffCount = 0
+                } else if sameWorktree {
+                    tier = 1
+                    diffCount = 0
+                } else if state.head != nil && state.buildFlavor == nil {
+                    tier = 2
+                    diffCount = trueDiffCount(for: state)
+                } else if state.head == nil {
+                    tier = 3
+                    diffCount = 0
+                } else if isUnowned {
+                    tier = 4
+                    diffCount = trueDiffCount(for: state)
+                } else {
+                    tier = 5
+                    diffCount = trueDiffCount(for: state)
+                }
             }
 
             return RankedCandidate(
                 slotNumber: candidate.slotNumber,
                 tier: tier,
+                state: state,
+                sourceMissing: candidate.sourceMissing,
+                isUnowned: isUnowned,
                 sameCoreFlavor: sameCoreFlavor,
                 diffCount: diffCount,
                 usedAtEpochMs: usedAt
             )
+        }
+
+        func compareByMRU(_ lhs: RankedCandidate, _ rhs: RankedCandidate) -> Bool {
+            if lhs.usedAtEpochMs != rhs.usedAtEpochMs {
+                return lhs.usedAtEpochMs > rhs.usedAtEpochMs
+            }
+            return lhs.slotNumber < rhs.slotNumber
+        }
+
+        func compareByDiffAndLRU(_ lhs: RankedCandidate, _ rhs: RankedCandidate) -> Bool {
+            if lhs.diffCount != rhs.diffCount {
+                return lhs.diffCount < rhs.diffCount
+            }
+            if lhs.isUnowned != rhs.isUnowned {
+                return lhs.isUnowned
+            }
+            if lhs.usedAtEpochMs != rhs.usedAtEpochMs {
+                return lhs.usedAtEpochMs < rhs.usedAtEpochMs
+            }
+            return lhs.slotNumber < rhs.slotNumber
         }
 
         return ranked.sorted { lhs, rhs in
@@ -106,31 +202,31 @@ public enum SlotSelector {
             }
             switch lhs.tier {
             case 0:
-                if lhs.usedAtEpochMs != rhs.usedAtEpochMs {
-                    return lhs.usedAtEpochMs > rhs.usedAtEpochMs
-                }
-                return lhs.slotNumber < rhs.slotNumber
+                return compareByMRU(lhs, rhs)
             case 1:
-                if lhs.sameCoreFlavor != rhs.sameCoreFlavor {
-                    return lhs.sameCoreFlavor
+                return (flavor != nil) ? compareByDiffAndLRU(lhs, rhs) : compareByMRU(lhs, rhs)
+            case 2:
+                if flavor != nil {
+                    if lhs.sameCoreFlavor != rhs.sameCoreFlavor {
+                        return lhs.sameCoreFlavor
+                    }
+                    return compareByMRU(lhs, rhs)
                 }
-                if lhs.usedAtEpochMs != rhs.usedAtEpochMs {
-                    return lhs.usedAtEpochMs > rhs.usedAtEpochMs
-                }
-                return lhs.slotNumber < rhs.slotNumber
-            case 2, 4:
-                if lhs.diffCount != rhs.diffCount {
-                    return lhs.diffCount < rhs.diffCount
-                }
-                if lhs.usedAtEpochMs != rhs.usedAtEpochMs {
-                    return lhs.usedAtEpochMs < rhs.usedAtEpochMs
-                }
-                return lhs.slotNumber < rhs.slotNumber
+                return compareByDiffAndLRU(lhs, rhs)
             case 3:
                 return lhs.slotNumber < rhs.slotNumber
+            case 4, 5:
+                return compareByDiffAndLRU(lhs, rhs)
             default:
                 return lhs.slotNumber < rhs.slotNumber
             }
-        }.map(\.slotNumber)
+        }.map {
+            RankedSlot(
+                slotNumber: $0.slotNumber,
+                tier: $0.tier,
+                state: $0.state,
+                sourceMissing: $0.sourceMissing
+            )
+        }
     }
 }

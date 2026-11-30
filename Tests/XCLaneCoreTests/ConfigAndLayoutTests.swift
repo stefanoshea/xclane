@@ -53,6 +53,7 @@ struct ConfigAndLayoutTests {
         #expect(defaults == UserConfig())
         #expect(defaults.enableCompilationCache == false)
         #expect(defaults.compilationCacheLimitMB == 10_240)
+        #expect(defaults.warmSlotWaitSeconds == 60)
         #expect(defaults.slotIdleDays == 30)
 
         let invalidJSON = dir.appendingPathComponent("bad.json").path
@@ -69,6 +70,7 @@ struct ConfigAndLayoutTests {
             UserConfig(slots: 17),
             UserConfig(maxConcurrent: 0),
             UserConfig(waitSeconds: -1),
+            UserConfig(warmSlotWaitSeconds: -1),
             UserConfig(stallTimeoutSeconds: -1),
             UserConfig(guiLeaseTimeoutSeconds: 0),
             UserConfig(compilationCacheLimitMB: -1),

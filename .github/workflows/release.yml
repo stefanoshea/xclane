@@ -10,14 +10,26 @@ on:
         description: "Tag to build and release (defaults to ref_name)"
         required: false
         type: string
+      mcp_only:
+        description: "Only publish current server.json to the Official MCP Registry via OIDC"
+        required: false
+        default: false
+        type: boolean
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   release:
+    if: ${{ inputs.mcp_only != true }}
     runs-on: macos-15
     timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      mcpb_name: ${{ steps.pkg.outputs.mcpb_name }}
+      mcpb_sha: ${{ steps.pkg.outputs.mcpb_sha }}
 
     steps:
       - name: Check out repository
@@ -97,9 +109,13 @@ jobs:
           tar -czf "$DIST/$TARBALL" -C "$STAGE" xclane plugin
           (cd "$DIST" && shasum -a 256 "$TARBALL" > "${TARBALL}.sha256")
           ARM64_SHA="$(awk '{print $1}' "$DIST/${TARBALL}.sha256")"
+          MCPB_NAME="xclane-${TAG}-macos-arm64.mcpb"
+          MCPB_SHA="$(python3 scripts/package-mcpb.py --bin "$STAGE/xclane" --version "${{ steps.meta.outputs.version }}" --output "$DIST/$MCPB_NAME")"
           echo "dist=$DIST" >> "$GITHUB_OUTPUT"
           echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
           echo "arm64_sha=$ARM64_SHA" >> "$GITHUB_OUTPUT"
+          echo "mcpb_name=$MCPB_NAME" >> "$GITHUB_OUTPUT"
+          echo "mcpb_sha=$MCPB_SHA" >> "$GITHUB_OUTPUT"
 
       - name: Smoke test standalone extracted binary (embedded plugin)
         run: |
@@ -121,6 +137,7 @@ jobs:
           TAG="${{ steps.meta.outputs.tag }}"
           DIST="${{ steps.pkg.outputs.dist }}"
           TARBALL="${{ steps.pkg.outputs.tarball }}"
+          MCPB_NAME="${{ steps.pkg.outputs.mcpb_name }}"
           NOTES="$DIST/notes.md"
           cat <<EOF | sed 's/^          //' > "$NOTES"
           ## Install
@@ -138,10 +155,10 @@ jobs:
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$DIST/$TARBALL" "$DIST/${TARBALL}.sha256" --clobber
+            gh release upload "$TAG" "$DIST/$TARBALL" "$DIST/${TARBALL}.sha256" "$DIST/$MCPB_NAME" "$DIST/${MCPB_NAME}.sha256" --clobber
             gh release edit "$TAG" --notes-file "$NOTES" --latest
           else
-            gh release create "$TAG" "$DIST/$TARBALL" "$DIST/${TARBALL}.sha256" \
+            gh release create "$TAG" "$DIST/$TARBALL" "$DIST/${TARBALL}.sha256" "$DIST/$MCPB_NAME" "$DIST/${MCPB_NAME}.sha256" \
               --title "xclane $TAG" \
               --notes-file "$NOTES" \
               --latest
@@ -234,3 +251,49 @@ jobs:
             git commit -m "xclane ${VERSION}"
             git -c credential.helper= -c "http.https://github.com/.extraheader=${AUTH_HEADER}" push
           fi
+
+  publish-mcp-registry:
+    runs-on: ubuntu-latest
+    needs: release
+    if: ${{ !cancelled() && (inputs.mcp_only == true || needs.release.result == 'success') }}
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Update server.json for release
+        if: needs.release.result == 'success'
+        env:
+          TAG: ${{ needs.release.outputs.tag }}
+          VERSION: ${{ needs.release.outputs.version }}
+          MCPB_NAME: ${{ needs.release.outputs.mcpb_name }}
+          MCPB_SHA: ${{ needs.release.outputs.mcpb_sha }}
+        run: |
+          jq --arg v "$VERSION" \
+             --arg url "https://github.com/stefanoshea/xclane/releases/download/${TAG}/${MCPB_NAME}" \
+             --arg sha "$MCPB_SHA" '
+            .version = $v
+            | (.packages[] | select(.registryType == "mcpb") | .identifier) = $url
+            | (.packages[] | select(.registryType == "mcpb") | .fileSha256) = $sha
+          ' server.json > server.json.tmp
+          mv server.json.tmp server.json
+
+      - name: Install mcp-publisher
+        run: |
+          curl --proto '=https' --proto-redir '=https' -fsSLo publisher.tar.gz \
+            https://github.com/modelcontextprotocol/registry/releases/download/v1.8.21/mcp-publisher_linux_amd64.tar.gz
+          echo "ca2e5b24e8fc2718be4bb58ab086b39b7d60c79840c24b2057bc3f36d6ab2a59  publisher.tar.gz" | sha256sum --check
+          tar xzf publisher.tar.gz mcp-publisher
+
+      - name: Validate server.json
+        run: ./mcp-publisher validate
+
+      - name: Authenticate to MCP Registry
+        run: ./mcp-publisher login github-oidc
+
+      - name: Publish server to MCP Registry
+        run: ./mcp-publisher publish

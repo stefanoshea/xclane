@@ -56,11 +56,11 @@ struct XCLaneCLI {
                 let summary: String
             }
             let list = [
-                CommandInfo(name: "xcodebuild", summary: "Run xcodebuild inside a warm synchronized build slot"),
-                CommandInfo(name: "run", summary: "Run an arbitrary command inside a warm build slot"),
+                CommandInfo(name: "xcodebuild", summary: "Run xcodebuild inside a warm synchronized build lane"),
+                CommandInfo(name: "run", summary: "Run an arbitrary command inside a warm build lane"),
                 CommandInfo(name: "mcp", summary: "Start the built-in stdio MCP JSON-RPC 2.0 server"),
-                CommandInfo(name: "status", summary: "Inspect active permits, Xcode GUI status, slots, and simulators"),
-                CommandInfo(name: "slots", summary: "Manage repository build slots (list, remove, prune, warm)"),
+                CommandInfo(name: "status", summary: "Inspect active permits, Xcode GUI status, lanes, and simulators"),
+                CommandInfo(name: "lanes", summary: "Manage repository build lanes (list, remove, prune, warm)"),
                 CommandInfo(name: "sim", summary: "Manage isolated simulator clones (list, lease, release, prune, slim)"),
                 CommandInfo(name: "gui-lock", summary: "Acquire, release, or inspect Xcode GUI yield leases"),
                 CommandInfo(name: "doctor", summary: "Check toolchain, config, build DB profile, and env stability"),
@@ -202,7 +202,7 @@ struct XCLaneCLI {
                         cacheParts.append("other=\(mb(storage.otherCachePhysicalBytes)) MB")
                     }
                     writeStdoutLine(
-                        "storage (physical): slots=\(mb(storage.slotsPhysicalBytes)) MB, cache=\(mb(storage.cachePhysicalBytes)) MB (\(cacheParts.joined(separator: ", "))), sharedSDK=\(mb(storage.sharedSDKCachePhysicalBytes)) MB, logs=\(mb(storage.logsPhysicalBytes)) MB, simulators=\(mb(storage.simulatorsPhysicalBytes)) MB, total=\(mb(storage.totalPhysicalBytes)) MB"
+                        "storage (physical): lanes=\(mb(storage.slotsPhysicalBytes)) MB, cache=\(mb(storage.cachePhysicalBytes)) MB (\(cacheParts.joined(separator: ", "))), sharedSDK=\(mb(storage.sharedSDKCachePhysicalBytes)) MB, logs=\(mb(storage.logsPhysicalBytes)) MB, simulators=\(mb(storage.simulatorsPhysicalBytes)) MB, total=\(mb(storage.totalPhysicalBytes)) MB"
                     )
                 }
             }
@@ -215,7 +215,7 @@ struct XCLaneCLI {
                 let effectiveCwd = resolveDir(fromDir, against: cwd)
                 let slots = try coordinator.listSlots(from: effectiveCwd, sizes: sizes)
                 if json {
-                    writeStdoutLine(SuccessEnvelope(data: slots, summary: "\(slots.count) slot(s)").jsonString())
+                    writeStdoutLine(SuccessEnvelope(data: slots, summary: "\(slots.count) lane(s)").jsonString())
                 } else {
                     for slot in slots {
                         writeStdoutLine(formatSlotLine(slot))
@@ -231,9 +231,9 @@ struct XCLaneCLI {
                     confirmed: yes
                 )
                 if json {
-                    writeStdoutLine(SuccessEnvelope(data: removed, summary: "Removed slots: \(removed)").jsonString())
+                    writeStdoutLine(SuccessEnvelope(data: removed, summary: "Removed lanes: \(removed)").jsonString())
                 } else {
-                    writeStdoutLine("Removed slot(s): \(removed.map(String.init).joined(separator: ", "))")
+                    writeStdoutLine("Removed lane(s): \(removed.map(String.init).joined(separator: ", "))")
                 }
                 return 0
             case .prune(let json):
@@ -242,9 +242,9 @@ struct XCLaneCLI {
                 if json {
                     writeStdoutLine(SuccessEnvelope(data: report, summary: "Prune complete").jsonString())
                 } else {
-                    writeStdoutLine("Pruned \(report.removedOrphanRepos.count) orphan repo(s), \(report.expiredSlots.count) slot(s), \(report.rotatedLogs) old log(s), \(report.prunedCacheItems) stale cache item(s), \(report.prunedSimulators.count) simulator(s), \(report.prunedXCBuildDataCount) stale .xcbuilddata dir(s) (\(Housekeeping.formatByteSize(report.reclaimedXCBuildDataBytes)))")
+                    writeStdoutLine("Pruned \(report.removedOrphanRepos.count) orphan repo(s), \(report.expiredSlots.count) lane(s), \(report.rotatedLogs) old log(s), \(report.prunedCacheItems) stale cache item(s), \(report.prunedSimulators.count) simulator(s), \(report.prunedXCBuildDataCount) stale .xcbuilddata dir(s) (\(Housekeeping.formatByteSize(report.reclaimedXCBuildDataBytes)))")
                     if !report.releasedOrphanSlots.isEmpty || !report.prunedDerivedDataSlots.isEmpty {
-                        writeStdoutLine("Orphan-worktree slots: detached \(report.releasedOrphanSlots.count), cleared DerivedData on \(report.prunedDerivedDataSlots.count)")
+                        writeStdoutLine("Orphan-worktree lanes: detached \(report.releasedOrphanSlots.count), cleared DerivedData on \(report.prunedDerivedDataSlots.count)")
                     }
                     let resetTag = report.compilationCacheReset ? " [RESET]" : ""
                     writeStdoutLine("Compilation cache: \(Housekeeping.formatByteSize(report.compilationCacheBytesBefore)) -> \(Housekeeping.formatByteSize(report.compilationCacheBytesAfter)) (limit: \(coordinator.config.compilationCacheLimitMB) MB/repo)\(resetTag)")
@@ -265,8 +265,8 @@ struct XCLaneCLI {
                     }
                     defer { try? logHandle.close() }
 
-                    var childArgs = ["slots", "warm", "--from", effectiveCwd]
-                    if let slot = opts.slot { childArgs += ["--slot", "\(slot)"] }
+                    var childArgs = ["lanes", "warm", "--from", effectiveCwd]
+                    if let slot = opts.slot { childArgs += ["--lane", "\(slot)"] }
                     if let count = opts.count { childArgs += ["--count", "\(count)"] }
                     if opts.all { childArgs.append("--all") }
                     if opts.force { childArgs.append("--force") }
@@ -314,11 +314,11 @@ struct XCLaneCLI {
                         writeStdoutLine(
                             SuccessEnvelope(
                                 data: info,
-                                summary: "Started background slot warming (pid \(info.pid))"
+                                summary: "Started background lane warming (pid \(info.pid))"
                             ).jsonString()
                         )
                     } else {
-                        writeStdoutLine("Started background slot warming (pid=\(info.pid), log=\(logPath))")
+                        writeStdoutLine("Started background lane warming (pid=\(info.pid), log=\(logPath))")
                     }
                     return 0
                 }
@@ -351,12 +351,12 @@ struct XCLaneCLI {
                 if opts.json {
                     let summaryText: String
                     if let skipped = report.skippedReason, report.entries.isEmpty {
-                        summaryText = "Slot warming skipped (\(skipped))"
+                        summaryText = "Lane warming skipped (\(skipped))"
                     } else {
                         let warmedCount = report.entries.filter { $0.status == "warmed" }.count
                         summaryText = report.ok
-                            ? "Warmed \(warmedCount) slot(s)"
-                            : "Slot warming finished with errors"
+                            ? "Warmed \(warmedCount) lane(s)"
+                            : "Lane warming finished with errors"
                     }
                     writeStdoutLine(
                         SuccessEnvelope(
@@ -367,11 +367,11 @@ struct XCLaneCLI {
                     )
                 } else {
                     if let skipped = report.skippedReason, report.entries.isEmpty {
-                        writeStdoutLine("Slot warming skipped (\(skipped))")
+                        writeStdoutLine("Lane warming skipped (\(skipped))")
                     } else {
                         for entry in report.entries {
                             let errSuffix = entry.error.map { " error=\($0)" } ?? ""
-                            writeStdoutLine("slot \(entry.slot): \(entry.status) (\(String(format: "%.2fs", entry.durationSeconds)))\(errSuffix)")
+                            writeStdoutLine("lane \(entry.slot): \(entry.status) (\(String(format: "%.2fs", entry.durationSeconds)))\(errSuffix)")
                         }
                     }
                 }
@@ -524,7 +524,7 @@ struct XCLaneCLI {
                 }
                 if let prof = report.profile {
                     writeStdoutLine("")
-                    writeStdoutLine("Build profile (slot \(prof.slot)):")
+                    writeStdoutLine("Build profile (lane \(prof.slot)):")
                     writeStdoutLine("  build.db:    \(Housekeeping.formatByteSize(prof.buildDbSizeBytes)) (iteration=\(prof.iteration), rules=\(prof.totalRules), tasksInIter=\(prof.tasksInLatestIteration))")
                     writeStdoutLine("  XCBuildData: \(prof.xcbuilddataCount) dir(s), total=\(Housekeeping.formatByteSize(prof.xcbuilddataTotalBytes)), reclaimable=\(Housekeeping.formatByteSize(prof.reclaimableXCBuildDataBytes))")
                     if !prof.topSlowestTasks.isEmpty {
@@ -1322,7 +1322,7 @@ struct XCLaneCLI {
 
     private static func printCompactSummary(_ summary: BuildSummary) {
         let statusText = summary.ok ? "SUCCEEDED" : "FAILED (exit \(summary.exitCode))"
-        writeStdoutLine("xclane \(statusText) | slot \(summary.slot) | \(String(format: "%.2fs", summary.durationSeconds)) | synced: \(summary.syncedFiles) | swiftCompile: \(summary.compiledSwiftFiles)")
+        writeStdoutLine("xclane \(statusText) | lane \(summary.slot) | \(String(format: "%.2fs", summary.durationSeconds)) | synced: \(summary.syncedFiles) | swiftCompile: \(summary.compiledSwiftFiles)")
         if let sim = summary.simulator {
             writeStdoutLine("simulator: \(sim)")
         }
@@ -1422,7 +1422,7 @@ struct XCLaneCLI {
         } else {
             sourceStr = "-"
         }
-        return "slot \(slot.slot): \(stateDesc)\(sizeStr) source=\(sourceStr)"
+        return "lane \(slot.slot): \(stateDesc)\(sizeStr) source=\(sourceStr)"
     }
 
     private static func formatRelativeAge(epochMs: Int64, now: Date = Date()) -> String {

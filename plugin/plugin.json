@@ -1,11 +1,11 @@
 {
   "name": "xclane",
   "displayName": "XCLane",
-  "version": "0.5.2",
-  "description": "Native Xcode build coordinator with warm fixed-path build slots, managed simulator pooling, and Xcode GUI coordination for parallel agents and git worktrees.",
+  "version": "0.6.0",
+  "description": "Native Xcode build coordinator with warm fixed-path build lanes, managed simulator pooling, and Xcode GUI coordination for parallel agents and git worktrees.",
   "suggestedPrompts": [
     "Build the current iOS scheme with xclane and report any warnings or errors",
-    "Run the unit test suite in an isolated xclane simulator slot",
-    "Check xclane build slots, simulator leases, and Xcode GUI status"
+    "Run the unit test suite in an isolated xclane simulator lane",
+    "Check xclane build lanes, simulator leases, and Xcode GUI status"
   ]
 }

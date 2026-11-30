@@ -48,6 +48,22 @@ public struct HousekeepingReport: Codable, Sendable, Equatable {
     public let prunedXCBuildDataCount: Int
     public let reclaimedXCBuildDataBytes: Int64
 
+    private enum CodingKeys: String, CodingKey {
+        case removedOrphanRepos
+        case expiredSlots = "expiredLanes"
+        case releasedOrphanSlots = "releasedOrphanLanes"
+        case prunedDerivedDataSlots = "prunedDerivedDataLanes"
+        case rotatedLogs
+        case prunedSimulators
+        case prunedCacheItems
+        case compilationCacheBytesBefore
+        case compilationCacheBytesAfter
+        case compilationCacheReset
+        case compilationCacheDetails
+        case prunedXCBuildDataCount
+        case reclaimedXCBuildDataBytes
+    }
+
     public init(
         removedOrphanRepos: [String] = [],
         expiredSlots: [String] = [],
@@ -433,8 +449,8 @@ public enum Housekeeping {
         ) else {
             throw XCLaneError(
                 .slotsBusy,
-                "Slot \(slotNumber) is currently locked by an active process",
-                details: ["slot": "\(slotNumber)"]
+                "Lane \(slotNumber) is currently locked by an active process",
+                details: ["lane": "\(slotNumber)"]
             )
         }
         defer { held.release() }
@@ -450,8 +466,8 @@ public enum Housekeeping {
             let err = errno
             throw XCLaneError(
                 .internalError,
-                "Failed to atomically move slot \(slotNumber) for removal: \(String(cString: strerror(err)))",
-                details: ["slot": "\(slotNumber)", "path": paths.dir]
+                "Failed to atomically move lane \(slotNumber) for removal: \(String(cString: strerror(err)))",
+                details: ["lane": "\(slotNumber)", "path": paths.dir]
             )
         }
 

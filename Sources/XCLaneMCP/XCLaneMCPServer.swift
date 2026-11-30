@@ -109,7 +109,7 @@ public final class XCLaneMCPServer: @unchecked Sendable {
 
     public init(
         serverName: String = "xclane",
-        serverVersion: String = "0.5.2",
+        serverVersion: String = "0.6.0",
         env: [String: String] = ProcessInfo.processInfo.environment,
         home: String? = nil,
         defaultCwd: String = FileManager.default.currentDirectoryPath,
@@ -322,7 +322,7 @@ public final class XCLaneMCPServer: @unchecked Sendable {
         switch name {
         case "xclane_status", "xclane_doctor":
             return true
-        case "xclane_slots", "xclane_sim":
+        case "xclane_lanes", "xclane_slots", "xclane_sim":
             let action = args["action"]?.stringValue ?? "list"
             return action == "list"
         case "xclane_job":
@@ -413,7 +413,7 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             let isBackgroundEligible = (name == "xclane_build"
                 || name == "xclane_test"
                 || name == "xclane_run"
-                || (name == "xclane_slots" && arguments["action"]?.stringValue == "warm"))
+                || ((name == "xclane_lanes" || name == "xclane_slots") && arguments["action"]?.stringValue == "warm"))
 
             if !forceForeground, isBackgroundEligible {
                 let explicitBackground = arguments["background"]?.boolValue
@@ -490,16 +490,16 @@ public final class XCLaneMCPServer: @unchecked Sendable {
                 let storageSuffix = report.storage.map { ", Storage: \($0.totalPhysicalBytes / (1024 * 1024)) MB" } ?? ""
                 let summary: String
                 if report.repoWorktree == nil {
-                    summary = "Permits: \(report.activePermits.count)/\(report.maxConcurrent), GUI: \(report.gui.busy ? "busy" : "idle"), Slots: N/A (not in a git repo; pass cwd; known repos: \(report.knownRepos?.count ?? 0))\(storageSuffix)"
+                    summary = "Permits: \(report.activePermits.count)/\(report.maxConcurrent), GUI: \(report.gui.busy ? "busy" : "idle"), Lanes: N/A (not in a git repo; pass cwd; known repos: \(report.knownRepos?.count ?? 0))\(storageSuffix)"
                 } else {
-                    summary = "Permits: \(report.activePermits.count)/\(report.maxConcurrent), GUI: \(report.gui.busy ? "busy" : "idle"), Slots: \(report.slots.count)\(storageSuffix)"
+                    summary = "Permits: \(report.activePermits.count)/\(report.maxConcurrent), GUI: \(report.gui.busy ? "busy" : "idle"), Lanes: \(report.slots.count)\(storageSuffix)"
                 }
                 let envelope = SuccessEnvelope(
                     data: report,
                     summary: summary
                 )
                 return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
-            case "xclane_slots":
+            case "xclane_lanes", "xclane_slots":
                 return try await handleSlotsTool(coordinator: coordinator, cwd: cwd, arguments: arguments, onStatus: statusEmitter)
             case "xclane_sim":
                 return try await handleSimTool(coordinator: coordinator, arguments: arguments)
@@ -580,7 +580,7 @@ public final class XCLaneMCPServer: @unchecked Sendable {
         let request = XcodeBuildRunRequest(
             args: args,
             cwd: cwd,
-            requestedSlot: arguments["slot"]?.intValue,
+            requestedSlot: arguments["lane"]?.intValue ?? arguments["slot"]?.intValue,
             waitSeconds: arguments["waitSeconds"]?.intValue,
             noYield: arguments["noYield"]?.boolValue ?? false,
             noCache: arguments["noCache"]?.boolValue ?? false,
@@ -590,7 +590,7 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             fastAgent: arguments["fastAgent"]?.boolValue,
             affected: affected,
             affectedBase: affectedBase,
-            simSlot: arguments["simSlot"]?.boolValue,
+            simSlot: arguments["simLane"]?.boolValue ?? arguments["simSlot"]?.boolValue,
             simDevice: arguments["simDevice"]?.stringValue,
             simOS: arguments["simOS"]?.stringValue,
             shards: arguments["shards"]?.intValue,
@@ -610,7 +610,7 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             ok: summary.ok,
             data: summary,
             summary: summary.ok
-                ? "xcodebuild \(defaultAction) succeeded on slot \(summary.slot) in \(String(format: "%.1fs", summary.durationSeconds))"
+                ? "xcodebuild \(defaultAction) succeeded on lane \(summary.slot) in \(String(format: "%.1fs", summary.durationSeconds))"
                 : "xcodebuild \(defaultAction) failed (exit \(summary.exitCode)) with \(summary.errors.count) error(s)"
         )
         return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: !summary.ok)
@@ -629,7 +629,7 @@ public final class XCLaneMCPServer: @unchecked Sendable {
         let request = CommandRunRequest(
             command: command,
             cwd: cwd,
-            requestedSlot: arguments["slot"]?.intValue,
+            requestedSlot: arguments["lane"]?.intValue ?? arguments["slot"]?.intValue,
             waitSeconds: arguments["waitSeconds"]?.intValue,
             noYield: arguments["noYield"]?.boolValue ?? false,
             noCache: arguments["noCache"]?.boolValue ?? false,
@@ -647,7 +647,7 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             ok: summary.ok,
             data: summary,
             summary: summary.ok
-                ? "Command succeeded on slot \(summary.slot)"
+                ? "Command succeeded on lane \(summary.slot)"
                 : "Command failed (exit \(summary.exitCode))"
         )
         return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: !summary.ok)
@@ -664,16 +664,16 @@ public final class XCLaneMCPServer: @unchecked Sendable {
         case "list":
             let sizes = arguments["sizes"]?.boolValue ?? false
             let slots = try coordinator.listSlots(from: cwd, sizes: sizes)
-            let envelope = SuccessEnvelope(data: slots, summary: "\(slots.count) slot(s)")
+            let envelope = SuccessEnvelope(data: slots, summary: "\(slots.count) lane(s)")
             return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
         case "remove":
             let removed = try coordinator.removeSlots(
                 from: cwd,
-                slotNumber: arguments["slot"]?.intValue,
+                slotNumber: arguments["lane"]?.intValue ?? arguments["slot"]?.intValue,
                 all: arguments["all"]?.boolValue ?? false,
                 confirmed: arguments["confirm"]?.boolValue ?? false
             )
-            let envelope = SuccessEnvelope(data: removed, summary: "Removed slot(s): \(removed)")
+            let envelope = SuccessEnvelope(data: removed, summary: "Removed lane(s): \(removed)")
             return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
         case "prune":
             let report = Housekeeping.sweepIfDue(root: coordinator.root, config: coordinator.config, force: true)
@@ -716,7 +716,7 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             }
             let warmReq = SlotWarmRequest(
                 cwd: cwd,
-                slot: arguments["slot"]?.intValue,
+                slot: arguments["lane"]?.intValue ?? arguments["slot"]?.intValue,
                 count: arguments["count"]?.intValue,
                 all: arguments["all"]?.boolValue ?? false,
                 force: arguments["force"]?.boolValue ?? false,
@@ -737,14 +737,14 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             let warmedCount = report.entries.filter { $0.status == "warmed" }.count
             let summaryText: String
             if let skipped = report.skippedReason, report.entries.isEmpty {
-                summaryText = "Slot warming skipped (\(skipped))"
+                summaryText = "Lane warming skipped (\(skipped))"
             } else {
-                summaryText = report.ok ? "Warmed \(warmedCount) slot(s)" : "Slot warming finished with errors"
+                summaryText = report.ok ? "Warmed \(warmedCount) lane(s)" : "Lane warming finished with errors"
             }
             let envelope = SuccessEnvelope(ok: report.ok, data: report, summary: summaryText)
             return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: !report.ok)
         default:
-            throw XCLaneError(.usageError, "Unknown slots action: \(action) (expected list, remove, prune, or warm)")
+            throw XCLaneError(.usageError, "Unknown lanes action: \(action) (expected list, remove, prune, or warm)")
         }
     }
 
@@ -1324,7 +1324,7 @@ public final class XCLaneMCPServer: @unchecked Sendable {
         [
             toolDef(
                 name: "xclane_build",
-                description: "Run an xcodebuild build in a warm synchronized xclane build slot with shared caches and Xcode GUI yield. First cold build warms the slot; subsequent builds across worktrees run incrementally.",
+                description: "Run an xcodebuild build in a warm synchronized xclane build lane with shared caches and Xcode GUI yield. First cold build warms the lane; subsequent builds across worktrees run incrementally.",
                 properties: [
                     "cwd": prop("string", "Working directory inside the target git worktree"),
                     "project": prop("string", "Path to .xcodeproj"),
@@ -1334,8 +1334,8 @@ public final class XCLaneMCPServer: @unchecked Sendable {
                     "destination": prop("string", "xcodebuild -destination specifier"),
                     "action": prop("string", "xcodebuild action (default: build; e.g. archive, analyze, build-for-testing)"),
                     "extraArgs": arrayProp("Additional xcodebuild arguments"),
-                    "slot": prop("integer", "Pin to a specific slot number"),
-                    "waitSeconds": prop("integer", "Maximum seconds to wait for GUI yield, permit, or slot"),
+                    "lane": prop("integer", "Pin to a specific lane number"),
+                    "waitSeconds": prop("integer", "Maximum seconds to wait for GUI yield, permit, or lane"),
                     "stallTimeoutSeconds": prop("integer", "Kill stalled build after N idle seconds (0 disables)"),
                     "noYield": prop("boolean", "Bypass Xcode GUI yield gate"),
                     "cache": prop("boolean", "Enable shared LLVM compilation cache (CAS)"),
@@ -1350,7 +1350,7 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             ),
             toolDef(
                 name: "xclane_test",
-                description: "Run xcodebuild test in a warm xclane build slot with automatic isolated simulator clone leasing and parsed test results.",
+                description: "Run xcodebuild test in a warm xclane build lane with automatic isolated simulator clone leasing and parsed test results.",
                 properties: [
                     "cwd": prop("string", "Working directory inside the target git worktree"),
                     "project": prop("string", "Path to .xcodeproj"),
@@ -1362,10 +1362,10 @@ public final class XCLaneMCPServer: @unchecked Sendable {
                     "onlyTesting": arrayProp("Test identifiers to include (-only-testing:<id>)"),
                     "skipTesting": arrayProp("Test identifiers to exclude (-skip-testing:<id>)"),
                     "extraArgs": arrayProp("Additional xcodebuild arguments"),
-                    "slot": prop("integer", "Pin to a specific slot number"),
-                    "waitSeconds": prop("integer", "Maximum seconds to wait for GUI yield, permit, slot, or simulator"),
+                    "lane": prop("integer", "Pin to a specific lane number"),
+                    "waitSeconds": prop("integer", "Maximum seconds to wait for GUI yield, permit, lane, or simulator"),
                     "stallTimeoutSeconds": prop("integer", "Kill stalled test run after N idle seconds (0 disables)"),
-                    "simSlot": prop("boolean", "Explicitly enable/disable simulator clone leasing"),
+                    "simLane": prop("boolean", "Explicitly enable/disable simulator clone leasing"),
                     "simDevice": prop("string", "Override simulator device name"),
                     "simOS": prop("string", "Override simulator OS version"),
                     "shards": prop("integer", "Build once (build-for-testing) and fan tests across N isolated simulator clones in parallel"),
@@ -1383,12 +1383,12 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             ),
             toolDef(
                 name: "xclane_run",
-                description: "Run an arbitrary command inside a warm synchronized xclane build slot.",
+                description: "Run an arbitrary command inside a warm synchronized xclane build lane.",
                 properties: [
                     "cwd": prop("string", "Working directory inside the target git worktree"),
                     "command": arrayProp("Command and arguments to execute"),
-                    "slot": prop("integer", "Pin to a specific slot number"),
-                    "waitSeconds": prop("integer", "Maximum seconds to wait for GUI yield, permit, or slot"),
+                    "lane": prop("integer", "Pin to a specific lane number"),
+                    "waitSeconds": prop("integer", "Maximum seconds to wait for GUI yield, permit, or lane"),
                     "stallTimeoutSeconds": prop("integer", "Kill stalled command after N idle seconds (0 disables)"),
                     "noYield": prop("boolean", "Bypass Xcode GUI yield gate"),
                     "background": prop("boolean", "Run asynchronously in the background and return a jobId immediately (poll with xclane_job). Set false to disable auto-backgrounding"),
@@ -1398,7 +1398,7 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             ),
             toolDef(
                 name: "xclane_job",
-                description: "Inspect, wait on, list, read logs from, or cancel background jobs launched explicitly or auto-backgrounded from xclane_build, xclane_test, xclane_run, or xclane_slots(warm).",
+                description: "Inspect, wait on, list, read logs from, or cancel background jobs launched explicitly or auto-backgrounded from xclane_build, xclane_test, xclane_run, or xclane_lanes(warm).",
                 properties: [
                     "action": prop("string", "Action to perform: status, wait, list, log, or cancel (default: status)"),
                     "jobId": prop("string", "Background job ID returned by a background/auto-backgrounded call"),
@@ -1410,27 +1410,27 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             ),
             toolDef(
                 name: "xclane_status",
-                description: "Inspect active machine-wide permits, Xcode GUI yield status, repo build slots, and managed simulator clones.",
+                description: "Inspect active machine-wide permits, Xcode GUI yield status, repo build lanes, and managed simulator clones.",
                 properties: [
-                    "cwd": prop("string", "Working directory to resolve repo slots"),
-                    "sizes": prop("boolean", "Include disk size calculation for each slot"),
+                    "cwd": prop("string", "Working directory to resolve repo lanes"),
+                    "sizes": prop("boolean", "Include disk size calculation for each lane"),
                 ]
             ),
             toolDef(
-                name: "xclane_slots",
-                description: "List, remove, prune, or pre-warm build slots for a repository.",
+                name: "xclane_lanes",
+                description: "List, remove, prune, or pre-warm build lanes for a repository.",
                 properties: [
                     "cwd": prop("string", "Working directory inside the target git repo"),
                     "action": prop("string", "Action to perform: list, remove, prune, or warm"),
-                    "slot": prop("integer", "Slot number to remove (action=remove) or warm (action=warm)"),
-                    "count": prop("integer", "Maximum number of slots to warm (action=warm, default: 1)"),
-                    "all": prop("boolean", "Remove all slots (action=remove) or warm all eligible idle slots (action=warm)"),
-                    "confirm": prop("boolean", "Confirm destructive slot removal"),
+                    "lane": prop("integer", "Lane number to remove (action=remove) or warm (action=warm)"),
+                    "count": prop("integer", "Maximum number of lanes to warm (action=warm, default: 1)"),
+                    "all": prop("boolean", "Remove all lanes (action=remove) or warm all eligible idle lanes (action=warm)"),
+                    "confirm": prop("boolean", "Confirm destructive lane removal"),
                     "sizes": prop("boolean", "Include disk size calculation (action=list)"),
-                    "force": prop("boolean", "Re-warm slots even if already warm at HEAD (action=warm)"),
+                    "force": prop("boolean", "Re-warm lanes even if already warm at HEAD (action=warm)"),
                     "ifIdle": prop("boolean", "Skip warming if builds or Xcode GUI are active (action=warm)"),
                     "lowPriority": prop("boolean", "Throttle warming CPU/I/O with utility QoS (action=warm, default: true)"),
-                    "waitSeconds": prop("integer", "Max seconds to wait for GUI yield/permit/slot (action=warm)"),
+                    "waitSeconds": prop("integer", "Max seconds to wait for GUI yield/permit/lane (action=warm)"),
                     "stallTimeoutSeconds": prop("integer", "Kill stalled warm build after N idle seconds"),
                     "noYield": prop("boolean", "Bypass Xcode GUI yield gate (action=warm)"),
                     "cache": prop("boolean", "Enable shared LLVM compilation cache (CAS) (action=warm)"),

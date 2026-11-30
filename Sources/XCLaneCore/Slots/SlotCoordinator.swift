@@ -16,6 +16,23 @@ public struct SlotInfo: Codable, Sendable, Equatable {
     public let dirtyCount: Int
     public let sizeBytes: Int64?
 
+    private enum CodingKeys: String, CodingKey {
+        case slot = "lane"
+        case busy
+        case status
+        case holder
+        case source
+        case sourceMissing
+        case head
+        case usedAtEpochMs
+        case lastBuiltAtEpochMs
+        case lastCommandSeconds
+        case lastCacheEnabled
+        case buildFlavor
+        case dirtyCount
+        case sizeBytes
+    }
+
     public init(
         slot: Int,
         busy: Bool,
@@ -62,6 +79,20 @@ public struct StorageBreakdown: Codable, Sendable, Equatable {
     public let simulatorsPhysicalBytes: Int64
     public let totalPhysicalBytes: Int64
 
+    private enum CodingKeys: String, CodingKey {
+        case slotsPhysicalBytes = "lanesPhysicalBytes"
+        case cachePhysicalBytes
+        case compilationCachePhysicalBytes
+        case packageCachePhysicalBytes
+        case sourcePackagesSnapshotPhysicalBytes
+        case dsymCachePhysicalBytes
+        case otherCachePhysicalBytes
+        case sharedSDKCachePhysicalBytes
+        case logsPhysicalBytes
+        case simulatorsPhysicalBytes
+        case totalPhysicalBytes
+    }
+
     public init(
         slotsPhysicalBytes: Int64,
         cachePhysicalBytes: Int64,
@@ -103,6 +134,19 @@ public struct StatusReport: Codable, Sendable, Equatable {
     public let slots: [SlotInfo]
     public let simulators: [ManagedSimulatorInfo]
     public let storage: StorageBreakdown?
+
+    private enum CodingKeys: String, CodingKey {
+        case root
+        case maxConcurrent
+        case configuredSlots = "configuredLanes"
+        case activePermits
+        case gui
+        case repoWorktree
+        case knownRepos
+        case slots = "lanes"
+        case simulators
+        case storage
+    }
 
     public init(
         root: String,
@@ -230,6 +274,14 @@ public struct SlotWarmEntry: Codable, Sendable, Equatable {
     public let durationSeconds: Double
     public let compiledSwiftFiles: Int?
     public let error: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case slot = "lane"
+        case status
+        case durationSeconds
+        case compiledSwiftFiles
+        case error
+    }
 
     public init(
         slot: Int,
@@ -555,7 +607,7 @@ public struct SlotCoordinator: Sendable {
         let acquireLabel = initialState.head == nil
             ? "cold"
             : (initialState.buildFlavor == nil ? "synced, not built" : "warm")
-        onStatus?("Slot \(slotPaths.n) acquired (\(acquireLabel))")
+        onStatus?("Lane \(slotPaths.n) acquired (\(acquireLabel))")
 
         // 5) Ensure locked detached git worktree, sync files, save state, run PrepareRunner
         let isWarmSlot = (initialState.head != nil)
@@ -609,17 +661,17 @@ public struct SlotCoordinator: Sendable {
         if let previousFlavor, !previousFlavor.isEquivalent(to: rewritten.flavor) {
             let flavorChangeDesc = previousFlavor.transitionDescription(to: rewritten.flavor)
             onStatus?(
-                "Slot \(slotPaths.n): switched build flavor (\(flavorChangeDesc)); shared modules may rebuild"
+                "Lane \(slotPaths.n): switched build flavor (\(flavorChangeDesc)); shared modules may rebuild"
             )
             if let prevCache = initialState.lastCacheEnabled, prevCache != currentCacheEnabled {
                 onStatus?(
-                    "Slot \(slotPaths.n): switched cache mode (\(prevCache ? "--cache" : "default") -> \(currentCacheEnabled ? "--cache" : "default")); full rebuild expected — stick to one cache mode per repo to avoid duplicate DerivedData"
+                    "Lane \(slotPaths.n): switched cache mode (\(prevCache ? "--cache" : "default") -> \(currentCacheEnabled ? "--cache" : "default")); full rebuild expected — stick to one cache mode per repo to avoid duplicate DerivedData"
                 )
             }
         }
 
         // Never pass XCLANE_WORKTREE into xcodebuild (Xcode hashes env into build plans),
-        // and compare env stability before adding slot-specific XCLANE_SLOT/XCLANE_DERIVED_DATA.
+        // and compare env stability before adding lane-specific XCLANE_LANE/XCLANE_SLOT/XCLANE_DERIVED_DATA.
         var env = EnvSanitizer.sanitize(request.rawEnv, config: config.env, cwd: rewritten.cwd)
         env.removeValue(forKey: "XCLANE_WORKTREE")
         var envForDiff = env
@@ -629,6 +681,7 @@ public struct SlotCoordinator: Sendable {
             statePath: XCLaneLayout.lastEnvPath(root: root),
             recordCurrent: true
         )
+        env["XCLANE_LANE"] = "\(slotPaths.n)"
         env["XCLANE_SLOT"] = "\(slotPaths.n)"
         env["XCLANE_DERIVED_DATA"] = slotPaths.derivedData
         let syncEnd = Date()
@@ -637,11 +690,11 @@ public struct SlotCoordinator: Sendable {
         let syncElapsed = syncEnd.timeIntervalSince(checkoutEnd)
         if isWarmSlot {
             onStatus?(
-                "Slot \(slotPaths.n): synced \(syncResult.copied) changed file(s) (\(syncResult.skippedStatHit) stat-skipped, \(syncResult.skippedOIDHit) OID-skipped) in \(String(format: "%.2fs", syncElapsed))"
+                "Lane \(slotPaths.n): synced \(syncResult.copied) changed file(s) (\(syncResult.skippedStatHit) stat-skipped, \(syncResult.skippedOIDHit) OID-skipped) in \(String(format: "%.2fs", syncElapsed))"
             )
         } else {
             onStatus?(
-                "Slot \(slotPaths.n): initialized cold slot checkout in \(String(format: "%.2fs", checkoutElapsed)); initial sync copied \(syncResult.copied) file(s) (\(syncResult.skippedContentMatch) verified against fresh checkout) in \(String(format: "%.2fs", syncElapsed))"
+                "Lane \(slotPaths.n): initialized cold lane checkout in \(String(format: "%.2fs", checkoutElapsed)); initial sync copied \(syncResult.copied) file(s) (\(syncResult.skippedContentMatch) verified against fresh checkout) in \(String(format: "%.2fs", syncElapsed))"
             )
         }
 
@@ -665,7 +718,7 @@ public struct SlotCoordinator: Sendable {
             containerRelPath: rewritten.containerRelativePath
         )
         if bootstrapResult.bootstrapped, let desc = bootstrapResult.sourceDescription {
-            onStatus?("Slot \(slotPaths.n): bootstrapped SourcePackages from \(desc)")
+            onStatus?("Lane \(slotPaths.n): bootstrapped SourcePackages from \(desc)")
         }
         if let donorHash = bootstrapResult.donorPackageResolvedHash, state.packageResolvedHash == nil {
             state.packageResolvedHash = donorHash
@@ -709,7 +762,7 @@ public struct SlotCoordinator: Sendable {
                         resolvedAffectedTargets = impact.affectedTestTargets
                         if impact.affectedTestTargets.isEmpty {
                             onStatus?(
-                                "Slot \(slotPaths.n): --affected found 0 impacted test target(s) across \(changed.count) changed file(s); skipping test execution"
+                                "Lane \(slotPaths.n): --affected found 0 impacted test target(s) across \(changed.count) changed file(s); skipping test execution"
                             )
                             let endTime = Date()
                             let emptyTimings = BuildTimings(
@@ -742,18 +795,18 @@ public struct SlotCoordinator: Sendable {
                             finalArgs.append("-only-testing:\(target)")
                         }
                         onStatus?(
-                            "Slot \(slotPaths.n): --affected running \(impact.affectedTestTargets.count) impacted test target(s): \(impact.affectedTestTargets.joined(separator: ", "))"
+                            "Lane \(slotPaths.n): --affected running \(impact.affectedTestTargets.count) impacted test target(s): \(impact.affectedTestTargets.joined(separator: ", "))"
                         )
                     } else {
                         onStatus?(
-                            "Slot \(slotPaths.n): --affected falling back to full tests (\(impact.fallbackReason ?? "graph unavailable"))"
+                            "Lane \(slotPaths.n): --affected falling back to full tests (\(impact.fallbackReason ?? "graph unavailable"))"
                         )
                     }
                 } else {
-                    onStatus?("Slot \(slotPaths.n): --affected found no PIFCache yet; running full test suite")
+                    onStatus?("Lane \(slotPaths.n): --affected found no PIFCache yet; running full test suite")
                 }
             } else {
-                onStatus?("Slot \(slotPaths.n): --affected falling back to full tests (no previous commit for HEAD~1)")
+                onStatus?("Lane \(slotPaths.n): --affected falling back to full tests (no previous commit for HEAD~1)")
             }
         }
 
@@ -769,11 +822,11 @@ public struct SlotCoordinator: Sendable {
         case .skipOffline:
             finalArgs.append(contentsOf: ["-skipPackageUpdates", "-onlyUsePackageVersionsFromResolvedFile"])
         case .formatChanged:
-            onStatus?("Slot \(slotPaths.n): package hash format changed; resolving Swift packages once...")
+            onStatus?("Lane \(slotPaths.n): package hash format changed; resolving Swift packages once...")
         case .coldSlot:
-            onStatus?("Slot \(slotPaths.n): resolving Swift packages from network (cold slot)...")
+            onStatus?("Lane \(slotPaths.n): resolving Swift packages from network (cold lane)...")
         case .resolvedChanged:
-            onStatus?("Slot \(slotPaths.n): resolving Swift packages from network (Package.resolved changed)...")
+            onStatus?("Lane \(slotPaths.n): resolving Swift packages from network (Package.resolved changed)...")
         case .callerOverride, .noResolvedFile:
             break
         }
@@ -823,7 +876,7 @@ public struct SlotCoordinator: Sendable {
            request.simSlot != false,
            let explicitUDID = rewritten.explicitSimulatorUDID
         {
-            onStatus?("Slot \(slotPaths.n): explicit simulator id=\(explicitUDID) specified; running single-simulator test instead of sharding")
+            onStatus?("Lane \(slotPaths.n): explicit simulator id=\(explicitUDID) specified; running single-simulator test instead of sharding")
         }
 
         let hasAnyDestination = finalArgs.contains("-destination")
@@ -847,7 +900,7 @@ public struct SlotCoordinator: Sendable {
                     deviceName: deviceName,
                     platform: simReq.platform,
                     osVersion: osVersion,
-                    label: "xcodebuild-slot-\(slotPaths.n)",
+                    label: "xcodebuild-lane-\(slotPaths.n)",
                     worktree: repo.worktree,
                     waitSeconds: effectiveWait
                 )
@@ -858,7 +911,7 @@ public struct SlotCoordinator: Sendable {
                     platform: simReq.platform,
                     udid: lease.udid
                 )
-                onStatus?("Slot \(slotPaths.n): leased simulator \(lease.name) (\(lease.udid))")
+                onStatus?("Lane \(slotPaths.n): leased simulator \(lease.name) (\(lease.udid))")
             } else if !hasAnyDestination {
                 let deviceName = request.simDevice ?? projectConfig.sim?.deviceName ?? config.simPool.defaultDeviceName
                 let osVersion = request.simOS ?? projectConfig.sim?.osVersion
@@ -866,13 +919,13 @@ public struct SlotCoordinator: Sendable {
                     deviceName: deviceName,
                     platform: "iOS Simulator",
                     osVersion: osVersion,
-                    label: "xcodebuild-slot-\(slotPaths.n)",
+                    label: "xcodebuild-lane-\(slotPaths.n)",
                     worktree: repo.worktree,
                     waitSeconds: effectiveWait
                 )
                 simLease = lease
                 finalArgs.append(contentsOf: ["-destination", "platform=iOS Simulator,id=\(lease.udid)"])
-                onStatus?("Slot \(slotPaths.n): leased simulator \(lease.name) (\(lease.udid))")
+                onStatus?("Lane \(slotPaths.n): leased simulator \(lease.name) (\(lease.udid))")
             }
         } else if request.simSlot != false,
                   rewritten.isTestAction,
@@ -881,12 +934,12 @@ public struct SlotCoordinator: Sendable {
             let pool = SimulatorPool(root: root, config: config.simPool, simctl: simctl)
             let lease = try await pool.leaseExplicit(
                 udid: explicitUDID,
-                label: "xcodebuild-slot-\(slotPaths.n)",
+                label: "xcodebuild-lane-\(slotPaths.n)",
                 worktree: repo.worktree,
                 waitSeconds: effectiveWait
             )
             simLease = lease
-            onStatus?("Slot \(slotPaths.n): locked explicit simulator \(explicitUDID)")
+            onStatus?("Lane \(slotPaths.n): locked explicit simulator \(explicitUDID)")
         } else if request.simSlot != false,
                   let simReq = rewritten.simulatorRequest
         {
@@ -928,7 +981,7 @@ public struct SlotCoordinator: Sendable {
         )
         finalArgs = cappedArgs
         if let cappedJobs {
-            onStatus?("Slot \(slotPaths.n): capping -jobs to \(cappedJobs) (\(effectiveConcurrency)x concurrency cap)")
+            onStatus?("Lane \(slotPaths.n): capping -jobs to \(cappedJobs) (\(effectiveConcurrency)x concurrency cap)")
         }
 
         // 7) Run xcodebuild with OutputPathMapper, log tee, env sanitization, and stall watchdog
@@ -938,7 +991,7 @@ public struct SlotCoordinator: Sendable {
         let xcodebuildArgv = request.lowPriority
             ? ProcessRunner.wrapLowPriority(argv: ["xcodebuild"] + finalArgs, env: env)
             : ["xcodebuild"] + finalArgs
-        onStatus?("Slot \(slotPaths.n): running xcodebuild (log: \(logPath))")
+        onStatus?("Lane \(slotPaths.n): running xcodebuild (log: \(logPath))")
         let bootstrapEnd = Date()
 
         let diagnosticAccumulator = DiagnosticParser.StreamAccumulator()
@@ -967,7 +1020,7 @@ public struct SlotCoordinator: Sendable {
         )) ?? WriteBackResult()
         if !writeBackResult.returned.isEmpty || !writeBackResult.deleted.isEmpty || !writeBackResult.conflicts.isEmpty {
             onStatus?(
-                "Slot \(slotPaths.n): write-back returned=\(writeBackResult.returned.count) deleted=\(writeBackResult.deleted.count) conflicts=\(writeBackResult.conflicts.count)"
+                "Lane \(slotPaths.n): write-back returned=\(writeBackResult.returned.count) deleted=\(writeBackResult.deleted.count) conflicts=\(writeBackResult.conflicts.count)"
             )
         }
         let writeBackEnd = Date()
@@ -1211,6 +1264,7 @@ public struct SlotCoordinator: Sendable {
 
         let slotCwd = mapSubpath(request.cwd, from: repo.worktree, to: slotPaths.src)
         var env = EnvSanitizer.sanitize(request.rawEnv, config: config.env, cwd: slotCwd)
+        env["XCLANE_LANE"] = "\(slotPaths.n)"
         env["XCLANE_SLOT"] = "\(slotPaths.n)"
         env["XCLANE_DERIVED_DATA"] = slotPaths.derivedData
         env["XCLANE_WORKTREE"] = repo.worktree
@@ -1230,7 +1284,7 @@ public struct SlotCoordinator: Sendable {
 
         // 6) Run streaming command
         let logPath = makeLogPath(in: repo.logsDir, slot: slotPaths.n, label: "run")
-        onStatus?("Slot \(slotPaths.n): running command (log: \(logPath))")
+        onStatus?("Lane \(slotPaths.n): running command (log: \(logPath))")
         let mapper = OutputPathMapper(slotSrc: slotPaths.src, worktree: repo.worktree)
         let stallTimeout = request.stallTimeoutSeconds ?? config.stallTimeoutSeconds
         let bootstrapEnd = Date()
@@ -1415,8 +1469,8 @@ public struct SlotCoordinator: Sendable {
         guard confirmed else {
             throw XCLaneError(
                 .confirmationRequired,
-                "Removing build slots deletes DerivedData caches; pass `--yes` (or `confirm: true`) to proceed.",
-                next: [NextAction(command: "xclane slots remove \(all ? "--all" : "\(slotNumber ?? 1)") --yes", why: "confirm slot removal")]
+                "Removing build lanes deletes DerivedData caches; pass `--yes` (or `confirm: true`) to proceed.",
+                next: [NextAction(command: "xclane lanes remove \(all ? "--all" : "\(slotNumber ?? 1)") --yes", why: "confirm lane removal")]
             )
         }
 
@@ -1433,11 +1487,11 @@ public struct SlotCoordinator: Sendable {
         }
 
         guard let slotNumber else {
-            throw XCLaneError(.usageError, "Specify a slot number or --all")
+            throw XCLaneError(.usageError, "Specify a lane number or --all")
         }
         let existed = try Housekeeping.removeSlotAtomically(repo: repo, slotNumber: slotNumber)
         if !existed {
-            throw XCLaneError(.slotNotFound, "Slot \(slotNumber) does not exist for this repository")
+            throw XCLaneError(.slotNotFound, "Lane \(slotNumber) does not exist for this repository")
         }
         return [slotNumber]
     }
@@ -1552,7 +1606,7 @@ public struct SlotCoordinator: Sendable {
                 throw XCLaneError(
                     .usageError,
                     "No previous build found to replay for repository \(repo.worktree)",
-                    hint: "Pass xcodebuild arguments after `--`, e.g. `xclane slots warm -- -scheme App -destination 'generic/platform=iOS Simulator' build`."
+                    hint: "Pass xcodebuild arguments after `--`, e.g. `xclane lanes warm -- -scheme App -destination 'generic/platform=iOS Simulator' build`."
                 )
             }
             rawWarmArgs = foundArgs
@@ -1595,7 +1649,7 @@ public struct SlotCoordinator: Sendable {
         )
 
         if let skipReason = await checkIdleSkipReason() {
-            onStatus?("Skipping slot pre-warming (\(skipReason))")
+            onStatus?("Skipping lane pre-warming (\(skipReason))")
             return SlotWarmReport(
                 ok: true,
                 repoWorktree: repo.worktree,
@@ -1625,7 +1679,7 @@ public struct SlotCoordinator: Sendable {
 
         var entries = selection.skipped
         if selection.toWarm.isEmpty {
-            onStatus?("No slots require warming")
+            onStatus?("No lanes require warming")
             return SlotWarmReport(
                 ok: true,
                 repoWorktree: repo.worktree,
@@ -1642,13 +1696,13 @@ public struct SlotCoordinator: Sendable {
 
         for targetSlot in selection.toWarm {
             if let skipReason = await checkIdleSkipReason() {
-                onStatus?("Stopping slot pre-warming before slot \(targetSlot) (\(skipReason))")
+                onStatus?("Stopping lane pre-warming before lane \(targetSlot) (\(skipReason))")
                 stopReason = skipReason
                 entries.append(SlotWarmEntry(slot: targetSlot, status: "skipped_idle"))
                 break
             }
 
-            onStatus?("Pre-warming slot \(targetSlot)\(request.lowPriority ? " (low-priority utility QoS)" : "")...")
+            onStatus?("Pre-warming lane \(targetSlot)\(request.lowPriority ? " (low-priority utility QoS)" : "")...")
             let warmStart = Date()
             do {
                 let summary = try await runXcodebuild(
@@ -1687,7 +1741,7 @@ public struct SlotCoordinator: Sendable {
                 )
             } catch let err as XCLaneError {
                 if request.ifIdle && (err.code == .slotsBusy || err.code == .xcodeGUIBusy) {
-                    stopReason = err.code == .xcodeGUIBusy ? "xcode_gui_busy" : "slots_busy"
+                    stopReason = err.code == .xcodeGUIBusy ? "xcode_gui_busy" : "lanes_busy"
                     entries.append(SlotWarmEntry(slot: targetSlot, status: "skipped_idle", durationSeconds: Date().timeIntervalSince(warmStart)))
                     break
                 }
@@ -1788,6 +1842,7 @@ public struct SlotCoordinator: Sendable {
         var envForDiff = EnvSanitizer.sanitize(rawEnv, config: config.env, cwd: cwd)
         envForDiff.removeValue(forKey: "PWD")
         envForDiff.removeValue(forKey: "XCLANE_WORKTREE")
+        envForDiff.removeValue(forKey: "XCLANE_LANE")
         envForDiff.removeValue(forKey: "XCLANE_SLOT")
         envForDiff.removeValue(forKey: "XCLANE_DERIVED_DATA")
 
@@ -1838,7 +1893,7 @@ public struct SlotCoordinator: Sendable {
                         DoctorCheck(
                             name: "build_profile",
                             ok: true,
-                            detail: "Slot \(report.slot): \(report.tasksInLatestIteration) tasks (iter \(report.iteration)), \(report.xcbuilddataCount) .xcbuilddata dirs (\(reclaimableMB) MB reclaimable)"
+                            detail: "Lane \(report.slot): \(report.tasksInLatestIteration) tasks (iter \(report.iteration)), \(report.xcbuilddataCount) .xcbuilddata dirs (\(reclaimableMB) MB reclaimable)"
                         )
                     )
                 } else {
@@ -2239,7 +2294,7 @@ public struct SlotCoordinator: Sendable {
         let cappedShards = min(requestedShards, config.simPool.maxClones)
         if requestedShards > config.simPool.maxClones {
             onStatus?(
-                "Slot \(slotPaths.n): requested \(requestedShards) shards capped to simPool.maxClones (\(config.simPool.maxClones))"
+                "Lane \(slotPaths.n): requested \(requestedShards) shards capped to simPool.maxClones (\(config.simPool.maxClones))"
             )
         }
 
@@ -2248,7 +2303,7 @@ public struct SlotCoordinator: Sendable {
             deviceName: deviceName,
             osVersion: osVersion,
             platform: destPlatform,
-            label: "xcodebuild-slot-\(slotPaths.n)-shard",
+            label: "xcodebuild-lane-\(slotPaths.n)-shard",
             worktree: repo.worktree,
             waitSeconds: effectiveWait
         )
@@ -2259,7 +2314,7 @@ public struct SlotCoordinator: Sendable {
         }
 
         onStatus?(
-            "Slot \(slotPaths.n): leased \(shardLeases.count) simulator(s) for parallel sharding: \(shardLeases.map { "\($0.name) (\($0.udid))" }.joined(separator: ", "))"
+            "Lane \(slotPaths.n): leased \(shardLeases.count) simulator(s) for parallel sharding: \(shardLeases.map { "\($0.name) (\($0.udid))" }.joined(separator: ", "))"
         )
         pool.prebootAll(shardLeases)
 
@@ -2288,7 +2343,7 @@ public struct SlotCoordinator: Sendable {
         )
         buildArgs = cappedBuildArgs
         if let cappedJobs {
-            onStatus?("Slot \(slotPaths.n): capping -jobs to \(cappedJobs) (\(effectiveConcurrency)x concurrency cap)")
+            onStatus?("Lane \(slotPaths.n): capping -jobs to \(cappedJobs) (\(effectiveConcurrency)x concurrency cap)")
         }
 
         let mapper = OutputPathMapper(slotSrc: slotPaths.src, worktree: repo.worktree)
@@ -2297,7 +2352,7 @@ public struct SlotCoordinator: Sendable {
         let buildArgv = request.lowPriority
             ? ProcessRunner.wrapLowPriority(argv: ["xcodebuild"] + buildArgs, env: env)
             : ["xcodebuild"] + buildArgs
-        onStatus?("Slot \(slotPaths.n): shard phase 1/3 build-for-testing (log: \(buildLogPath))")
+        onStatus?("Lane \(slotPaths.n): shard phase 1/3 build-for-testing (log: \(buildLogPath))")
         let bootstrapEnd = Date()
 
         let buildAccumulator = DiagnosticParser.StreamAccumulator()
@@ -2430,7 +2485,7 @@ public struct SlotCoordinator: Sendable {
             originalArgs: finalArgs
         )
         let enumLogPath = makeLogPath(in: repo.logsDir, slot: slotPaths.n, label: "xcodebuild-enum")
-        onStatus?("Slot \(slotPaths.n): shard phase 2/3 enumerating tests (log: \(enumLogPath))")
+        onStatus?("Lane \(slotPaths.n): shard phase 2/3 enumerating tests (log: \(enumLogPath))")
         let enumOut = try await ProcessRunner.runStreaming(
             argv: ["xcodebuild"] + enumArgs,
             cwd: rewritten.cwd,
@@ -2465,7 +2520,7 @@ public struct SlotCoordinator: Sendable {
         var shardSummaries: [TestShardSummary] = []
         var observedDurations: [String: Double] = [:]
         if shardPlans.isEmpty {
-            onStatus?("Slot \(slotPaths.n): enumeration found 0 enabled tests; skipping shard workers")
+            onStatus?("Lane \(slotPaths.n): enumeration found 0 enabled tests; skipping shard workers")
         } else {
             if shardPlans.count < shardLeases.count {
                 for idx in shardPlans.count..<shardLeases.count {
@@ -2474,7 +2529,7 @@ public struct SlotCoordinator: Sendable {
             }
 
             onStatus?(
-                "Slot \(slotPaths.n): shard phase 3/3 running \(enumeratedTests.count) test(s) across \(shardPlans.count) simulator shard(s)..."
+                "Lane \(slotPaths.n): shard phase 3/3 running \(enumeratedTests.count) test(s) across \(shardPlans.count) simulator shard(s)..."
             )
 
             var responseFiles: [String] = []
@@ -2578,7 +2633,7 @@ public struct SlotCoordinator: Sendable {
         )) ?? WriteBackResult()
         if !writeBackResult.returned.isEmpty || !writeBackResult.deleted.isEmpty || !writeBackResult.conflicts.isEmpty {
             onStatus?(
-                "Slot \(slotPaths.n): write-back returned=\(writeBackResult.returned.count) deleted=\(writeBackResult.deleted.count) conflicts=\(writeBackResult.conflicts.count)"
+                "Lane \(slotPaths.n): write-back returned=\(writeBackResult.returned.count) deleted=\(writeBackResult.deleted.count) conflicts=\(writeBackResult.conflicts.count)"
             )
         }
         let writeBackEnd = Date()
@@ -2800,11 +2855,11 @@ public struct SlotCoordinator: Sendable {
                                 if lastMessageAt == nil || now.timeIntervalSince(lastMessageAt!) >= 5.0 {
                                     if let lastCmd = bestBusy.state.lastCommandSeconds, lastCmd > 0 {
                                         onWaitMessage?(
-                                            "Waiting for warm slot \(bestBusy.slotNumber) (busy, last build \(Int(round(lastCmd)))s, up to \(Int(round(effectiveWarmWait)))s)..."
+                                            "Waiting for warm lane \(bestBusy.slotNumber) (busy, last build \(Int(round(lastCmd)))s, up to \(Int(round(effectiveWarmWait)))s)..."
                                         )
                                     } else {
                                         onWaitMessage?(
-                                            "Waiting for warm slot \(bestBusy.slotNumber) (busy, up to \(Int(round(effectiveWarmWait)))s)..."
+                                            "Waiting for warm lane \(bestBusy.slotNumber) (busy, up to \(Int(round(effectiveWarmWait)))s)..."
                                         )
                                     }
                                     lastMessageAt = now
@@ -2828,15 +2883,15 @@ public struct SlotCoordinator: Sendable {
                                 let state = SlotState.loadWithManifest(statePath: paths.state, manifestPath: paths.manifest)
                                 if slot.state.head == nil {
                                     onWaitMessage?(
-                                        "Slot \(bestBusy.slotNumber) busy; using cold slot \(slot.slotNumber) (expect a full build)"
+                                        "Lane \(bestBusy.slotNumber) busy; using cold lane \(slot.slotNumber) (expect a full build)"
                                     )
                                 } else if slot.state.buildFlavor == nil {
                                     onWaitMessage?(
-                                        "Slot \(bestBusy.slotNumber) busy; using synced slot \(slot.slotNumber) (not built yet; expect a full build)"
+                                        "Lane \(bestBusy.slotNumber) busy; using synced lane \(slot.slotNumber) (not built yet; expect a full build)"
                                     )
                                 } else {
                                     onWaitMessage?(
-                                        "Slot \(bestBusy.slotNumber) busy; using slot \(slot.slotNumber) (different flavor)"
+                                        "Lane \(bestBusy.slotNumber) busy; using lane \(slot.slotNumber) (different flavor)"
                                     )
                                 }
                                 return (paths, held, state)
@@ -2851,15 +2906,15 @@ public struct SlotCoordinator: Sendable {
                 throw XCLaneError(
                     .slotsBusy,
                     requestedSlot != nil
-                        ? "Requested slot \(requestedSlot!) is busy"
-                        : "All \(config.slots) build slot(s) for this repo are busy",
-                    hint: "Wait for an active build to finish or increase `slots` in config.json.",
-                    next: [NextAction(command: "xclane slots list", why: "inspect active slot holders")]
+                        ? "Requested lane \(requestedSlot!) is busy"
+                        : "All \(config.slots) build lane(s) for this repo are busy",
+                    hint: "Wait for an active build to finish or increase `lanes` in config.json.",
+                    next: [NextAction(command: "xclane lanes list", why: "inspect active lane holders")]
                 )
             }
 
             if lastMessageAt == nil || now.timeIntervalSince(lastMessageAt!) >= 5.0 {
-                onWaitMessage?("Waiting for a free build slot...")
+                onWaitMessage?("Waiting for a free build lane...")
                 lastMessageAt = now
             }
 
@@ -2873,7 +2928,7 @@ public struct SlotCoordinator: Sendable {
         try? FileManager.default.createDirectory(atPath: logsDir, withIntermediateDirectories: true)
         let ts = Int64(Date().timeIntervalSince1970 * 1000)
         return URL(fileURLWithPath: logsDir)
-            .appendingPathComponent("\(ts)-slot\(slot)-\(label).log")
+            .appendingPathComponent("\(ts)-lane\(slot)-\(label).log")
             .path
     }
 

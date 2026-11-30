@@ -17,12 +17,12 @@ enum EmbeddedPluginAssets {
             base64: """
                 IyBYQ0xhbmUgQWdlbnQgUGx1Z2luIEJ1bmRsZQoKQWdlbnQgaW50ZWdyYXRpb24gYnVuZGxlIGZv
                 ciBbYHhjbGFuZWBdKC4uL1JFQURNRS5tZCkgKCoqQW50aWdyYXZpdHksIENsYXVkZSBDb2RlLCBh
-                bmQgT3BlbkFJIENvZGV4KiopIOKAlCB3YXJtIGZpeGVkLXBhdGggWGNvZGUgYnVpbGQgc2xvdHMs
+                bmQgT3BlbkFJIENvZGV4KiopIOKAlCB3YXJtIGZpeGVkLXBhdGggWGNvZGUgYnVpbGQgbGFuZXMs
                 IG1hbmFnZWQgc2ltdWxhdG9yIHBvb2xpbmcsIFhjb2RlIEdVSSAoYHdpbmRvd3RhYi0qYCkgY29v
                 cmRpbmF0aW9uLCBhbmQgYSBidWlsdC1pbiBzdGRpbyBNQ1Agc2VydmVyLgoKIyMgV2hhdCdzIElu
                 Y2x1ZGVkCgotICoqTUNQIFNlcnZlciAoYHhjbGFuZWApKio6IEV4cG9zZXMgYHhjbGFuZV9idWls
                 ZGAsIGB4Y2xhbmVfdGVzdGAsIGB4Y2xhbmVfcnVuYCwgYHhjbGFuZV9qb2JgLCBgeGNsYW5lX3N0
-                YXR1c2AsIGB4Y2xhbmVfc2xvdHNgLCBgeGNsYW5lX3NpbWAsIGFuZCBgeGNsYW5lX2RvY3RvcmAg
+                YXR1c2AsIGB4Y2xhbmVfbGFuZXNgLCBgeGNsYW5lX3NpbWAsIGFuZCBgeGNsYW5lX2RvY3RvcmAg
                 dmlhIGB4Y2xhbmUgbWNwYC4KLSAqKkR1YWwtUHJvdG9jb2wgTGlmZWN5Y2xlIEhvb2tzIChgaG9v
                 a3MveGNsYW5lLWhvb2suc2hgKSoqOgogIC0gYFByZVRvb2xVc2VgIChBbnRpZ3Jhdml0eSBgcnVu
                 X2NvbW1hbmRgLCBDbGF1ZGUgQ29kZSAvIENvZGV4IGBCYXNoYCAvIGBzaGVsbGAgLyBgZXhlY19j
@@ -35,7 +35,7 @@ enum EmbeddedPluginAssets {
                 LCBgUnVuUHJvamVjdGApIHNvIGJhY2tncm91bmQgYWdlbnRzIHlpZWxkIGNsZWFubHkuCi0gKipT
                 a2lsbCAoYHNraWxscy94Y2xhbmUvU0tJTEwubWRgKSoqOiBBZ2VudCBydW5ib29rIGZvciBjaG9v
                 c2luZyBiZXR3ZWVuIGB4Y2xhbmVgIGFuZCBuYXRpdmUgWGNvZGUgTUNQLCBHVUkgeWllbGRpbmcs
-                IGFuZCBzaW11bGF0b3Igc2xvdHMuCi0gKipSdWxlcyAoYHJ1bGVzL0FHRU5UUy5tZGApKio6IFN0
+                IGFuZCBzaW11bGF0b3IgbGFuZXMuCi0gKipSdWxlcyAoYHJ1bGVzL0FHRU5UUy5tZGApKio6IFN0
                 YW5kaW5nIHdvcmtzcGFjZSBydWxlcyBhY3RpdmUgd2hlbmV2ZXIgdGhlIEFudGlncmF2aXR5IHBs
                 dWdpbiBpcyBlbmFibGVkLgoKIyMgSW5zdGFsbGF0aW9uCgpWaWEgSG9tZWJyZXcgKHJlY29tbWVu
                 ZGVkKToKCmBgYHNoCmJyZXcgaW5zdGFsbCBzdGVmYW5vc2hlYS90YXAveGNsYW5lCnhjbGFuZSBw
@@ -171,7 +171,7 @@ enum EmbeddedPluginAssets {
                 ICAgICAgICAgcmV3cml0dGVuID0gWENPREVCVUlMRF9SRS5zdWIociJcMVwyeGNsYW5lIHhjb2Rl
                 YnVpbGQiLCByZW1haW5pbmdfY21kKS5yZXBsYWNlKCJfX3hjbGFuZV93cmFwcGVkX18iLCAieGNs
                 YW5lIHhjb2RlYnVpbGQiKQogICAgICAgICAgICByZWFzb24gPSAoCiAgICAgICAgICAgICAgICAi
-                UnVuIHhjb2RlYnVpbGQgdGhyb3VnaCB4Y2xhbmUgZm9yIHdhcm0gYnVpbGQgc2xvdHMsIHNpbXVs
+                UnVuIHhjb2RlYnVpbGQgdGhyb3VnaCB4Y2xhbmUgZm9yIHdhcm0gYnVpbGQgbGFuZXMsIHNpbXVs
                 YXRvciBwb29saW5nLCAiCiAgICAgICAgICAgICAgICAiYW5kIFhjb2RlIEdVSSBjb29yZGluYXRp
                 b24gKG9yIGNhbGwgeGNsYW5lX2J1aWxkIC8geGNsYW5lX3Rlc3QgTUNQIHRvb2xzKS4gIgogICAg
                 ICAgICAgICAgICAgZiJTdWdnZXN0ZWQ6IHtyZXdyaXR0ZW59IgogICAgICAgICAgICApCiAgICAg
@@ -214,13 +214,13 @@ enum EmbeddedPluginAssets {
             executable: false,
             base64: """
                 ewogICJuYW1lIjogInhjbGFuZSIsCiAgImRpc3BsYXlOYW1lIjogIlhDTGFuZSIsCiAgInZlcnNp
-                b24iOiAiMC41LjIiLAogICJkZXNjcmlwdGlvbiI6ICJOYXRpdmUgWGNvZGUgYnVpbGQgY29vcmRp
-                bmF0b3Igd2l0aCB3YXJtIGZpeGVkLXBhdGggYnVpbGQgc2xvdHMsIG1hbmFnZWQgc2ltdWxhdG9y
+                b24iOiAiMC42LjAiLAogICJkZXNjcmlwdGlvbiI6ICJOYXRpdmUgWGNvZGUgYnVpbGQgY29vcmRp
+                bmF0b3Igd2l0aCB3YXJtIGZpeGVkLXBhdGggYnVpbGQgbGFuZXMsIG1hbmFnZWQgc2ltdWxhdG9y
                 IHBvb2xpbmcsIGFuZCBYY29kZSBHVUkgY29vcmRpbmF0aW9uIGZvciBwYXJhbGxlbCBhZ2VudHMg
                 YW5kIGdpdCB3b3JrdHJlZXMuIiwKICAic3VnZ2VzdGVkUHJvbXB0cyI6IFsKICAgICJCdWlsZCB0
                 aGUgY3VycmVudCBpT1Mgc2NoZW1lIHdpdGggeGNsYW5lIGFuZCByZXBvcnQgYW55IHdhcm5pbmdz
                 IG9yIGVycm9ycyIsCiAgICAiUnVuIHRoZSB1bml0IHRlc3Qgc3VpdGUgaW4gYW4gaXNvbGF0ZWQg
-                eGNsYW5lIHNpbXVsYXRvciBzbG90IiwKICAgICJDaGVjayB4Y2xhbmUgYnVpbGQgc2xvdHMsIHNp
+                eGNsYW5lIHNpbXVsYXRvciBsYW5lIiwKICAgICJDaGVjayB4Y2xhbmUgYnVpbGQgbGFuZXMsIHNp
                 bXVsYXRvciBsZWFzZXMsIGFuZCBYY29kZSBHVUkgc3RhdHVzIgogIF0KfQo=
                 """
         ),
@@ -231,14 +231,14 @@ enum EmbeddedPluginAssets {
                 IyBYQ0xhbmUgQ29vcmRpbmF0b3IgUnVsZXMKCi0gUHJlZmVyIGB4Y2xhbmVgIChgeGNsYW5lX2J1
                 aWxkYCwgYHhjbGFuZV90ZXN0YCwgYHhjbGFuZV9ydW5gIE1DUCB0b29scywgb3IgYHhjbGFuZSB4
                 Y29kZWJ1aWxkYCkgb3ZlciByYXcgYHhjb2RlYnVpbGRgIHdoZW4gYnVpbGRpbmcgb3IgdGVzdGlu
-                ZyBpbnNpZGUgYSBnaXQgd29ya3RyZWUgc28gYnVpbGRzIHVzZSB3YXJtIGZpeGVkLXBhdGggc2xv
-                dHMsIGlzb2xhdGVkIHNpbXVsYXRvciBsZWFzZXMsIGFuZCBYY29kZSBHVUkgY29vcmRpbmF0aW9u
+                ZyBpbnNpZGUgYSBnaXQgd29ya3RyZWUgc28gYnVpbGRzIHVzZSB3YXJtIGZpeGVkLXBhdGggbGFu
+                ZXMsIGlzb2xhdGVkIHNpbXVsYXRvciBsZWFzZXMsIGFuZCBYY29kZSBHVUkgY29vcmRpbmF0aW9u
                 LgotIEZvciBtdWx0aS1zdWl0ZSB0ZXN0IHJ1bnMsIHBhc3MgYC0tc2hhcmRzIE5gIChvciBgc2hh
                 cmRzOiBOYCBpbiBgeGNsYW5lX3Rlc3RgKSB0byBidWlsZCBvbmNlIGFuZCBmYW4gdGVzdHMgYWNy
                 b3NzIHBhcmFsbGVsIHNpbXVsYXRvcnM7IHVzZSBgLS1hZmZlY3RlZGAgKG9yIGBhZmZlY3RlZDog
                 dHJ1ZWApIHdoZW4gaXRlcmF0aW5nIG9uIGEgZm9jdXNlZCBjaGFuZ2UgdG8gdGVzdCBvbmx5IHRh
-                cmdldHMgaW1wYWN0ZWQgdmlhIFBJRkNhY2hlOyB1c2UgYHhjbGFuZSBzbG90cyB3YXJtIC0taWYt
-                aWRsZSAtLWJhY2tncm91bmRgIHRvIHByZS13YXJtIGlkbGUgc3BhcmUgc2xvdHMgYmVmb3JlIHBh
+                cmdldHMgaW1wYWN0ZWQgdmlhIFBJRkNhY2hlOyB1c2UgYHhjbGFuZSBsYW5lcyB3YXJtIC0taWYt
+                aWRsZSAtLWJhY2tncm91bmRgIHRvIHByZS13YXJtIGlkbGUgc3BhcmUgbGFuZXMgYmVmb3JlIHBh
                 cmFsbGVsIGFnZW50IHdvcmsuCi0gRm9yIGZhc3QgYWdlbnQgaXRlcmF0aW9uIGxvb3BzIHdoZXJl
                 IGRTWU1zL2RlYnVnIGR5bGlicyBhcmUgbm90IG5lZWRlZCwgYWRkIGAtLWZhc3QtYWdlbnRgIChv
                 ciBgZmFzdEFnZW50OiB0cnVlYCkuIFVzZSBgeGNsYW5lIHNpbSBzbGltIC0tYWxsYCB0byB0cmlt
@@ -248,18 +248,18 @@ enum EmbeddedPluginAssets {
                 ZG93dGFiLSpgKSBmb3IgaW50ZXJhY3RpdmUgcHJldmlld3MgKGBSZW5kZXJQcmV2aWV3YCksIHBo
                 eXNpY2FsIGRldmljZSBydW5zLCBhbmQgdXNlci1mYWNpbmcgWGNvZGUgd2luZG93IHRhc2tzLgot
                 IFN0aWNrIHRvIG9uZSBjYWNoZSBtb2RlIHBlciByZXBvIChgLS1jYWNoZWAgdnMgZGVmYXVsdCkg
-                c28gc2xvdHMgZG8gbm90IHRyaWdnZXIgZnVsbCByZWJ1aWxkcyBhbmQgYWNjdW11bGF0ZSBkdXBs
-                aWNhdGUgYERlcml2ZWREYXRhYDsgcGFzcyBgLS1zbG90IDxuPmAgKG9yIGBzbG90YCBpbiBNQ1Ap
-                IHdoZW4gZXhwbGljaXRseSBwaW5uaW5nIGEgYnVpbGQgdG8gYSBzZXBhcmF0ZSBzbG90LgotIERv
+                c28gbGFuZXMgZG8gbm90IHRyaWdnZXIgZnVsbCByZWJ1aWxkcyBhbmQgYWNjdW11bGF0ZSBkdXBs
+                aWNhdGUgYERlcml2ZWREYXRhYDsgcGFzcyBgLS1sYW5lIDxuPmAgKG9yIGBsYW5lYCBpbiBNQ1Ap
+                IHdoZW4gZXhwbGljaXRseSBwaW5uaW5nIGEgYnVpbGQgdG8gYSBzZXBhcmF0ZSBsYW5lLgotIERv
                 IG5vdCBwYXNzIGAtLW5vLXlpZWxkYCB1bmxlc3MgdGhlIHVzZXIgZXhwbGljaXRseSBhc2tzIHRv
-                IG92ZXJyaWRlIFhjb2RlIEdVSSB5aWVsZGluZy4KLSBXaGVuIGRpYWdub3NpbmcgYnVpbGQtc2xv
-                dCBjb250ZW50aW9uLCBzaW11bGF0b3IgcG9vbCBzdGF0ZSwgb3IgZW52aXJvbm1lbnQgaXNzdWVz
+                IG92ZXJyaWRlIFhjb2RlIEdVSSB5aWVsZGluZy4KLSBXaGVuIGRpYWdub3NpbmcgYnVpbGQtbGFu
+                ZSBjb250ZW50aW9uLCBzaW11bGF0b3IgcG9vbCBzdGF0ZSwgb3IgZW52aXJvbm1lbnQgaXNzdWVz
                 LCBjaGVjayBgeGNsYW5lX3N0YXR1c2AgKHBhc3NpbmcgYGN3ZGAgaW5zaWRlIHRoZSByZXBvKSAv
                 IGB4Y2xhbmVfZG9jdG9yYCAob3IgYHhjbGFuZSBzdGF0dXMgLS1qc29uYCAvIGB4Y2xhbmUgZG9j
                 dG9yIC0tanNvbmApLiBQcm9qZWN0LWxldmVsIGRlZmF1bHRzIChzdWNoIGFzIGBzaW0uZGV2aWNl
                 TmFtZWAgLyBgc2ltLm9zVmVyc2lvbmApIGJlbG9uZyBpbiBgLnhjbGFuZS5qc29uYCAoYC54Y2Jh
                 eS5qc29uYCBpcyBsZWdhY3kpLgotIExvbmcgYHhjbGFuZV9idWlsZGAsIGB4Y2xhbmVfdGVzdGAs
-                IGB4Y2xhbmVfcnVuYCwgYW5kIGB4Y2xhbmVfc2xvdHMoYWN0aW9uOiAid2FybSIpYCBNQ1AgY2Fs
+                IGB4Y2xhbmVfcnVuYCwgYW5kIGB4Y2xhbmVfbGFuZXMoYWN0aW9uOiAid2FybSIpYCBNQ1AgY2Fs
                 bHMgYXV0b21hdGljYWxseSB0cmFuc2l0aW9uIHRvIGEgYmFja2dyb3VuZCBqb2IgYWZ0ZXIgOTBz
                 IChvdmVycmlkZSB3aXRoIGBzeW5jVGltZW91dFNlY29uZHNgLCBvciBwYXNzIGBiYWNrZ3JvdW5k
                 OiB0cnVlYCBpbW1lZGlhdGVseSkuIFVzZSBgeGNsYW5lX2pvYmAgKGBzdGF0dXNgLCBgd2FpdGAs
@@ -274,10 +274,10 @@ enum EmbeddedPluginAssets {
             base64: """
                 LS0tCm5hbWU6IHhjbGFuZQpkZXNjcmlwdGlvbjogQ29vcmRpbmF0ZSBYY29kZSBidWlsZHMsIHRl
                 c3RzLCBhbmQgaU9TIHNpbXVsYXRvcnMgYWNyb3NzIHBhcmFsbGVsIGFnZW50cyBhbmQgZ2l0IHdv
-                cmt0cmVlcyB1c2luZyB4Y2xhbmUgd2FybSBidWlsZCBzbG90cyBhbmQgWGNvZGUgR1VJIHlpZWxk
+                cmt0cmVlcyB1c2luZyB4Y2xhbmUgd2FybSBidWlsZCBsYW5lcyBhbmQgWGNvZGUgR1VJIHlpZWxk
                 aW5nLgotLS0KCiMgWENMYW5lIFJ1bmJvb2sKClVzZSBgeGNsYW5lYCBmb3IgaGVhZGxlc3MgYnVp
                 bGRzLCB0ZXN0IHJ1bnMsIGFuZCBwYXJhbGxlbCB3b3JrdHJlZSB2ZXJpZmljYXRpb24gc28gYWdl
-                bnRzIHNoYXJlIHdhcm0gZml4ZWQtcGF0aCBgRGVyaXZlZERhdGFgIHNsb3RzIGFuZCBpc29sYXRl
+                bnRzIHNoYXJlIHdhcm0gZml4ZWQtcGF0aCBgRGVyaXZlZERhdGFgIGxhbmVzIGFuZCBpc29sYXRl
                 ZCBzaW11bGF0b3IgbGVhc2VzIHdpdGhvdXQgY29sbGlkaW5nIHdpdGggdGhlIHVzZXIncyBvcGVu
                 IFhjb2RlIHdpbmRvdy4KCiMjIFdoZW4gdG8gVXNlIGB4Y2xhbmVgIHZzIE5hdGl2ZSBYY29kZSBN
                 Q1AKCi0gKipVc2UgYHhjbGFuZWAqKiAoYHhjbGFuZV9idWlsZGAsIGB4Y2xhbmVfdGVzdGAsIGB4
@@ -286,7 +286,7 @@ enum EmbeddedPluginAssets {
                 IHN1aXRlcyBpbiBnaXQgd29ya3RyZWVzIG9yIHBhcmFsbGVsIGFnZW50IHNlc3Npb25zLgogIC0g
                 SGVhZGxlc3MgQ0ktc3R5bGUgdmVyaWZpY2F0aW9uIChgYnVpbGRgLCBgdGVzdGAsIGBzd2lmdCB0
                 ZXN0YCwgZXRjLikuCiAgLSBBbnkgcnVuIHRoYXQgYmVuZWZpdHMgZnJvbSB3YXJtIGluY3JlbWVu
-                dGFsIGBEZXJpdmVkRGF0YWAgc2xvdHMgYW5kIGxlYXNlZCBzaW11bGF0b3IgY2xvbmVzLgotICoq
+                dGFsIGBEZXJpdmVkRGF0YWAgbGFuZXMgYW5kIGxlYXNlZCBzaW11bGF0b3IgY2xvbmVzLgotICoq
                 VXNlIG5hdGl2ZSBYY29kZSBNQ1AqKiAoYHdpbmRvd3RhYi0qYCB3b3Jrc3BhY2UpIGZvcjoKICAt
                 IEludGVyYWN0aXZlIEdVSSBpbnNwZWN0aW9uLCBTd2lmdFVJIGBSZW5kZXJQcmV2aWV3YCwgYW5k
                 IFhjb2RlIFByZXZpZXdzLgogIC0gQ29ubmVjdGVkIHBoeXNpY2FsLWRldmljZSBkZWJ1Z2dpbmcg
@@ -296,39 +296,39 @@ enum EmbeddedPluginAssets {
                 bWVUZXN0c2AsIGBSdW5BbGxUZXN0c2AsIGBSdW5Qcm9qZWN0YCkgc28gYmFja2dyb3VuZCBgeGNs
                 YW5lYCBhZ2VudHMgeWllbGQgY2xlYW5seS4KCiMjIENvcmUgV29ya2Zsb3dzCgojIyMgTUNQIFRv
                 b2xzIChQcmVmZXJyZWQpCgotIGB4Y2xhbmVfYnVpbGRgOiBCdWlsZCBhIHNjaGVtZS90YXJnZXQg
-                aW4gYSB3YXJtIHNsb3QgKGBjd2RgLCBgc2NoZW1lYCwgYHByb2plY3RgLCBgd29ya3NwYWNlYCwg
+                aW4gYSB3YXJtIGxhbmUgKGBjd2RgLCBgc2NoZW1lYCwgYHByb2plY3RgLCBgd29ya3NwYWNlYCwg
                 YGNvbmZpZ3VyYXRpb25gLCBgZGVzdGluYXRpb25gLCBgZXh0cmFBcmdzYCwgYHByb2R1Y3RzRGly
-                YCwgYHNsb3RgLCBgbm9ZaWVsZGAsIGBjYWNoZWAsIGBub0NhY2hlYCwgYGluZGV4U3RvcmVgLCBg
+                YCwgYGxhbmVgLCBgbm9ZaWVsZGAsIGBjYWNoZWAsIGBub0NhY2hlYCwgYGluZGV4U3RvcmVgLCBg
                 bm9TaGFyZWRTREtDYWNoZXNgLCBgZmFzdEFnZW50YCwgYGJhY2tncm91bmRgLCBgc3luY1RpbWVv
-                dXRTZWNvbmRzYCkuCi0gYHhjbGFuZV90ZXN0YDogUnVuIHRlc3RzIGluIGEgd2FybSBzbG90IHdp
+                dXRTZWNvbmRzYCkuCi0gYHhjbGFuZV90ZXN0YDogUnVuIHRlc3RzIGluIGEgd2FybSBsYW5lIHdp
                 dGggYW4gYXV0b21hdGljYWxseSBsZWFzZWQgc2ltdWxhdG9yIGNsb25lIG9yIGxvY2tlZCBleHBs
                 aWNpdCBgaWQ9PFVESUQ+YCAoYGN3ZGAsIGBzY2hlbWVgLCBgcHJvamVjdGAsIGB3b3Jrc3BhY2Vg
                 LCBgY29uZmlndXJhdGlvbmAsIGBkZXN0aW5hdGlvbmAsIGB0ZXN0UGxhbmAsIGBvbmx5VGVzdGlu
                 Z2AsIGBza2lwVGVzdGluZ2AsIGBzaGFyZHNgLCBgYWZmZWN0ZWRgLCBgYWZmZWN0ZWRCYXNlYCwg
-                YHNpbVNsb3RgLCBgc2ltRGV2aWNlYCwgYHNpbU9TYCwgYGV4dHJhQXJnc2AsIGBzbG90YCwgYG5v
+                YHNpbUxhbmVgLCBgc2ltRGV2aWNlYCwgYHNpbU9TYCwgYGV4dHJhQXJnc2AsIGBsYW5lYCwgYG5v
                 WWllbGRgLCBgZmFzdEFnZW50YCwgYGluZGV4U3RvcmVgLCBgbm9TaGFyZWRTREtDYWNoZXNgLCBg
                 YmFja2dyb3VuZGAsIGBzeW5jVGltZW91dFNlY29uZHNgKS4KLSBgeGNsYW5lX3J1bmA6IFJ1biBh
-                biBhcmJpdHJhcnkgY29tbWFuZCBpbnNpZGUgYSBzeW5jZWQgc2xvdCB3aXRoIHNhbml0aXplZCBl
-                bnZpcm9ubWVudCB2YXJpYWJsZXMgKGBjb21tYW5kYCwgYGN3ZGAsIGBzbG90YCwgYG5vWWllbGRg
+                biBhcmJpdHJhcnkgY29tbWFuZCBpbnNpZGUgYSBzeW5jZWQgbGFuZSB3aXRoIHNhbml0aXplZCBl
+                bnZpcm9ubWVudCB2YXJpYWJsZXMgKGBjb21tYW5kYCwgYGN3ZGAsIGBsYW5lYCwgYG5vWWllbGRg
                 LCBgYmFja2dyb3VuZGAsIGBzeW5jVGltZW91dFNlY29uZHNgKS4KLSBgeGNsYW5lX2pvYmA6IElu
                 c3BlY3QsIHdhaXQgb24gKGB0aW1lb3V0U2Vjb25kc2ApLCBsaXN0IChgbGltaXRgKSwgcmVhZCBs
                 b2dzIChgYWN0aW9uOiAibG9nImAgd2l0aCBgdGFpbExpbmVzYCAvIGBncmVwYCksIG9yIGNhbmNl
                 bCBiYWNrZ3JvdW5kIGpvYnMgbGF1bmNoZWQgZXhwbGljaXRseSBvciBhdXRvLWJhY2tncm91bmRl
                 ZCAoYGFjdGlvbmA6IGBzdGF0dXNgIHwgYHdhaXRgIHwgYGxpc3RgIHwgYGxvZ2AgfCBgY2FuY2Vs
                 YCwgYGpvYklkYCwgYHRpbWVvdXRTZWNvbmRzYCwgYGxpbWl0YCwgYHRhaWxMaW5lc2AsIGBncmVw
-                YCkuCi0gYHhjbGFuZV9zdGF0dXNgOiBJbnNwZWN0IGFjdGl2ZSBidWlsZCBzbG90cywgcGVybWl0
+                YCkuCi0gYHhjbGFuZV9zdGF0dXNgOiBJbnNwZWN0IGFjdGl2ZSBidWlsZCBsYW5lcywgcGVybWl0
                 cywgc2ltdWxhdG9yIGxlYXNlcywgYW5kIEdVSSBsb2NrIHN0YXRlIChgY3dkYCwgYHNpemVzYCku
-                IFBhc3NpbmcgYGN3ZGAgaW5zaWRlIHRoZSB0YXJnZXQgcmVwbyByZXNvbHZlcyBpdHMgc2xvdHM7
+                IFBhc3NpbmcgYGN3ZGAgaW5zaWRlIHRoZSB0YXJnZXQgcmVwbyByZXNvbHZlcyBpdHMgbGFuZXM7
                 IG91dHNpZGUgYSByZXBvLCBga25vd25SZXBvc2AgbGlzdHMgdHJhY2tlZCByZXBvc2l0b3JpZXMu
-                Ci0gYHhjbGFuZV9zbG90c2A6IExpc3QsIHJlbW92ZSwgcHJ1bmUsIG9yIHByZS13YXJtIHdhcm0g
-                YnVpbGQgc2xvdHMgKGBhY3Rpb25gOiBgbGlzdGAgfCBgcmVtb3ZlYCB8IGBwcnVuZWAgfCBgd2Fy
-                bWAsIGBjd2RgLCBgc2xvdGAsIGBjb3VudGAsIGBhbGxgLCBgZm9yY2VgLCBgaWZJZGxlYCwgYGxv
+                Ci0gYHhjbGFuZV9sYW5lc2A6IExpc3QsIHJlbW92ZSwgcHJ1bmUsIG9yIHByZS13YXJtIHdhcm0g
+                YnVpbGQgbGFuZXMgKGBhY3Rpb25gOiBgbGlzdGAgfCBgcmVtb3ZlYCB8IGBwcnVuZWAgfCBgd2Fy
+                bWAsIGBjd2RgLCBgbGFuZWAsIGBjb3VudGAsIGBhbGxgLCBgZm9yY2VgLCBgaWZJZGxlYCwgYGxv
                 d1ByaW9yaXR5YCwgYGNvbmZpcm1gLCBgc2l6ZXNgLCBgZmFzdEFnZW50YCwgYGluZGV4U3RvcmVg
                 LCBgYmFja2dyb3VuZGAsIGBzeW5jVGltZW91dFNlY29uZHNgKS4KLSBgeGNsYW5lX3NpbWA6IElu
                 c3BlY3QsIHBydW5lLCBvciBzbGltIG1hbmFnZWQgc2ltdWxhdG9yIGNsb25lcyAoYGFjdGlvbmA6
                 IGBsaXN0YCB8IGBwcnVuZWAgfCBgc2xpbWAsIGBpZGxlRGF5c2AsIGB1ZGlkYCkuCi0gYHhjbGFu
-                ZV9kb2N0b3JgOiBEaWFnbm9zZSB0b29sY2hhaW4sIGdpdCByZXBvLCBlbnZpcm9ubWVudCwgc2xv
-                dCBoZWFsdGgsIGFuZCBidWlsZC5kYiB0aW1pbmdzIChgY3dkYCwgYGNoZWNrRW52YCwgYHByb2Zp
+                ZV9kb2N0b3JgOiBEaWFnbm9zZSB0b29sY2hhaW4sIGdpdCByZXBvLCBlbnZpcm9ubWVudCwgbGFu
+                ZSBoZWFsdGgsIGFuZCBidWlsZC5kYiB0aW1pbmdzIChgY3dkYCwgYGNoZWNrRW52YCwgYHByb2Zp
                 bGVgKS4KCiMjIyBDTEkgRXF1aXZhbGVudHMKCmBgYHNoCnhjbGFuZSB4Y29kZWJ1aWxkIC1zY2hl
                 bWUgQXBwIC1kZXN0aW5hdGlvbiAnZ2VuZXJpYy9wbGF0Zm9ybT1pT1MgU2ltdWxhdG9yJyBidWls
                 ZAp4Y2xhbmUgeGNvZGVidWlsZCAtLWZhc3QtYWdlbnQgLXNjaGVtZSBBcHAgLWRlc3RpbmF0aW9u
@@ -338,10 +338,10 @@ enum EmbeddedPluginAssets {
                 cCAtZGVzdGluYXRpb24gJ3BsYXRmb3JtPWlPUyBTaW11bGF0b3IsbmFtZT1pUGhvbmUgMTggUHJv
                 JyB0ZXN0CnhjbGFuZSB4Y29kZWJ1aWxkIC0tc2hhcmRzIDMgLXNjaGVtZSBBcHAgLWRlc3RpbmF0
                 aW9uICdwbGF0Zm9ybT1pT1MgU2ltdWxhdG9yLG5hbWU9aVBob25lIDE4IFBybycgdGVzdAp4Y2xh
-                bmUgc2xvdHMgd2FybSAtLWlmLWlkbGUgLS1iYWNrZ3JvdW5kCnhjbGFuZSBzaW0gc2xpbSAtLWFs
+                bmUgbGFuZXMgd2FybSAtLWlmLWlkbGUgLS1iYWNrZ3JvdW5kCnhjbGFuZSBzaW0gc2xpbSAtLWFs
                 bAp4Y2xhbmUgcnVuIC0tIHN3aWZ0IHRlc3QKeGNsYW5lIHN0YXR1cyAtLWpzb24KeGNsYW5lIGRv
-                Y3RvciAtLXByb2ZpbGUgLS1qc29uCmBgYAoKIyMgR1VJIFlpZWxkaW5nLCBTaW11bGF0b3IgU2xv
-                dHMgJiBUcm91Ymxlc2hvb3RpbmcKCi0gKipHVUkgeWllbGRpbmcqKjogQnkgZGVmYXVsdCwgYHhj
+                Y3RvciAtLXByb2ZpbGUgLS1qc29uCmBgYAoKIyMgR1VJIFlpZWxkaW5nLCBTaW11bGF0b3IgTGFu
+                ZXMgJiBUcm91Ymxlc2hvb3RpbmcKCi0gKipHVUkgeWllbGRpbmcqKjogQnkgZGVmYXVsdCwgYHhj
                 bGFuZWAgY2hlY2tzIGBndWktbG9ja2AgbGVhc2VzLCBjb25maWd1cmVkIGV4dGVybmFsIGxvY2tm
                 aWxlcywgYW5kIGFjdGl2ZSBjb21waWxlci9gWENCQnVpbGRTZXJ2aWNlYC9gU1dCQnVpbGRTZXJ2
                 aWNlYCBwcm9jZXNzZXMgb3duZWQgYnkgYFhjb2RlLmFwcGAgb3IgWGNvZGUgMjcncyBoZWFkbGVz
@@ -354,7 +354,7 @@ enum EmbeddedPluginAssets {
                 YW5lYCBkaXNhYmxlcyB0aGUgY29tcGlsZXIgaW5kZXggc3RvcmUgKGBDT01QSUxFUl9JTkRFWF9T
                 VE9SRV9FTkFCTEU9Tk9gKSwgc2hhcmVzIEFwcGxlIFNESyBgTU9EVUxFX0NBQ0hFX0RJUmAgLyBg
                 U0RLX1NUQVRfQ0FDSEVfRElSYCAvIGBTREtfRVhQTElDSVRfTU9EVUxFU19PVVRQVVRfUEFUSGAg
-                YWNyb3NzIGFsbCBzbG90cyBhbmQgcmVwb3MsIGFuZCBuYXJyb3dzIEFwcGxlIFNpbGljb24gc2lt
+                YWNyb3NzIGFsbCBsYW5lcyBhbmQgcmVwb3MsIGFuZCBuYXJyb3dzIEFwcGxlIFNpbGljb24gc2lt
                 dWxhdG9yIGJ1aWxkcyAoZ2VuZXJpYywgZXhwbGljaXQgYC1kZXN0aW5hdGlvbmAsIGFuZCBhdXRv
                 LWxlYXNlZCB0ZXN0cykgdG8gYE9OTFlfQUNUSVZFX0FSQ0g9WUVTIEFSQ0hTPWFybTY0YC4gUHJv
                 amVjdC1sZXZlbCBzaW11bGF0b3IgZGVmYXVsdHMgYmVsb25nIGluIGAueGNsYW5lLmpzb25gIChg
@@ -373,20 +373,20 @@ enum EmbeddedPluginAssets {
                 dWl0ZSBvbiBtYW5pZmVzdC9jb25maWcvdW5tYXRjaGVkIGVkaXRzKS4gTXVsdGktc2hhcmQgcnVu
                 cyAoYC0tc2hhcmRzIE5gKSBhdXRvbWF0aWNhbGx5IGJhbGFuY2Ugc3VpdGVzIGJ5IEVNQSBkdXJh
                 dGlvbiBoaXN0b3J5IHN0b3JlZCBpbiBgdGVzdC10aW1pbmdzLmpzb25gLgotICoqQmFja2dyb3Vu
-                ZCBzbG90IHByZS13YXJtaW5nIChgeGNsYW5lIHNsb3RzIHdhcm1gKSoqOiBBZnRlciBidWlsZGlu
-                ZyBpbiBTbG90IDEsIHByZS13YXJtIFNsb3QgMiBhdCBsb3cgdXRpbGl0eSBRb1MgKGAtLWlmLWlk
+                ZCBsYW5lIHByZS13YXJtaW5nIChgeGNsYW5lIGxhbmVzIHdhcm1gKSoqOiBBZnRlciBidWlsZGlu
+                ZyBpbiBMYW5lIDEsIHByZS13YXJtIExhbmUgMiBhdCBsb3cgdXRpbGl0eSBRb1MgKGAtLWlmLWlk
                 bGUgLS1iYWNrZ3JvdW5kYCkgc28gYSBzZWNvbmQgcGFyYWxsZWwgYWdlbnQgb3Igd29ya3RyZWUg
-                bGFuZHMgb24gYW4gYWxyZWFkeS13YXJtIHNsb3QgaW1tZWRpYXRlbHkuIFdpdGhvdXQgZXhwbGlj
-                aXQgYXJncyBhZnRlciBgLS1gLCBgeGNsYW5lIHNsb3RzIHdhcm1gIHJlcGxheXMgdGhlIHJlcG9z
+                bGFuZHMgb24gYW4gYWxyZWFkeS13YXJtIGxhbmUgaW1tZWRpYXRlbHkuIFdpdGhvdXQgZXhwbGlj
+                aXQgYXJncyBhZnRlciBgLS1gLCBgeGNsYW5lIGxhbmVzIHdhcm1gIHJlcGxheXMgdGhlIHJlcG9z
                 aXRvcnkncyBsYXN0IHN1Y2Nlc3NmdWwgYnVpbGQgYXJndW1lbnRzLgotICoqTG9uZyBjb2xkIGJ1
                 aWxkcyAoYXV0by1iYWNrZ3JvdW5kaW5nICsgYGJhY2tncm91bmQ6IHRydWVgKSoqOiBNQ1AgY2Fs
                 bHMgdG8gYHhjbGFuZV9idWlsZGAsIGB4Y2xhbmVfdGVzdGAsIGB4Y2xhbmVfcnVuYCwgYW5kIGB4
-                Y2xhbmVfc2xvdHMoYWN0aW9uOiAid2FybSIpYCBhdXRvbWF0aWNhbGx5IHRyYW5zaXRpb24gdG8g
+                Y2xhbmVfbGFuZXMoYWN0aW9uOiAid2FybSIpYCBhdXRvbWF0aWNhbGx5IHRyYW5zaXRpb24gdG8g
                 YSBiYWNrZ3JvdW5kIGpvYiBhZnRlciBgc3luY1RpbWVvdXRTZWNvbmRzYCAoZGVmYXVsdCBgOTBg
                 LCBgMGAgZGlzYWJsZXM7IHBhc3MgYGJhY2tncm91bmQ6IHRydWVgIHRvIHJldHVybiBgam9iSWRg
                 IGltbWVkaWF0ZWx5KS4gVXNlIGB4Y2xhbmVfam9iYCAoYHdhaXRgLCBgc3RhdHVzYCwgYGxpc3Rg
                 LCBgbG9nYCB3aXRoIGB0YWlsTGluZXNgL2BncmVwYCkgdG8gZm9sbG93IHByb2dyZXNzIGFuZCBp
-                bnNwZWN0IGJ1aWxkIGxvZ3MgY2xlYW5seS4KLSAqKlNpbXVsYXRvciBzbG90cyAmIHNsaW1taW5n
+                bnNwZWN0IGJ1aWxkIGxvZ3MgY2xlYW5seS4KLSAqKlNpbXVsYXRvciBsYW5lcyAmIHNsaW1taW5n
                 Kio6IGB4Y2xhbmVgIGxhemlseSBjbG9uZXMgYmFzZWxpbmUgc2ltdWxhdG9ycyAoYHhjbGFuZS08
                 RGV2aWNlPi08bj5gKSBhbmQgbGVhc2VzIHRoZW0gZXhjbHVzaXZlbHkgdmlhIGBmbG9jaygyKWAg
                 c28gcGFyYWxsZWwgdGVzdCBydW5zIGRvIG5vdCByYWNlIG9uIGEgc2luZ2xlIGJvb3RlZCBzaW11
@@ -396,13 +396,13 @@ enum EmbeddedPluginAssets {
                 ICoqRGlzYWJsaW5nIGNhY2hpbmcgJiBhdm9pZGluZyBtb2RlIG1peGluZzoqKiBgLS1uby1jYWNo
                 ZWAgKG9yIGBub0NhY2hlOiB0cnVlYCBpbiBNQ1ApIGZvcmNlcyBgQ09NUElMQVRJT05fQ0FDSEVf
                 RU5BQkxFX0NBQ0hJTkc9Tk9gLiBTdGljayB0byBvbmUgY2FjaGUgbW9kZSBwZXIgcmVwbyAoYC0t
-                Y2FjaGVgIHZzIGRlZmF1bHQpOiBzd2l0Y2hpbmcgbW9kZXMgaW4gdGhlIHNhbWUgc2xvdCB0cmln
+                Y2FjaGVgIHZzIGRlZmF1bHQpOiBzd2l0Y2hpbmcgbW9kZXMgaW4gdGhlIHNhbWUgbGFuZSB0cmln
                 Z2VycyBhIGZ1bGwgcmVidWlsZCBhbmQgZHVwbGljYXRlcyBgRGVyaXZlZERhdGFgIG91dHB1dHMg
-                aW5zaWRlIHRoYXQgc2xvdC4gVXNlIGAtLXNsb3QgPG4+YCB0byBwaW4gYSBzcGVjaWZpYyBzbG90
+                aW5zaWRlIHRoYXQgbGFuZS4gVXNlIGAtLWxhbmUgPG4+YCB0byBwaW4gYSBzcGVjaWZpYyBsYW5l
                 IHdoZW4gbmVlZGVkIChvdGhlcndpc2UgYHhjbGFuZWAgcHJlZmVycyBtYXRjaGluZy1tb2RlIHdh
-                cm0gc2xvdHMgYW5kIHdhaXRzIGJyaWVmbHkgdXAgdG8gYHdhcm1TbG90V2FpdFNlY29uZHNgIGJl
-                Zm9yZSBmYWxsaW5nIGJhY2sgdG8gYSBjb2xkIHNsb3QpLgotICoqRGlhZ25vc3RpY3M6KiogUnVu
-                IGB4Y2xhbmUgc3RhdHVzIC0tanNvbmAgdG8gc2VlIGhlbGQgcGVybWl0cy9zbG90cy9zaW11bGF0
+                cm0gbGFuZXMgYW5kIHdhaXRzIGJyaWVmbHkgdXAgdG8gYHdhcm1MYW5lV2FpdFNlY29uZHNgIGJl
+                Zm9yZSBmYWxsaW5nIGJhY2sgdG8gYSBjb2xkIGxhbmUpLgotICoqRGlhZ25vc3RpY3M6KiogUnVu
+                IGB4Y2xhbmUgc3RhdHVzIC0tanNvbmAgdG8gc2VlIGhlbGQgcGVybWl0cy9sYW5lcy9zaW11bGF0
                 b3JzLCBgeGNsYW5lIGRvY3RvciAtLWVudmAgdG8gdmVyaWZ5IHNhbml0aXplZCBlbnZpcm9ubWVu
                 dCBhbmQgdG9vbGNoYWluIHBhdGhzLCBhbmQgYHhjbGFuZSBkb2N0b3IgLS1wcm9maWxlYCB0byBp
                 bnNwZWN0IGBidWlsZC5kYmAgc2xvd2VzdCB0YXNrcyBhbmQgcmVjbGFpbWFibGUgYC54Y2J1aWxk

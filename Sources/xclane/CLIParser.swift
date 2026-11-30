@@ -231,7 +231,7 @@ public enum CLICommand: Sendable, Equatable {
 }
 
 public enum CLIParser {
-    public static let versionString = "0.5.2"
+    public static let versionString = "0.6.0"
 
     public static func parse(_ argv: [String]) throws(XCLaneError) -> CLICommand {
         let args = Array(argv.dropFirst())
@@ -249,14 +249,14 @@ public enum CLIParser {
             if wantsHelpBeforePassthrough(
                 rest,
                 valueFlags: [
-                    "--from", "--slot", "--wait", "--sim-device", "--sim-os", "--shards",
+                    "--from", "--lane", "--slot", "--wait", "--sim-device", "--sim-os", "--shards",
                     "--products", "--products-to", "--stall-timeout", "--affected-base",
                 ],
                 boolFlags: [
                     "--no-wait", "--no-yield", "--cache", "--no-cache",
                     "--index-store", "--no-index-store", "--no-shared-sdk-caches",
                     "--fast-agent", "--no-fast-agent", "--affected",
-                    "--sim-slot", "--no-sim-slot", "--json", "--summary", "--quiet",
+                    "--sim-lane", "--no-sim-lane", "--sim-slot", "--no-sim-slot", "--json", "--summary", "--quiet",
                 ]
             ) {
                 return .help(topic: "xcodebuild")
@@ -265,7 +265,7 @@ public enum CLIParser {
         case "run":
             if wantsHelpBeforePassthrough(
                 rest,
-                valueFlags: ["--from", "--slot", "--wait", "--stall-timeout"],
+                valueFlags: ["--from", "--lane", "--slot", "--wait", "--stall-timeout"],
                 boolFlags: ["--no-wait", "--no-yield", "--no-cache", "--json", "--quiet"]
             ) {
                 return .help(topic: "run")
@@ -296,12 +296,12 @@ public enum CLIParser {
                 i += 1
             }
             return .status(fromDir: fromDir, json: json, sizes: sizes)
-        case "slots":
+        case "lanes", "slots":
             if let sub = rest.first, sub == "warm" {
                 let warmRest = Array(rest.dropFirst())
                 if wantsHelpBeforePassthrough(
                     warmRest,
-                    valueFlags: ["--from", "--slot", "--count", "--wait", "--stall-timeout"],
+                    valueFlags: ["--from", "--lane", "--slot", "--count", "--wait", "--stall-timeout"],
                     boolFlags: [
                         "--all", "--force", "--if-idle", "--low-priority", "--normal-priority",
                         "--background", "--cache", "--no-cache",
@@ -309,10 +309,10 @@ public enum CLIParser {
                         "--no-wait", "--no-yield", "--json", "--quiet",
                     ]
                 ) {
-                    return .help(topic: "slots")
+                    return .help(topic: "lanes")
                 }
             } else if rest.contains("--help") || rest.contains("-h") {
-                return .help(topic: "slots")
+                return .help(topic: "lanes")
             }
             return .slots(try parseSlots(rest))
         case "sim":
@@ -387,8 +387,8 @@ public enum CLIParser {
             switch arg {
             case "--from":
                 opts.fromDir = try parseStringValue(args: args, index: &i, flag: "--from")
-            case "--slot":
-                opts.slot = try parseIntValue(args: args, index: &i, flag: "--slot", min: 1)
+            case "--lane", "--slot":
+                opts.slot = try parseIntValue(args: args, index: &i, flag: arg, min: 1)
             case "--wait":
                 opts.waitSeconds = try parseIntValue(args: args, index: &i, flag: "--wait", min: 0)
             case "--no-wait":
@@ -416,9 +416,9 @@ public enum CLIParser {
             case "--affected-base":
                 opts.affected = true
                 opts.affectedBase = try parseStringValue(args: args, index: &i, flag: "--affected-base")
-            case "--sim-slot":
+            case "--sim-lane", "--sim-slot":
                 opts.simSlot = true
-            case "--no-sim-slot":
+            case "--no-sim-lane", "--no-sim-slot":
                 opts.simSlot = false
             case "--sim-device":
                 opts.simDevice = try parseStringValue(args: args, index: &i, flag: "--sim-device")
@@ -458,8 +458,8 @@ public enum CLIParser {
             switch arg {
             case "--from":
                 opts.fromDir = try parseStringValue(args: args, index: &i, flag: "--from")
-            case "--slot":
-                opts.slot = try parseIntValue(args: args, index: &i, flag: "--slot", min: 1)
+            case "--lane", "--slot":
+                opts.slot = try parseIntValue(args: args, index: &i, flag: arg, min: 1)
             case "--wait":
                 opts.waitSeconds = try parseIntValue(args: args, index: &i, flag: "--wait", min: 0)
             case "--no-wait":
@@ -508,7 +508,7 @@ public enum CLIParser {
                 case "--from": fromDir = try parseStringValue(args: rest, index: &i, flag: "--from")
                 case "--json": json = true
                 case "--sizes": sizes = true
-                default: throw XCLaneError(.usageError, "Unknown option for `slots list`: \(arg)")
+                default: throw XCLaneError(.usageError, "Unknown option for `lanes list`: \(arg)")
                 }
                 i += 1
             }
@@ -527,13 +527,13 @@ public enum CLIParser {
                 case "--all": all = true
                 case "--yes", "-y", "--confirm": yes = true
                 case "--json": json = true
-                case "--slot":
-                    slotNumber = try parseIntValue(args: rest, index: &i, flag: "--slot", min: 1)
+                case "--lane", "--slot":
+                    slotNumber = try parseIntValue(args: rest, index: &i, flag: arg, min: 1)
                 default:
                     if let n = Int(arg), n >= 1, slotNumber == nil {
                         slotNumber = n
                     } else {
-                        throw XCLaneError(.usageError, "Unknown option for `slots remove`: \(arg)")
+                        throw XCLaneError(.usageError, "Unknown option for `lanes remove`: \(arg)")
                     }
                 }
                 i += 1
@@ -541,8 +541,8 @@ public enum CLIParser {
             if !all && slotNumber == nil {
                 throw XCLaneError(
                     .usageError,
-                    "`slots remove` requires a slot number or `--all`",
-                    hint: "Example: xclane slots remove 1 --yes"
+                    "`lanes remove` requires a lane number or `--all`",
+                    hint: "Example: xclane lanes remove 1 --yes"
                 )
             }
             return .remove(fromDir: fromDir, slotNumber: slotNumber, all: all, yes: yes, json: json)
@@ -552,7 +552,7 @@ public enum CLIParser {
                 if arg == "--json" {
                     json = true
                 } else {
-                    throw XCLaneError(.usageError, "Unknown option for `slots prune`: \(arg)")
+                    throw XCLaneError(.usageError, "Unknown option for `lanes prune`: \(arg)")
                 }
             }
             return .prune(json: json)
@@ -568,8 +568,8 @@ public enum CLIParser {
                 switch arg {
                 case "--from":
                     opts.fromDir = try parseStringValue(args: rest, index: &i, flag: "--from")
-                case "--slot":
-                    opts.slot = try parseIntValue(args: rest, index: &i, flag: "--slot", min: 1, max: 16)
+                case "--lane", "--slot":
+                    opts.slot = try parseIntValue(args: rest, index: &i, flag: arg, min: 1, max: 16)
                 case "--count":
                     opts.count = try parseIntValue(args: rest, index: &i, flag: "--count", min: 1, max: 16)
                 case "--all":
@@ -613,13 +613,13 @@ public enum CLIParser {
                 case "--quiet":
                     opts.quiet = true
                 default:
-                    throw XCLaneError(.usageError, "Unknown option for `slots warm`: \(arg)")
+                    throw XCLaneError(.usageError, "Unknown option for `lanes warm`: \(arg)")
                 }
                 i += 1
             }
             return .warm(opts)
         default:
-            throw XCLaneError(.usageError, "Unknown slots subcommand: \(sub)", hint: "Use list, remove, prune, or warm.")
+            throw XCLaneError(.usageError, "Unknown lanes subcommand: \(sub)", hint: "Use list, remove, prune, or warm.")
         }
     }
 
@@ -974,8 +974,8 @@ public enum CLIParser {
 
             Options:
               --from <dir>            Worktree directory (defaults to current directory)
-              --slot <n>              Pin to a specific slot number
-              --wait <seconds>        Max wait time for permit/slot/GUI yield
+              --lane <n>              Pin to a specific lane number (alias: --slot)
+              --wait <seconds>        Max wait time for permit/lane/GUI yield
               --no-wait               Fail immediately if busy
               --no-yield              Do not yield to Xcode GUI builds
               --cache                 Enable shared LLVM compilation cache (CAS) for this build
@@ -987,8 +987,8 @@ public enum CLIParser {
               --no-fast-agent         Disable fast-agent mode even if enabled in config
               --affected              Run only test targets impacted by git changes (via PIFCache)
               --affected-base <ref>   Compare changes against git <ref> (implies --affected)
-              --sim-slot              Force leasing an isolated simulator clone
-              --no-sim-slot           Disable automatic simulator clone leasing
+              --sim-lane              Force leasing an isolated simulator clone (alias: --sim-slot)
+              --no-sim-lane           Disable automatic simulator clone leasing (alias: --no-sim-slot)
               --sim-device <name>     Override simulator device name
               --sim-os <version>      Override simulator OS version
               --shards <n>            Build once (build-for-testing) and fan tests across N simulators
@@ -1002,12 +1002,12 @@ public enum CLIParser {
             return """
             Usage: xclane run [options] -- <command...>
 
-            Run an arbitrary command inside a warm synchronized slot worktree.
+            Run an arbitrary command inside a warm synchronized lane worktree.
 
             Options:
               --from <dir>            Worktree directory (defaults to current directory)
-              --slot <n>              Pin to a specific slot number
-              --wait <seconds>        Max wait time for permit/slot/GUI yield
+              --lane <n>              Pin to a specific lane number (alias: --slot)
+              --wait <seconds>        Max wait time for permit/lane/GUI yield
               --no-wait               Fail immediately if busy
               --no-yield              Do not yield to Xcode GUI builds
               --no-cache              Disable shared compilation cache
@@ -1015,9 +1015,9 @@ public enum CLIParser {
               --json                  Output structured JSON envelope
               --quiet                 Suppress streaming output
             """
-        case "slots":
+        case "lanes", "slots":
             return """
-            Usage: xclane slots <subcommand> [options]
+            Usage: xclane lanes <subcommand> [options]
 
             Subcommands:
               list [--from <dir>] [--sizes] [--json]
@@ -1025,10 +1025,10 @@ public enum CLIParser {
               prune [--json]
               warm [options] [-- <xcodebuild args...>]
                 --from <dir>          Worktree directory (defaults to current directory)
-                --slot <n>            Warm a specific slot number
-                --count <n>           Maximum slots to warm (default: 1)
-                --all                 Warm all idle non-warm slots
-                --force               Re-warm slots even if already warm at HEAD
+                --lane <n>            Warm a specific lane number (alias: --slot)
+                --count <n>           Maximum lanes to warm (default: 1)
+                --all                 Warm all idle non-warm lanes
+                --force               Re-warm lanes even if already warm at HEAD
                 --if-idle             Skip warming if any build or Xcode GUI is active
                 --low-priority        Throttle CPU/I/O with utility QoS (default)
                 --normal-priority     Run warming without utility QoS throttling
@@ -1091,14 +1091,14 @@ public enum CLIParser {
             """
         default:
             return """
-            xclane \(versionString) — Warm build slot orchestrator, simulator pool, and MCP server for Xcode
+            xclane \(versionString) — Warm build lane orchestrator, simulator pool, and MCP server for Xcode
 
             Usage:
               xclane xcodebuild [opts] <args...>
               xclane run [opts] -- <cmd...>
               xclane mcp
               xclane status [--json] [--sizes]
-              xclane slots list|remove|prune|warm
+              xclane lanes list|remove|prune|warm
               xclane sim list|lease|release|prune|slim
               xclane gui-lock acquire|release|status
               xclane doctor [--json] [--env] [--profile]

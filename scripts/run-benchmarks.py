@@ -76,7 +76,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="xclane-bench-") as tmp:
         sb = Path(tmp)
         env = make_sandbox_env(sb)
-        Path(env["XCLANE_CONFIG"]).write_text(json.dumps({"slots": 3, "maxConcurrent": 2}) + "\n")
+        Path(env["XCLANE_CONFIG"]).write_text(json.dumps({"lanes": 3, "maxConcurrent": 2}) + "\n")
         if args.workspace:
             _, wt1, wt2 = create_workspace_multipackage_repo(sb, modules_per_pkg=args.modules_per_pkg)
             container_flags = ["-workspace", "WorkApp.xcworkspace", "-scheme", "WorkApp"]
@@ -234,9 +234,9 @@ def main() -> int:
                 "slot2CASMisses": cas_misses,
                 "slot2CompilationCacheMetrics": cache_metrics_lines[-1] if cache_metrics_lines else None,
                 "parallelBuildWallSeconds": parallel_build_wall,
-                "parallelBuildSlots": [pbd1["slot"], pbd2["slot"]],
+                "parallelBuildSlots": [pbd1["lane"], pbd2["lane"]],
                 "parallelTestWallSeconds": parallel_test_wall,
-                "parallelTestSlots": [ptd1["slot"], ptd2["slot"]],
+                "parallelTestSlots": [ptd1["lane"], ptd2["lane"]],
                 "parallelTestPassedCounts": [ptd1["tests"]["passed"], ptd2["tests"]["passed"]],
                 "storage": status_sizes.get("storage"),
             }

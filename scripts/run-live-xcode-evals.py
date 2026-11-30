@@ -144,7 +144,7 @@ def eval_live_cross_slot_cas(xclane_bin: str, sandbox: Path) -> tuple[bool, str]
 
 def eval_live_simctl_parallel_tests_and_explicit_lock(xclane_bin: str, sandbox: Path) -> tuple[bool, str]:
     env = make_sandbox_env(sandbox)
-    Path(env["XCLANE_CONFIG"]).write_text(json.dumps({"slots": 3, "maxConcurrent": 2}) + "\n")
+    Path(env["XCLANE_CONFIG"]).write_text(json.dumps({"lanes": 3, "maxConcurrent": 2}) + "\n")
     baseline_udids = list_all_simulator_udids()
     _, wt1, wt2 = init_ios_worktree_repo(sandbox, file_count=8)
 
@@ -188,8 +188,8 @@ def eval_live_simctl_parallel_tests_and_explicit_lock(xclane_bin: str, sandbox: 
         j1 = json.loads(out1)
         j2 = json.loads(out2)
         d1, d2 = j1["data"], j2["data"]
-        if d1["slot"] == d2["slot"]:
-            return False, f"Parallel tests collided on slot {d1['slot']}"
+        if d1["lane"] == d2["lane"]:
+            return False, f"Parallel tests collided on lane {d1['lane']}"
         u1, u2 = extract_udid(d1.get("simulator")), extract_udid(d2.get("simulator"))
         if not u1 or not u2 or u1 == u2:
             return False, f"Expected 2 distinct leased UDIDs, got {d1.get('simulator')} and {d2.get('simulator')}"
@@ -220,7 +220,7 @@ def eval_live_simctl_parallel_tests_and_explicit_lock(xclane_bin: str, sandbox: 
             return False, f"Leaked permit or busy simulator lock: {st}"
 
         return True, (
-            f"build_no_lease=ok; parallel slots=({d1['slot']},{d2['slot']}), "
+            f"build_no_lease=ok; parallel lanes=({d1['lane']},{d2['lane']}), "
             f"sims=({u1[:8]},{u2[:8]}), tests=({t1['passed']}p/{t2['passed']}p); "
             f"explicit_udid_serialized=ok"
         )
@@ -285,19 +285,19 @@ def eval_live_product_handout_and_dsym(xclane_bin: str, sandbox: Path) -> tuple[
     cache_dirs = list((sandbox / "home").glob("**/cache"))
     du_slots = du_bytes(slots_dirs[0]) if slots_dirs else 0
     du_cache = du_bytes(cache_dirs[0]) if cache_dirs else 0
-    reported_slots = storage.get("slotsPhysicalBytes", 0)
+    reported_slots = storage.get("lanesPhysicalBytes", 0)
     reported_cache = storage.get("cachePhysicalBytes", 0)
     if reported_slots <= 0 or reported_cache <= 0:
         return False, f"Expected >0 storage sizes, got {storage}"
     if abs(reported_slots - du_slots) > max(du_slots * 0.20, 2 * 1024 * 1024):
-        return False, f"slotsPhysicalBytes={reported_slots} diverged from du={du_slots}"
+        return False, f"lanesPhysicalBytes={reported_slots} diverged from du={du_slots}"
     if abs(reported_cache - du_cache) > max(du_cache * 0.20, 2 * 1024 * 1024):
         return False, f"cachePhysicalBytes={reported_cache} diverged from du={du_cache}"
 
     return True, (
         f"UUID={app_uuids[0][:8]} matched; prefix_mapped_dwarf={has_prefix_mapped_src}; "
         f"remap_keys={sorted(remapping.keys())}; "
-        f"slots={reported_slots // (1024*1024)}MB(du={du_slots // (1024*1024)}MB), "
+        f"lanes={reported_slots // (1024*1024)}MB(du={du_slots // (1024*1024)}MB), "
         f"cache={reported_cache // 1024}KB(du={du_cache // 1024}KB)"
     )
 
@@ -314,21 +314,21 @@ def eval_chaos_sigkill_recovery(xclane_bin: str, sandbox: Path) -> tuple[bool, s
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
         st = parse_json_output(run_cmd([xclane_bin, "status", "--json", "--from", str(wt1)], env=env))["data"]
-        if len(st["activePermits"]) == 1 and any(s["busy"] for s in st["slots"]):
+        if len(st["activePermits"]) == 1 and any(s["busy"] for s in st["lanes"]):
             held = True
             break
         time.sleep(0.15)
     if not held:
         proc.kill()
         proc.wait(timeout=5)
-        return False, "Process never held permit/slot before SIGKILL"
+        return False, "Process never held permit/lane before SIGKILL"
 
     os.kill(proc.pid, signal.SIGKILL)
     proc.wait(timeout=5)
 
     # Immediately verify kernel flock released on SIGKILL with zero cleanup grace period
     st_after = parse_json_output(run_cmd([xclane_bin, "status", "--json", "--from", str(wt1)], env=env))["data"]
-    if st_after["activePermits"] or any(s["busy"] for s in st_after["slots"]):
+    if st_after["activePermits"] or any(s["busy"] for s in st_after["lanes"]):
         return False, f"Locks remained after SIGKILL: {st_after}"
 
     follow_up = run_cmd([xclane_bin, "run", "--from", str(wt1), "--no-yield", "--json", "--", "/usr/bin/true"], env=env, timeout=20)
@@ -380,7 +380,7 @@ def eval_chaos_mcp_eof_cleanup(xclane_bin: str, sandbox: Path) -> tuple[bool, st
             proc.wait(timeout=5)
 
     st_after = parse_json_output(run_cmd([xclane_bin, "status", "--json", "--from", str(wt1)], env=env))["data"]
-    if st_after["activePermits"] or any(s["busy"] for s in st_after["slots"]):
+    if st_after["activePermits"] or any(s["busy"] for s in st_after["lanes"]):
         return False, f"Locks leaked after MCP stdin EOF: {st_after}"
 
     return True, "MCP EOF cancelled active child run cleanly and released all locks"
@@ -581,19 +581,19 @@ def eval_live_slots_warm(xclane_bin: str, sandbox: Path) -> tuple[bool, str]:
     if r1.returncode != 0 or not j1.get("ok"):
         return False, f"Slot 1 initial build failed: {j1}"
 
-    # 2. Pre-warm Slot 2 automatically replaying lastBuildArgs
-    rw = run_cmd([xclane_bin, "slots", "warm", "--from", str(wt1), "--no-yield", "--json"], env=env, timeout=240)
+    # 2. Pre-warm Lane 2 automatically replaying lastBuildArgs
+    rw = run_cmd([xclane_bin, "lanes", "warm", "--from", str(wt1), "--no-yield", "--json"], env=env, timeout=240)
     jw = parse_json_output(rw)
     if rw.returncode != 0 or not jw.get("ok"):
-        return False, f"slots warm failed: {jw}"
-    entries = {e["slot"]: e for e in jw["data"].get("entries", [])}
+        return False, f"lanes warm failed: {jw}"
+    entries = {e["lane"]: e for e in jw["data"].get("entries", [])}
     if entries.get(2, {}).get("status") != "warmed":
-        return False, f"Expected Slot 2 warmed, got entries={entries}"
+        return False, f"Expected Lane 2 warmed, got entries={entries}"
 
-    # 3. Cross-worktree build pinned to pre-warmed Slot 2 should compile incrementally (0-1 files)
+    # 3. Cross-worktree build pinned to pre-warmed Lane 2 should compile incrementally (0-1 files)
     r2 = run_cmd(
         [
-            xclane_bin, "xcodebuild", "--from", str(wt2), "--slot", "2", "--no-yield", "--json", "--",
+            xclane_bin, "xcodebuild", "--from", str(wt2), "--lane", "2", "--no-yield", "--json", "--",
             "-project", "BenchApp.xcodeproj", "-scheme", "BenchApp", "-destination", "generic/platform=iOS Simulator", "build",
         ],
         env=env,

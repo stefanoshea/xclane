@@ -118,6 +118,32 @@ public struct BuildSummary: Codable, Sendable, Equatable {
     public let warningsNote: String?
     public let failureTail: [String]?
 
+    private enum CodingKeys: String, CodingKey {
+        case ok
+        case exitCode
+        case slot = "lane"
+        case durationSeconds
+        case syncedFiles
+        case compiledSwiftFiles
+        case simulator
+        case errors
+        case warnings
+        case warningCount
+        case warningsComplete
+        case flavorSwitched
+        case previousFlavor
+        case cacheWarnings
+        case cacheReset
+        case timings
+        case tests
+        case shards
+        case affectedTargets
+        case products
+        case logPath
+        case warningsNote
+        case failureTail
+    }
+
     public init(
         ok: Bool,
         exitCode: Int32,

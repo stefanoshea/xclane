@@ -90,7 +90,7 @@ struct MCPServerTests {
             "xclane_run",
             "xclane_job",
             "xclane_status",
-            "xclane_slots",
+            "xclane_lanes",
             "xclane_sim",
             "xclane_doctor",
         ])
@@ -172,12 +172,13 @@ struct MCPServerTests {
         #expect(testProps["stallTimeoutSeconds"] != nil)
         #expect(testProps["background"] != nil)
 
-        let slotsProps = try #require(byName["xclane_slots"]?["inputSchema"]?.objectValue?["properties"]?.objectValue)
-        #expect(slotsProps["count"] != nil)
-        #expect(slotsProps["force"] != nil)
-        #expect(slotsProps["ifIdle"] != nil)
-        #expect(slotsProps["lowPriority"] != nil)
-        #expect(slotsProps["background"] != nil)
+        let lanesProps = try #require(byName["xclane_lanes"]?["inputSchema"]?.objectValue?["properties"]?.objectValue)
+        #expect(lanesProps["lane"] != nil)
+        #expect(lanesProps["count"] != nil)
+        #expect(lanesProps["force"] != nil)
+        #expect(lanesProps["ifIdle"] != nil)
+        #expect(lanesProps["lowPriority"] != nil)
+        #expect(lanesProps["background"] != nil)
 
         let runProps = try #require(byName["xclane_run"]?["inputSchema"]?.objectValue?["properties"]?.objectValue)
         #expect(runProps["background"] != nil)
@@ -302,7 +303,7 @@ struct MCPServerTests {
         #expect(cancelEnvelope["data"]?.objectValue?["state"] == .string("cancelled"))
     }
 
-    @Test("xclane_slots action=warm supports ifIdle and background job execution")
+    @Test("xclane_lanes (and legacy xclane_slots) action=warm supports ifIdle and background job execution")
     func slotsWarmToolSupportsIfIdleAndBackground() async throws {
         let (server, tempDir) = makeIsolatedServer()
         defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -320,17 +321,19 @@ struct MCPServerTests {
         let lease = try XcodeGUIWatcher.acquireLease(root: homeRoot, reason: "MCP warm skip", timeoutSeconds: 30)
         defer { _ = try? XcodeGUIWatcher.releaseLease(root: homeRoot, id: lease.id) }
 
-        let warmReq = #"{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"xclane_slots","arguments":{"action":"warm","cwd":"\#(repoDir.path)","scheme":"App","ifIdle":true,"background":true}}}"#
-        let warmResp = try decodeJSON(try #require(await server.handleLine(warmReq)))
-        let warmEnvelope = try decodeJSON(try extractContentText(warmResp))
-        let jobId = try #require(warmEnvelope["data"]?.objectValue?["jobId"]?.stringValue)
+        for toolName in ["xclane_lanes", "xclane_slots"] {
+            let warmReq = #"{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"\#(toolName)","arguments":{"action":"warm","cwd":"\#(repoDir.path)","scheme":"App","ifIdle":true,"background":true}}}"#
+            let warmResp = try decodeJSON(try #require(await server.handleLine(warmReq)))
+            let warmEnvelope = try decodeJSON(try extractContentText(warmResp))
+            let jobId = try #require(warmEnvelope["data"]?.objectValue?["jobId"]?.stringValue)
 
-        let waitReq = #"{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"xclane_job","arguments":{"action":"wait","jobId":"\#(jobId)","timeoutSeconds":30}}}"#
-        let waitResp = try decodeJSON(try #require(await server.handleLine(waitReq)))
-        let waitEnvelope = try decodeJSON(try extractContentText(waitResp))
-        #expect(waitEnvelope["data"]?.objectValue?["state"] == .string("completed"))
-        let resultText = try #require(waitEnvelope["data"]?.objectValue?["resultText"]?.stringValue)
-        let inner = try decodeJSON(resultText)
-        #expect(inner["data"]?.objectValue?["skippedReason"] == .string("xcode_gui_busy"))
+            let waitReq = #"{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"xclane_job","arguments":{"action":"wait","jobId":"\#(jobId)","timeoutSeconds":30}}}"#
+            let waitResp = try decodeJSON(try #require(await server.handleLine(waitReq)))
+            let waitEnvelope = try decodeJSON(try extractContentText(waitResp))
+            #expect(waitEnvelope["data"]?.objectValue?["state"] == .string("completed"))
+            let resultText = try #require(waitEnvelope["data"]?.objectValue?["resultText"]?.stringValue)
+            let inner = try decodeJSON(resultText)
+            #expect(inner["data"]?.objectValue?["skippedReason"] == .string("xcode_gui_busy"))
+        }
     }
 }

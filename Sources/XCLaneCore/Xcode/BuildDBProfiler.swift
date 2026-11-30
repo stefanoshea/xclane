@@ -27,6 +27,19 @@ public struct BuildProfileReport: Codable, Sendable, Equatable {
     public let topSlowestTasks: [BuildTaskTiming]
     public let recommendations: [String]
 
+    private enum CodingKeys: String, CodingKey {
+        case slot = "lane"
+        case buildDbSizeBytes
+        case xcbuilddataCount
+        case xcbuilddataTotalBytes
+        case reclaimableXCBuildDataBytes
+        case iteration
+        case totalRules
+        case tasksInLatestIteration
+        case topSlowestTasks
+        case recommendations
+    }
+
     public init(
         slot: Int,
         buildDbSizeBytes: Int64,
@@ -93,7 +106,7 @@ public enum BuildDBProfiler {
         var recommendations: [String] = []
         if xcbdStats.count > 1, xcbdStats.reclaimableBytes > 0 {
             recommendations.append(
-                "Run `xclane slots prune` to reclaim \(Housekeeping.formatByteSize(xcbdStats.reclaimableBytes)) across \(xcbdStats.count - 1) stale .xcbuilddata bundle(s)."
+                "Run `xclane lanes prune` to reclaim \(Housekeeping.formatByteSize(xcbdStats.reclaimableBytes)) across \(xcbdStats.count - 1) stale .xcbuilddata bundle(s)."
             )
         }
         let hasSlowPackaging = topTasks.contains { task in
@@ -112,7 +125,7 @@ public enum BuildDBProfiler {
         let indexPath = ddURL.appendingPathComponent("Index.noindex").path
         if let idxBytes = Housekeeping.directoryPhysicalSizeBytes(at: indexPath), idxBytes > 1024 * 1024 {
             recommendations.append(
-                "Slot contains \(Housekeeping.formatByteSize(idxBytes)) in Index.noindex; keep `disableIndexStore: true` (default in 0.5+) unless using IDE index queries."
+                "Lane contains \(Housekeeping.formatByteSize(idxBytes)) in Index.noindex; keep `disableIndexStore: true` (default in 0.5+) unless using IDE index queries."
             )
         }
 

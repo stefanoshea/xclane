@@ -99,16 +99,24 @@ struct V05FeaturesTests {
         return dir
     }
 
-    @Test("UserConfig decodes v0.5 defaults cleanly and stays backwards compatible with older configs")
+    @Test("UserConfig decodes lanes and legacy slots keys cleanly")
     func userConfigDefaultsAndCompatibility() throws {
-        let legacyJSON = #"{"slots": 4, "maxConcurrent": 2}"#
+        let legacyJSON = #"{"slots": 4, "maxConcurrent": 2, "warmSlotWaitSeconds": 25, "slotIdleDays": 14}"#
         let decoded = try JSONDecoder().decode(UserConfig.self, from: Data(legacyJSON.utf8))
         #expect(decoded.slots == 4)
+        #expect(decoded.warmSlotWaitSeconds == 25)
+        #expect(decoded.slotIdleDays == 14)
         #expect(decoded.disableIndexStore == true)
         #expect(decoded.shareSDKCaches == true)
         #expect(decoded.singleArchSimulator == true)
         #expect(decoded.fastAgentMode == false)
         #expect(decoded.simPool.slimClones == false)
+
+        let lanesJSON = #"{"lanes": 5, "maxConcurrent": 2, "warmLaneWaitSeconds": 45, "laneIdleDays": 10}"#
+        let decodedLanes = try JSONDecoder().decode(UserConfig.self, from: Data(lanesJSON.utf8))
+        #expect(decodedLanes.slots == 5)
+        #expect(decodedLanes.warmSlotWaitSeconds == 45)
+        #expect(decodedLanes.slotIdleDays == 10)
 
         let customJSON = """
         {
@@ -472,7 +480,7 @@ struct V05FeaturesTests {
         #expect(report.topSlowestTasks[0].task.contains("compile App.swift"))
         #expect(report.topSlowestTasks[0].durationSeconds == 3.25)
         #expect(report.recommendations.contains { $0.contains("--fast-agent") })
-        #expect(report.recommendations.contains { $0.contains("slots prune") })
+        #expect(report.recommendations.contains { $0.contains("lanes prune") })
 
         // Pruning stale .xcbuilddata preserves active-hash.xcbuilddata and removes old-hash.xcbuilddata
         let pruneRes = Housekeeping.pruneStaleXCBuildData(in: dd.path)
@@ -502,7 +510,7 @@ struct V05FeaturesTests {
         let initResp = try #require(await server.handleLine(initReq))
         let initVal = try JSONDecoder().decode(JSONValue.self, from: Data(initResp.utf8)).objectValue
         let serverVersion = initVal?["result"]?.objectValue?["serverInfo"]?.objectValue?["version"]?.stringValue
-        #expect(serverVersion == "0.5.2")
+        #expect(serverVersion == "0.6.0")
 
         let listReq = #"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#
         let listResp = try #require(await server.handleLine(listReq))

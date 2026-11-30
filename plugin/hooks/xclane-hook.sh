@@ -162,7 +162,7 @@ def main():
         if xclane_bin and XCODEBUILD_RE.search(remaining_cmd) and in_git_worktree(cwd):
             rewritten = XCODEBUILD_RE.sub(r"\1\2xclane xcodebuild", remaining_cmd).replace("__xclane_wrapped__", "xclane xcodebuild")
             reason = (
-                "Run xcodebuild through xclane for warm build slots, simulator pooling, "
+                "Run xcodebuild through xclane for warm build lanes, simulator pooling, "
                 "and Xcode GUI coordination (or call xclane_build / xclane_test MCP tools). "
                 f"Suggested: {rewritten}"
             )

@@ -19,7 +19,7 @@ def build_manifest(version: str) -> bytes:
         "name": "xclane",
         "display_name": "XCLane",
         "version": version,
-        "description": "Warm Xcode build slots, shared LLVM CAS, and managed simulator pooling for AI agents",
+        "description": "Warm Xcode build lanes, shared LLVM CAS, and managed simulator pooling for AI agents",
         "author": {
             "name": "Stefan O'Shea",
             "url": "https://github.com/stefanoshea",

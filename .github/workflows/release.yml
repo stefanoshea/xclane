@@ -204,7 +204,7 @@ jobs:
           mkdir -p "$TAP_DIR/Formula"
           cat <<EOF | sed 's/^          //' > "$TAP_DIR/Formula/xclane.rb"
           class Xclane < Formula
-            desc "Native Swift Xcode build coordinator with warm slots and simulator pooling"
+            desc "Native Swift Xcode build coordinator with warm lanes and simulator pooling"
             homepage "https://github.com/stefanoshea/xclane"
             version "${VERSION}"
             license "MIT"

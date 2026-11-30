@@ -395,7 +395,7 @@ struct V051DogfoodFixesTests {
         let statusResp = try decodeJSON(try #require(await server.handleLine(statusReq)))
         let statusEnv = try decodeJSON(try extractContentText(statusResp))
         let summaryStr = try #require(statusEnv["summary"]?.stringValue)
-        #expect(summaryStr.contains("Slots: N/A"))
+        #expect(summaryStr.contains("Lanes: N/A"))
         #expect(summaryStr.contains("known repos:"))
 
         // 2. Fast call returns synchronously (does not auto-background)

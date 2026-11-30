@@ -127,10 +127,10 @@ public struct UserConfig: Codable, Sendable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case slots
+        case slots = "lanes"
         case maxConcurrent
         case waitSeconds
-        case warmSlotWaitSeconds
+        case warmSlotWaitSeconds = "warmLaneWaitSeconds"
         case stallTimeoutSeconds
         case yieldToXcodeGUI
         case guiLeaseTimeoutSeconds
@@ -142,18 +142,29 @@ public struct UserConfig: Codable, Sendable, Equatable {
         case shareSDKCaches
         case singleArchSimulator
         case fastAgentMode
-        case slotIdleDays
+        case slotIdleDays = "laneIdleDays"
         case root
         case simPool
         case env
     }
 
+    private enum LegacyCodingKeys: String, CodingKey {
+        case slots
+        case warmSlotWaitSeconds
+        case slotIdleDays
+    }
+
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.slots = try c.decodeIfPresent(Int.self, forKey: .slots) ?? 3
+        let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
+        self.slots = try c.decodeIfPresent(Int.self, forKey: .slots)
+            ?? legacy.decodeIfPresent(Int.self, forKey: .slots)
+            ?? 3
         self.maxConcurrent = try c.decodeIfPresent(Int.self, forKey: .maxConcurrent) ?? 3
         self.waitSeconds = try c.decodeIfPresent(Int.self, forKey: .waitSeconds) ?? 3600
-        self.warmSlotWaitSeconds = try c.decodeIfPresent(Int.self, forKey: .warmSlotWaitSeconds) ?? 60
+        self.warmSlotWaitSeconds = try c.decodeIfPresent(Int.self, forKey: .warmSlotWaitSeconds)
+            ?? legacy.decodeIfPresent(Int.self, forKey: .warmSlotWaitSeconds)
+            ?? 60
         self.stallTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .stallTimeoutSeconds) ?? 300
         self.yieldToXcodeGUI = try c.decodeIfPresent(Bool.self, forKey: .yieldToXcodeGUI) ?? true
         self.guiLeaseTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .guiLeaseTimeoutSeconds) ?? 600
@@ -165,7 +176,9 @@ public struct UserConfig: Codable, Sendable, Equatable {
         self.shareSDKCaches = try c.decodeIfPresent(Bool.self, forKey: .shareSDKCaches) ?? true
         self.singleArchSimulator = try c.decodeIfPresent(Bool.self, forKey: .singleArchSimulator) ?? true
         self.fastAgentMode = try c.decodeIfPresent(Bool.self, forKey: .fastAgentMode) ?? false
-        self.slotIdleDays = try c.decodeIfPresent(Int.self, forKey: .slotIdleDays) ?? 30
+        self.slotIdleDays = try c.decodeIfPresent(Int.self, forKey: .slotIdleDays)
+            ?? legacy.decodeIfPresent(Int.self, forKey: .slotIdleDays)
+            ?? 30
         self.root = try c.decodeIfPresent(String.self, forKey: .root)
         self.simPool = try c.decodeIfPresent(SimPoolConfig.self, forKey: .simPool) ?? SimPoolConfig()
         self.env = try c.decodeIfPresent(EnvConfig.self, forKey: .env) ?? EnvConfig()
@@ -203,7 +216,7 @@ public struct UserConfig: Codable, Sendable, Equatable {
 
     public func validate(path: String) throws(XCLaneError) {
         if !(1...16).contains(slots) {
-            throw XCLaneError(.stateInvalid, "\(path): slots must be between 1 and 16 (got \(slots))", details: ["path": path])
+            throw XCLaneError(.stateInvalid, "\(path): lanes must be between 1 and 16 (got \(slots))", details: ["path": path])
         }
         if !(1...32).contains(maxConcurrent) {
             throw XCLaneError(.stateInvalid, "\(path): maxConcurrent must be between 1 and 32 (got \(maxConcurrent))", details: ["path": path])
@@ -212,7 +225,7 @@ public struct UserConfig: Codable, Sendable, Equatable {
             throw XCLaneError(.stateInvalid, "\(path): waitSeconds must be >= 0", details: ["path": path])
         }
         if warmSlotWaitSeconds < 0 {
-            throw XCLaneError(.stateInvalid, "\(path): warmSlotWaitSeconds must be >= 0", details: ["path": path])
+            throw XCLaneError(.stateInvalid, "\(path): warmLaneWaitSeconds must be >= 0", details: ["path": path])
         }
         if stallTimeoutSeconds < 0 {
             throw XCLaneError(.stateInvalid, "\(path): stallTimeoutSeconds must be >= 0", details: ["path": path])
@@ -230,7 +243,7 @@ public struct UserConfig: Codable, Sendable, Equatable {
             throw XCLaneError(.stateInvalid, "\(path): compilationCacheLimitMB must be >= 0", details: ["path": path])
         }
         if slotIdleDays < 0 {
-            throw XCLaneError(.stateInvalid, "\(path): slotIdleDays must be >= 0", details: ["path": path])
+            throw XCLaneError(.stateInvalid, "\(path): laneIdleDays must be >= 0", details: ["path": path])
         }
         if let root, root.isEmpty {
             throw XCLaneError(.stateInvalid, "\(path): root cannot be empty", details: ["path": path])

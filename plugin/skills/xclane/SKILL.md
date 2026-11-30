@@ -1,18 +1,18 @@
 ---
 name: xclane
-description: Coordinate Xcode builds, tests, and iOS simulators across parallel agents and git worktrees using xclane warm build slots and Xcode GUI yielding.
+description: Coordinate Xcode builds, tests, and iOS simulators across parallel agents and git worktrees using xclane warm build lanes and Xcode GUI yielding.
 ---
 
 # XCLane Runbook
 
-Use `xclane` for headless builds, test runs, and parallel worktree verification so agents share warm fixed-path `DerivedData` slots and isolated simulator leases without colliding with the user's open Xcode window.
+Use `xclane` for headless builds, test runs, and parallel worktree verification so agents share warm fixed-path `DerivedData` lanes and isolated simulator leases without colliding with the user's open Xcode window.
 
 ## When to Use `xclane` vs Native Xcode MCP
 
 - **Use `xclane`** (`xclane_build`, `xclane_test`, `xclane_run` MCP tools, or `xclane xcodebuild ...` / `xclane run -- ...` in shell commands) for:
   - Builds and test suites in git worktrees or parallel agent sessions.
   - Headless CI-style verification (`build`, `test`, `swift test`, etc.).
-  - Any run that benefits from warm incremental `DerivedData` slots and leased simulator clones.
+  - Any run that benefits from warm incremental `DerivedData` lanes and leased simulator clones.
 - **Use native Xcode MCP** (`windowtab-*` workspace) for:
   - Interactive GUI inspection, SwiftUI `RenderPreview`, and Xcode Previews.
   - Connected physical-device debugging or user-facing Xcode window runs.
@@ -22,14 +22,14 @@ Use `xclane` for headless builds, test runs, and parallel worktree verification 
 
 ### MCP Tools (Preferred)
 
-- `xclane_build`: Build a scheme/target in a warm slot (`cwd`, `scheme`, `project`, `workspace`, `configuration`, `destination`, `extraArgs`, `productsDir`, `slot`, `noYield`, `cache`, `noCache`, `indexStore`, `noSharedSDKCaches`, `fastAgent`, `background`, `syncTimeoutSeconds`).
-- `xclane_test`: Run tests in a warm slot with an automatically leased simulator clone or locked explicit `id=<UDID>` (`cwd`, `scheme`, `project`, `workspace`, `configuration`, `destination`, `testPlan`, `onlyTesting`, `skipTesting`, `shards`, `affected`, `affectedBase`, `simSlot`, `simDevice`, `simOS`, `extraArgs`, `slot`, `noYield`, `fastAgent`, `indexStore`, `noSharedSDKCaches`, `background`, `syncTimeoutSeconds`).
-- `xclane_run`: Run an arbitrary command inside a synced slot with sanitized environment variables (`command`, `cwd`, `slot`, `noYield`, `background`, `syncTimeoutSeconds`).
+- `xclane_build`: Build a scheme/target in a warm lane (`cwd`, `scheme`, `project`, `workspace`, `configuration`, `destination`, `extraArgs`, `productsDir`, `lane`, `noYield`, `cache`, `noCache`, `indexStore`, `noSharedSDKCaches`, `fastAgent`, `background`, `syncTimeoutSeconds`).
+- `xclane_test`: Run tests in a warm lane with an automatically leased simulator clone or locked explicit `id=<UDID>` (`cwd`, `scheme`, `project`, `workspace`, `configuration`, `destination`, `testPlan`, `onlyTesting`, `skipTesting`, `shards`, `affected`, `affectedBase`, `simLane`, `simDevice`, `simOS`, `extraArgs`, `lane`, `noYield`, `fastAgent`, `indexStore`, `noSharedSDKCaches`, `background`, `syncTimeoutSeconds`).
+- `xclane_run`: Run an arbitrary command inside a synced lane with sanitized environment variables (`command`, `cwd`, `lane`, `noYield`, `background`, `syncTimeoutSeconds`).
 - `xclane_job`: Inspect, wait on (`timeoutSeconds`), list (`limit`), read logs (`action: "log"` with `tailLines` / `grep`), or cancel background jobs launched explicitly or auto-backgrounded (`action`: `status` | `wait` | `list` | `log` | `cancel`, `jobId`, `timeoutSeconds`, `limit`, `tailLines`, `grep`).
-- `xclane_status`: Inspect active build slots, permits, simulator leases, and GUI lock state (`cwd`, `sizes`). Passing `cwd` inside the target repo resolves its slots; outside a repo, `knownRepos` lists tracked repositories.
-- `xclane_slots`: List, remove, prune, or pre-warm warm build slots (`action`: `list` | `remove` | `prune` | `warm`, `cwd`, `slot`, `count`, `all`, `force`, `ifIdle`, `lowPriority`, `confirm`, `sizes`, `fastAgent`, `indexStore`, `background`, `syncTimeoutSeconds`).
+- `xclane_status`: Inspect active build lanes, permits, simulator leases, and GUI lock state (`cwd`, `sizes`). Passing `cwd` inside the target repo resolves its lanes; outside a repo, `knownRepos` lists tracked repositories.
+- `xclane_lanes`: List, remove, prune, or pre-warm warm build lanes (`action`: `list` | `remove` | `prune` | `warm`, `cwd`, `lane`, `count`, `all`, `force`, `ifIdle`, `lowPriority`, `confirm`, `sizes`, `fastAgent`, `indexStore`, `background`, `syncTimeoutSeconds`).
 - `xclane_sim`: Inspect, prune, or slim managed simulator clones (`action`: `list` | `prune` | `slim`, `idleDays`, `udid`).
-- `xclane_doctor`: Diagnose toolchain, git repo, environment, slot health, and build.db timings (`cwd`, `checkEnv`, `profile`).
+- `xclane_doctor`: Diagnose toolchain, git repo, environment, lane health, and build.db timings (`cwd`, `checkEnv`, `profile`).
 
 ### CLI Equivalents
 
@@ -39,22 +39,22 @@ xclane xcodebuild --fast-agent -scheme App -destination 'generic/platform=iOS Si
 xclane xcodebuild -scheme App -destination 'platform=iOS Simulator,name=iPhone 18 Pro' test
 xclane xcodebuild --affected -scheme App -destination 'platform=iOS Simulator,name=iPhone 18 Pro' test
 xclane xcodebuild --shards 3 -scheme App -destination 'platform=iOS Simulator,name=iPhone 18 Pro' test
-xclane slots warm --if-idle --background
+xclane lanes warm --if-idle --background
 xclane sim slim --all
 xclane run -- swift test
 xclane status --json
 xclane doctor --profile --json
 ```
 
-## GUI Yielding, Simulator Slots & Troubleshooting
+## GUI Yielding, Simulator Lanes & Troubleshooting
 
 - **GUI yielding**: By default, `xclane` checks `gui-lock` leases, configured external lockfiles, and active compiler/`XCBBuildService`/`SWBBuildService` processes owned by `Xcode.app` or Xcode 27's headless `Xcode Service.app`, yielding while Xcode is building. Pass `--no-yield` (or `noYield: true` in MCP) only when explicitly overriding GUI yield.
-- **Zero-config build optimizations (on by default)**: For `build`/`test`/`build-for-testing` actions (automatically skipped on `archive`, `install`, `exportArchive`, `clean`, and `analyze`), `xclane` disables the compiler index store (`COMPILER_INDEX_STORE_ENABLE=NO`), shares Apple SDK `MODULE_CACHE_DIR` / `SDK_STAT_CACHE_DIR` / `SDK_EXPLICIT_MODULES_OUTPUT_PATH` across all slots and repos, and narrows Apple Silicon simulator builds (generic, explicit `-destination`, and auto-leased tests) to `ONLY_ACTIVE_ARCH=YES ARCHS=arm64`. Project-level simulator defaults belong in `.xclane.json` (`.xcbay.json` is legacy). Override with `--index-store`, `--no-shared-sdk-caches`, or explicit `ARCHS=`/`ONLY_ACTIVE_ARCH=NO`.
+- **Zero-config build optimizations (on by default)**: For `build`/`test`/`build-for-testing` actions (automatically skipped on `archive`, `install`, `exportArchive`, `clean`, and `analyze`), `xclane` disables the compiler index store (`COMPILER_INDEX_STORE_ENABLE=NO`), shares Apple SDK `MODULE_CACHE_DIR` / `SDK_STAT_CACHE_DIR` / `SDK_EXPLICIT_MODULES_OUTPUT_PATH` across all lanes and repos, and narrows Apple Silicon simulator builds (generic, explicit `-destination`, and auto-leased tests) to `ONLY_ACTIVE_ARCH=YES ARCHS=arm64`. Project-level simulator defaults belong in `.xclane.json` (`.xcbay.json` is legacy). Override with `--index-store`, `--no-shared-sdk-caches`, or explicit `ARCHS=`/`ONLY_ACTIVE_ARCH=NO`.
 - **`--fast-agent` preset (`fastAgent: true`)**: Skips debug symbol generation, debug dylib wrapping, Swift stdlib tool copy, and product validation for rapid agent edit-build-test loops while keeping XCTest and Swift Testing `file:line` diagnostics intact.
 - **Diff-aware `--affected` testing & history-weighted sharding**: `--affected` (or `--affected-base <ref>`) queries `XCBuildData/PIFCache` reverse dependencies from changed git paths to test only impacted test targets (skipping test execution when 0 test targets are impacted, falling back to full suite on manifest/config/unmatched edits). Multi-shard runs (`--shards N`) automatically balance suites by EMA duration history stored in `test-timings.json`.
-- **Background slot pre-warming (`xclane slots warm`)**: After building in Slot 1, pre-warm Slot 2 at low utility QoS (`--if-idle --background`) so a second parallel agent or worktree lands on an already-warm slot immediately. Without explicit args after `--`, `xclane slots warm` replays the repository's last successful build arguments.
-- **Long cold builds (auto-backgrounding + `background: true`)**: MCP calls to `xclane_build`, `xclane_test`, `xclane_run`, and `xclane_slots(action: "warm")` automatically transition to a background job after `syncTimeoutSeconds` (default `90`, `0` disables; pass `background: true` to return `jobId` immediately). Use `xclane_job` (`wait`, `status`, `list`, `log` with `tailLines`/`grep`) to follow progress and inspect build logs cleanly.
-- **Simulator slots & slimming**: `xclane` lazily clones baseline simulators (`xclane-<Device>-<n>`) and leases them exclusively via `flock(2)` so parallel test runs do not race on a single booted simulator. Run `xclane sim slim --all` (or configure `simPool.slimClones: true`) to disable background daemons inside managed clones for faster first-boot simulator startup.
-- **Disabling caching & avoiding mode mixing:** `--no-cache` (or `noCache: true` in MCP) forces `COMPILATION_CACHE_ENABLE_CACHING=NO`. Stick to one cache mode per repo (`--cache` vs default): switching modes in the same slot triggers a full rebuild and duplicates `DerivedData` outputs inside that slot. Use `--slot <n>` to pin a specific slot when needed (otherwise `xclane` prefers matching-mode warm slots and waits briefly up to `warmSlotWaitSeconds` before falling back to a cold slot).
-- **Diagnostics:** Run `xclane status --json` to see held permits/slots/simulators, `xclane doctor --env` to verify sanitized environment and toolchain paths, and `xclane doctor --profile` to inspect `build.db` slowest tasks and reclaimable `.xcbuilddata` directories.
+- **Background lane pre-warming (`xclane lanes warm`)**: After building in Lane 1, pre-warm Lane 2 at low utility QoS (`--if-idle --background`) so a second parallel agent or worktree lands on an already-warm lane immediately. Without explicit args after `--`, `xclane lanes warm` replays the repository's last successful build arguments.
+- **Long cold builds (auto-backgrounding + `background: true`)**: MCP calls to `xclane_build`, `xclane_test`, `xclane_run`, and `xclane_lanes(action: "warm")` automatically transition to a background job after `syncTimeoutSeconds` (default `90`, `0` disables; pass `background: true` to return `jobId` immediately). Use `xclane_job` (`wait`, `status`, `list`, `log` with `tailLines`/`grep`) to follow progress and inspect build logs cleanly.
+- **Simulator lanes & slimming**: `xclane` lazily clones baseline simulators (`xclane-<Device>-<n>`) and leases them exclusively via `flock(2)` so parallel test runs do not race on a single booted simulator. Run `xclane sim slim --all` (or configure `simPool.slimClones: true`) to disable background daemons inside managed clones for faster first-boot simulator startup.
+- **Disabling caching & avoiding mode mixing:** `--no-cache` (or `noCache: true` in MCP) forces `COMPILATION_CACHE_ENABLE_CACHING=NO`. Stick to one cache mode per repo (`--cache` vs default): switching modes in the same lane triggers a full rebuild and duplicates `DerivedData` outputs inside that lane. Use `--lane <n>` to pin a specific lane when needed (otherwise `xclane` prefers matching-mode warm lanes and waits briefly up to `warmLaneWaitSeconds` before falling back to a cold lane).
+- **Diagnostics:** Run `xclane status --json` to see held permits/lanes/simulators, `xclane doctor --env` to verify sanitized environment and toolchain paths, and `xclane doctor --profile` to inspect `build.db` slowest tasks and reclaimable `.xcbuilddata` directories.
 - **Hook bypass**: Set `XCLANE_HOOK=0` in the environment only if you need to temporarily disable the `PreToolUse`/`PostToolUse` hook.

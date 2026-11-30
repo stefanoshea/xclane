@@ -210,7 +210,7 @@ struct V052RetestFixesTests {
         #expect(holdRes1.ok)
         #expect(reused.ok)
         #expect(reused.slot == 1)
-        #expect(waitMsgs.snapshot().contains { $0.contains("Waiting for warm slot 1") })
+        #expect(waitMsgs.snapshot().contains { $0.contains("Waiting for warm lane 1") })
 
         // 2. Hold Slot 1 for 2.2s with warmSlotWaitSeconds=1 -> waits briefly, falls back to cold Slot 2 with warning
         let coordShort = SlotCoordinator(
@@ -236,7 +236,7 @@ struct V052RetestFixesTests {
         #expect(holdRes2.ok)
         #expect(fallback.ok)
         #expect(fallback.slot == 2)
-        #expect(fallbackMsgs.snapshot().contains { $0.contains("Slot 1 busy; using cold slot 2 (expect a full build)") })
+        #expect(fallbackMsgs.snapshot().contains { $0.contains("Lane 1 busy; using cold lane 2 (expect a full build)") })
 
         // 3. Parallel runCommand across wtA and wtB still executes concurrently on distinct slots
         let start = Date()
@@ -642,7 +642,7 @@ struct V052RetestFixesTests {
         #expect(b3.ok)
         #expect(b3.slot == 2)
         #expect(b3.flavorSwitched == false)
-        #expect(msgs.snapshot().contains { $0.contains("Waiting for warm slot 2") })
+        #expect(msgs.snapshot().contains { $0.contains("Waiting for warm lane 2") })
     }
 
     @Test("Early --affected zero-target skip leaves unbuilt slot synced rather than warm")

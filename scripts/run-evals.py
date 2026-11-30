@@ -78,8 +78,9 @@ def eval_cli_surface(xclane_bin: str, sandbox: Path) -> tuple[bool, str]:
         ["run", "--help"],
         ["sim", "--help"],
         ["doctor", "--help"],
+        ["lanes", "--help"],
+        ["lanes", "warm", "--help"],
         ["slots", "--help"],
-        ["slots", "warm", "--help"],
         ["gui-lock", "--help"],
         ["plugin", "--help"],
     ]
@@ -87,20 +88,20 @@ def eval_cli_surface(xclane_bin: str, sandbox: Path) -> tuple[bool, str]:
         res = run([xclane_bin] + args, env=env)
         if res.returncode != 0 or not res.stdout.strip():
             return False, f"Command {args} failed (exit={res.returncode}): {res.stderr}"
-        if args == ["--version"] and "0.5.2" not in res.stdout:
-            return False, f"Expected version 0.5.2, got: {res.stdout}"
+        if args == ["--version"] and "0.6.0" not in res.stdout:
+            return False, f"Expected version 0.6.0, got: {res.stdout}"
         if args == ["plugin", "--help"] and "uninstall" not in res.stdout:
             return False, f"plugin --help missing uninstall subcommand: {res.stdout}"
         if args == ["xcodebuild", "--help"]:
-            for flag in ("--shards", "--fast-agent", "--affected", "--index-store", "--no-shared-sdk-caches"):
+            for flag in ("--shards", "--fast-agent", "--affected", "--index-store", "--no-shared-sdk-caches", "--lane"):
                 if flag not in res.stdout:
                     return False, f"xcodebuild --help missing {flag} option: {res.stdout}"
         if args == ["sim", "--help"] and "slim" not in res.stdout:
             return False, f"sim --help missing slim subcommand: {res.stdout}"
         if args == ["doctor", "--help"] and "--profile" not in res.stdout:
             return False, f"doctor --help missing --profile option: {res.stdout}"
-        if args == ["slots", "warm", "--help"] and "--if-idle" not in res.stdout:
-            return False, f"slots warm --help missing --if-idle option: {res.stdout}"
+        if args == ["lanes", "warm", "--help"] and "--if-idle" not in res.stdout:
+            return False, f"lanes warm --help missing --if-idle option: {res.stdout}"
 
     cmds_res = run([xclane_bin, "commands", "--json"], env=env)
     if cmds_res.returncode != 0:
@@ -164,8 +165,8 @@ def eval_worktree_mirror_and_mtime(xclane_bin: str, sandbox: Path) -> tuple[bool
     if r3.returncode != 0:
         return False, f"wt2 run failed: {r3.stderr}"
     d3 = json.loads(r3.stdout)["data"]
-    if d3["slot"] != 1:
-        return False, f"Expected auto-selected warm slot=1 switching wt1->wt2, got slot={d3['slot']}"
+    if d3["lane"] != 1:
+        return False, f"Expected auto-selected warm lane=1 switching wt1->wt2, got lane={d3['lane']}"
     if d3["syncedFiles"] != 1:
         return False, f"Expected syncedFiles=1 switching wt1->wt2, got {d3['syncedFiles']}"
     if slot1_targets[0].stat().st_mtime_ns != mtime_before:
@@ -177,7 +178,7 @@ def eval_worktree_mirror_and_mtime(xclane_bin: str, sandbox: Path) -> tuple[bool
     if st_res.returncode != 0:
         return False, f"status --sizes failed: {st_res.stderr}"
     storage = json.loads(st_res.stdout)["data"].get("storage") or {}
-    if storage.get("totalPhysicalBytes", 0) <= 0 or storage.get("slotsPhysicalBytes", 0) <= 0:
+    if storage.get("totalPhysicalBytes", 0) <= 0 or storage.get("lanesPhysicalBytes", 0) <= 0:
         return False, f"Expected positive physical storage breakdown, got {storage}"
 
     return True, f"150 files: cold_copied={d1['syncedFiles']}, repeat_copied={d2['syncedFiles']}, cross_wt_copied={d3['syncedFiles']}"
@@ -187,8 +188,8 @@ def eval_parallel_slots_and_permit_cap(xclane_bin: str, sandbox: Path) -> tuple[
     env = make_sandbox_env(sandbox)
     _, wt1, wt2 = init_multi_worktree_repo(sandbox, file_count=10)
 
-    # First test maxConcurrent=2 runs 2 concurrent worktree commands on distinct slots
-    Path(env["XCLANE_CONFIG"]).write_text(json.dumps({"slots": 3, "maxConcurrent": 2}))
+    # First test maxConcurrent=2 runs 2 concurrent worktree commands on distinct lanes
+    Path(env["XCLANE_CONFIG"]).write_text(json.dumps({"lanes": 3, "maxConcurrent": 2}))
     p1 = subprocess.Popen(
         [xclane_bin, "run", "--from", str(wt1), "--no-yield", "--json", "--", "/bin/sleep", "1.2"],
         env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
@@ -203,13 +204,13 @@ def eval_parallel_slots_and_permit_cap(xclane_bin: str, sandbox: Path) -> tuple[
     elapsed_parallel = time.monotonic() - t0
     if p1.returncode != 0 or p2.returncode != 0:
         return False, f"Parallel run failed: p1={p1.returncode} ({err1}), p2={p2.returncode} ({err2})"
-    s1 = json.loads(out1)["data"]["slot"]
-    s2 = json.loads(out2)["data"]["slot"]
+    s1 = json.loads(out1)["data"]["lane"]
+    s2 = json.loads(out2)["data"]["lane"]
     if s1 == s2:
-        return False, f"Concurrent builds collided on slot {s1}"
+        return False, f"Concurrent builds collided on lane {s1}"
 
     # Verify maxConcurrent=1 serializes two runs cleanly
-    Path(env["XCLANE_CONFIG"]).write_text(json.dumps({"slots": 3, "maxConcurrent": 1}))
+    Path(env["XCLANE_CONFIG"]).write_text(json.dumps({"lanes": 3, "maxConcurrent": 1}))
     t1 = time.monotonic()
     q1 = subprocess.Popen(
         [xclane_bin, "run", "--from", str(wt1), "--no-yield", "--json", "--", "/bin/sleep", "0.8"],
@@ -278,7 +279,7 @@ def eval_mcp_concurrency_cancel_and_jobs(xclane_bin: str, sandbox: Path) -> tupl
         tool_names = {t["name"] for t in tools_resp["result"]["tools"]}
         expected_tools = {
             "xclane_build", "xclane_test", "xclane_run", "xclane_job",
-            "xclane_status", "xclane_slots", "xclane_sim", "xclane_doctor",
+            "xclane_status", "xclane_lanes", "xclane_sim", "xclane_doctor",
         }
         if tool_names != expected_tools:
             return False, f"Tool mismatch: got {sorted(tool_names)}"

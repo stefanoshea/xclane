@@ -711,12 +711,15 @@ public struct SlotCoordinator: Sendable {
         let prepareEnd = Date()
 
         // 6) Bootstrap shared SourcePackages, inject shared cache args, acquire simulator lease
-        let bootstrapResult = SharedCacheManager.bootstrapSourcePackagesIfNeeded(
-            repo: repo,
-            targetSlot: slotPaths,
-            slotCount: config.slots,
-            containerRelPath: rewritten.containerRelativePath
-        )
+        let hasExplicitClonedSourcePackages = SharedCacheManager.hasExplicitClonedSourcePackagesDirPath(in: rewritten.args)
+        let bootstrapResult = hasExplicitClonedSourcePackages
+            ? SourcePackagesBootstrapResult()
+            : SharedCacheManager.bootstrapSourcePackagesIfNeeded(
+                repo: repo,
+                targetSlot: slotPaths,
+                slotCount: config.slots,
+                containerRelPath: rewritten.containerRelativePath
+            )
         if bootstrapResult.bootstrapped, let desc = bootstrapResult.sourceDescription {
             onStatus?("Lane \(slotPaths.n): bootstrapped SourcePackages from \(desc)")
         }
@@ -724,11 +727,13 @@ public struct SlotCoordinator: Sendable {
             state.packageResolvedHash = donorHash
         }
 
-        let (pkgHash, pkgRevs) = SharedCacheManager.computePackageResolvedHash(
-            in: slotPaths.src,
-            containerRelPath: rewritten.containerRelativePath,
-            slotCwd: rewritten.cwd
-        )
+        let (pkgHash, pkgRevs): (String?, Set<String>) = hasExplicitClonedSourcePackages
+            ? (nil, [])
+            : SharedCacheManager.computePackageResolvedHash(
+                in: slotPaths.src,
+                containerRelPath: rewritten.containerRelativePath,
+                slotCwd: rewritten.cwd
+            )
 
         var finalArgs = SharedCacheManager.injectSlotPrefixMappings(
             into: rewritten.args,
@@ -2221,14 +2226,6 @@ public struct SlotCoordinator: Sendable {
             state.lastBuiltAtEpochMs = Int64(Date().timeIntervalSince1970 * 1000)
             state.lastCacheEnabled = currentCacheEnabled
 
-            let postPkg = SharedCacheManager.computePackageResolvedHash(
-                in: slotPaths.src,
-                containerRelPath: rewritten.containerRelativePath,
-                slotCwd: rewritten.cwd
-            )
-            if let postHash = postPkg.hash, state.packageResolvedHash != postHash {
-                state.packageResolvedHash = postHash
-            }
             let flavorKey = rewritten.flavor.cacheKey
             if prevFlavorCompiled == nil || compiledSwiftFiles > (prevFlavorCompiled ?? -1) {
                 state.flavorCompiledCounts[flavorKey] = compiledSwiftFiles
@@ -2240,11 +2237,21 @@ public struct SlotCoordinator: Sendable {
             ), state.lastBuildArgs != canonicalWarm {
                 state.lastBuildArgs = canonicalWarm
             }
-            SharedCacheManager.refreshSourcePackagesSnapshotIfNeeded(
-                repo: repo,
-                sourceSlot: slotPaths,
-                packageResolvedHash: postPkg.hash
-            )
+            if !SharedCacheManager.hasExplicitClonedSourcePackagesDirPath(in: rewritten.args) {
+                let postPkg = SharedCacheManager.computePackageResolvedHash(
+                    in: slotPaths.src,
+                    containerRelPath: rewritten.containerRelativePath,
+                    slotCwd: rewritten.cwd
+                )
+                if let postHash = postPkg.hash, state.packageResolvedHash != postHash {
+                    state.packageResolvedHash = postHash
+                }
+                SharedCacheManager.refreshSourcePackagesSnapshotIfNeeded(
+                    repo: repo,
+                    sourceSlot: slotPaths,
+                    packageResolvedHash: postPkg.hash
+                )
+            }
         }
         if buildSucceeded || writeBackChanged {
             state.usedAtEpochMs = Int64(Date().timeIntervalSince1970 * 1000)

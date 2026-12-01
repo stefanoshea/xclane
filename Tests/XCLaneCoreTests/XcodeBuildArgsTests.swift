@@ -966,4 +966,25 @@ struct XcodeBuildArgsTests {
             processorCount: 10
         ).cappedJobs == 5)
     }
+
+    @Test("evaluatePackageResolution returns callerOverride when -clonedSourcePackagesDirPath is passed")
+    func evaluatePackageResolutionCallerOverrideForClonedSourcePackages() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xclane-pkg-override-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let sp = tmp.appendingPathComponent("SourcePackages")
+        try FileManager.default.createDirectory(at: sp, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: sp.appendingPathComponent("workspace-state.json"))
+
+        let reason = SharedCacheManager.evaluatePackageResolution(
+            args: ["-scheme", "App", "-clonedSourcePackagesDirPath", "/tmp/shared-sp", "build"],
+            slotDerivedData: tmp.path,
+            currentResolvedHash: "v2:abc",
+            currentRevisions: ["rev1"],
+            recordedResolvedHash: "v2:abc",
+            bootstrappedFromXcode: false
+        )
+        #expect(reason == .callerOverride)
+    }
 }

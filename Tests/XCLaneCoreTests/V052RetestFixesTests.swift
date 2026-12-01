@@ -806,6 +806,94 @@ struct V052RetestFixesTests {
         #expect(res1.slot != res2.slot)
         #expect(elapsed < 1.3)
     }
+
+    @Test("Explicit -clonedSourcePackagesDirPath skips SourcePackages bootstrap and offline skip flags")
+    func explicitClonedSourcePackagesSkipsBootstrapAndOfflineFlags() async throws {
+        let tempDir = try makeTempDir("explicit-sp")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let rootDir = tempDir.appendingPathComponent("xclane-root")
+        let repoMain = tempDir.appendingPathComponent("repo")
+        try makeGitRepo(at: repoMain)
+
+        // Create a workspace Package.resolved so offline checks would trigger without the override
+        let xcproj = repoMain.appendingPathComponent("App.xcodeproj/project.xcworkspace/xcshareddata/swiftpm")
+        try FileManager.default.createDirectory(at: xcproj, withIntermediateDirectories: true)
+        try Data(#"{"pins":[{"identity":"foo","state":{"revision":"abc123"}}],"version":2}"#.utf8)
+            .write(to: xcproj.appendingPathComponent("Package.resolved"))
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["add", "."], cwd: repoMain.path)
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["commit", "-m", "add resolved"], cwd: repoMain.path)
+
+        let repo = try GitClient.resolveRepo(from: repoMain.path, root: rootDir.path)
+        let snapSP = URL(fileURLWithPath: repo.sourcePackagesSnapshotDir)
+        for sub in ["repositories", "checkouts"] {
+            try FileManager.default.createDirectory(at: snapSP.appendingPathComponent(sub), withIntermediateDirectories: true)
+        }
+        try Data("{}".utf8).write(to: snapSP.appendingPathComponent("workspace-state.json"))
+        let snapMeta = #"{"sourceSlotSrc":"/tmp/a","sourceDerivedData":"/tmp/dd","createdAtEpochMs":1}"#
+        try Data(snapMeta.utf8).write(to: URL(fileURLWithPath: repo.sourcePackagesSnapshotMetaPath))
+        // Mark daily sweep as recent so sweepIfDue doesn't prune the synthetic 0-lane snapshot before bootstrap check runs
+        try Data("\(Int64(Date().timeIntervalSince1970))\n".utf8)
+            .write(to: URL(fileURLWithPath: XCLaneLayout.sweptStampPath(root: rootDir.path)))
+
+        let binDir = tempDir.appendingPathComponent("bin")
+        let logPath = tempDir.appendingPathComponent("xb.log")
+        try installXcodebuildStub(in: binDir, logPath: logPath)
+
+        var rawEnv = ProcessInfo.processInfo.environment
+        rawEnv["PATH"] = "\(binDir.path):\(rawEnv["PATH"] ?? "/usr/bin:/bin")"
+
+        let customSP = tempDir.appendingPathComponent("custom-sp").path
+        let coordinator = SlotCoordinator(
+            root: rootDir.path,
+            config: UserConfig(slots: 1, maxConcurrent: 1, yieldToXcodeGUI: false)
+        )
+        let summary = try await coordinator.runXcodebuild(
+            XcodeBuildRunRequest(
+                args: ["-project", "App.xcodeproj", "-scheme", "App", "-clonedSourcePackagesDirPath", customSP, "build"],
+                cwd: repoMain.path,
+                noYield: true,
+                rawEnv: rawEnv
+            ),
+            onStdout: { _ in },
+            onStderr: { _ in }
+        )
+        #expect(summary.ok)
+
+        let slot1SP = URL(fileURLWithPath: repo.slotPaths(1).derivedData).appendingPathComponent("SourcePackages")
+        #expect(!FileManager.default.fileExists(atPath: slot1SP.path))
+
+        let logged = try String(contentsOf: logPath, encoding: .utf8)
+        #expect(logged.contains("-clonedSourcePackagesDirPath \(customSP)"))
+        #expect(!logged.contains("-skipPackageUpdates"))
+        #expect(!logged.contains("-onlyUsePackageVersionsFromResolvedFile"))
+        #expect(SlotState.loadMetadata(from: repo.slotPaths(1).state).packageResolvedHash == nil)
+
+        // When a lane already has a recorded packageResolvedHash and SourcePackages on disk,
+        // an explicit -clonedSourcePackagesDirPath build must not overwrite packageResolvedHash or refresh the repo snapshot
+        var seededState = SlotState.loadMetadata(from: repo.slotPaths(1).state)
+        seededState.packageResolvedHash = "v2:old-hash"
+        try seededState.saveMetadata(to: repo.slotPaths(1).state)
+        try FileManager.default.createDirectory(
+            at: slot1SP.appendingPathComponent("repositories"),
+            withIntermediateDirectories: true
+        )
+        try Data("{}".utf8).write(to: slot1SP.appendingPathComponent("workspace-state.json"))
+
+        let secondSummary = try await coordinator.runXcodebuild(
+            XcodeBuildRunRequest(
+                args: ["-project", "App.xcodeproj", "-scheme", "App", "-clonedSourcePackagesDirPath", customSP, "build"],
+                cwd: repoMain.path,
+                noYield: true,
+                rawEnv: rawEnv
+            ),
+            onStdout: { _ in },
+            onStderr: { _ in }
+        )
+        #expect(secondSummary.ok)
+        #expect(SlotState.loadMetadata(from: repo.slotPaths(1).state).packageResolvedHash == "v2:old-hash")
+        #expect((try? String(contentsOfFile: repo.sourcePackagesSnapshotMetaPath, encoding: .utf8)) == snapMeta)
+    }
 }
 
 private final class LockedStrings: @unchecked Sendable {

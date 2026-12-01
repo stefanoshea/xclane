@@ -53,6 +53,7 @@ public enum SharedCacheManager {
         "-skipPackageUpdates",
         "-onlyUsePackageVersionsFromResolvedFile",
         "-disableAutomaticPackageResolution",
+        "-clonedSourcePackagesDirPath",
     ]
 
     public static func slotPrefixMappingValue(slotDir: String) -> String {
@@ -195,13 +196,26 @@ public enum SharedCacheManager {
         return result
     }
 
+    public static func hasExplicitClonedSourcePackagesDirPath(in args: [String]) -> Bool {
+        args.contains("-clonedSourcePackagesDirPath")
+    }
+
+    public static let sharedSDKCacheSubdirNames: [String] = [
+        "ModuleCache.noindex",
+        "SDKStatCaches",
+        "SDKExplicitPrecompiledModules",
+    ]
+
     private static func sharedSDKCacheSpecs(root: String) -> [(key: String, path: String)] {
         let sharedRoot = URL(fileURLWithPath: XCLaneLayout.sharedSDKCachesDir(root: root))
-        return [
-            ("MODULE_CACHE_DIR", sharedRoot.appendingPathComponent("ModuleCache.noindex").path),
-            ("SDK_STAT_CACHE_DIR", sharedRoot.appendingPathComponent("SDKStatCaches").path),
-            ("SDK_EXPLICIT_MODULES_OUTPUT_PATH", sharedRoot.appendingPathComponent("SDKExplicitPrecompiledModules").path),
+        let keys = [
+            "MODULE_CACHE_DIR",
+            "SDK_STAT_CACHE_DIR",
+            "SDK_EXPLICIT_MODULES_OUTPUT_PATH",
         ]
+        return zip(keys, sharedSDKCacheSubdirNames).map { key, subdir in
+            (key, sharedRoot.appendingPathComponent(subdir).path)
+        }
     }
 
     public static func injectOptimizationArgs(

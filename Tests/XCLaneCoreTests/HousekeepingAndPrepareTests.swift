@@ -349,4 +349,109 @@ struct HousekeepingAndPrepareTests {
         #expect(!fm.fileExists(atPath: blob.path))
         #expect(!fm.fileExists(atPath: blob2.path))
     }
+
+    @Test("Housekeeping prunes orphan SourcePackages snapshot only when 0 lanes remain")
+    func housekeepingPrunesOrphanSourcePackagesSnapshot() throws {
+        let root = try makeTempDir("sp-snapshot-prune")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+
+        let mainDir = root.appendingPathComponent("repo-main")
+        try fm.createDirectory(at: mainDir, withIntermediateDirectories: true)
+        let repoDir = XCLaneLayout.repoDir(root: root.path, main: mainDir.path)
+        let repo = RepoIdentity(worktree: mainDir.path, main: mainDir.path, dir: repoDir)
+        Housekeeping.recordRepo(repo)
+
+        try fm.createDirectory(atPath: repo.sourcePackagesSnapshotDir, withIntermediateDirectories: true)
+        try Data("checkouts".utf8).write(
+            to: URL(fileURLWithPath: repo.sourcePackagesSnapshotDir).appendingPathComponent("workspace-state.json")
+        )
+        try Data("{}".utf8).write(to: URL(fileURLWithPath: repo.sourcePackagesSnapshotMetaPath))
+
+        // While a lane exists, the snapshot must be preserved
+        let slot1 = repo.slotPaths(1)
+        try fm.createDirectory(atPath: slot1.src, withIntermediateDirectories: true)
+        try SlotState(source: mainDir.path, usedAtEpochMs: Int64(Date().timeIntervalSince1970 * 1000)).saveMetadata(to: slot1.state)
+
+        let reportWithSlot = try #require(
+            Housekeeping.sweepIfDue(root: root.path, config: UserConfig(slots: 1, slotIdleDays: 30), force: true)
+        )
+        #expect(reportWithSlot.prunedCacheItems == 0)
+        #expect(Housekeeping.pruneOrphanSourcePackagesSnapshot(in: repo) == 0)
+        #expect(fm.fileExists(atPath: repo.sourcePackagesSnapshotDir))
+        #expect(fm.fileExists(atPath: repo.sourcePackagesSnapshotMetaPath))
+
+        // Once all lanes are gone, sweep removes the orphan snapshot and metadata
+        try fm.removeItem(atPath: slot1.dir)
+        let reportNoSlot = try #require(
+            Housekeeping.sweepIfDue(root: root.path, config: UserConfig(slots: 1, slotIdleDays: 30), force: true)
+        )
+        #expect(reportNoSlot.prunedCacheItems == 1)
+        #expect(!fm.fileExists(atPath: repo.sourcePackagesSnapshotDir))
+        #expect(!fm.fileExists(atPath: repo.sourcePackagesSnapshotMetaPath))
+    }
+
+    @Test("Housekeeping prunes stale shared-sdk entries while preserving fresh nested entries and active permits")
+    func housekeepingPrunesStaleSharedSDKCaches() async throws {
+        let root = try makeTempDir("shared-sdk-prune")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+        let now = Date()
+        let staleDate = now.addingTimeInterval(-35 * 86_400)
+        let freshDate = now.addingTimeInterval(-2 * 86_400)
+
+        let sharedRoot = URL(fileURLWithPath: XCLaneLayout.sharedSDKCachesDir(root: root.path))
+        let moduleCache = sharedRoot.appendingPathComponent("ModuleCache.noindex")
+        let statCaches = sharedRoot.appendingPathComponent("SDKStatCaches")
+        let explicitModules = sharedRoot.appendingPathComponent("SDKExplicitPrecompiledModules")
+
+        let staleBucket = moduleCache.appendingPathComponent("stale-bucket")
+        let activeBucket = moduleCache.appendingPathComponent("active-bucket")
+        let staleStat = statCaches.appendingPathComponent("old.sdkstatcache")
+        let staleExplicit = explicitModules.appendingPathComponent("old-explicit")
+        let symlinkStat = statCaches.appendingPathComponent("link.sdkstatcache")
+
+        try fm.createDirectory(at: staleBucket, withIntermediateDirectories: true)
+        try fm.createDirectory(at: activeBucket, withIntermediateDirectories: true)
+        try fm.createDirectory(at: statCaches, withIntermediateDirectories: true)
+        try fm.createDirectory(at: staleExplicit, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: symlinkStat.path, withDestinationPath: "/tmp/nonexistent-sdkstat")
+
+        let staleBucketFile = staleBucket.appendingPathComponent("Mod.pcm")
+        let activeBucketFile = activeBucket.appendingPathComponent("Fresh.pcm")
+        let staleExplicitFile = staleExplicit.appendingPathComponent("SDK.pcm")
+        try Data("old".utf8).write(to: staleBucketFile)
+        try Data("new".utf8).write(to: activeBucketFile)
+        try Data("stat".utf8).write(to: staleStat)
+        try Data("exp".utf8).write(to: staleExplicitFile)
+
+        // Make activeBucket directory mtime stale, but keep its nested file fresh -> must be kept
+        for path in [staleBucketFile.path, staleBucket.path, activeBucket.path, staleStat.path, staleExplicitFile.path, staleExplicit.path] {
+            try fm.setAttributes([.modificationDate: staleDate], ofItemAtPath: path)
+        }
+        try fm.setAttributes([.modificationDate: freshDate], ofItemAtPath: activeBucketFile.path)
+
+        // While a permit is held, shared-sdk pruning must be skipped
+        let permit = try await PermitPool.acquire(root: root.path, maxConcurrent: 2, waitSeconds: 0, label: "xcodebuild")
+        let reportBusy = try #require(
+            Housekeeping.sweepIfDue(root: root.path, config: UserConfig(slotIdleDays: 30), force: true, now: now)
+        )
+        #expect(reportBusy.prunedCacheItems == 0)
+        #expect(fm.fileExists(atPath: staleBucket.path))
+        #expect(fm.fileExists(atPath: staleStat.path))
+        #expect(fm.fileExists(atPath: staleExplicit.path))
+        permit.release()
+
+        // When idle, stale buckets/files are pruned and activeBucket is preserved
+        let reportIdle = try #require(
+            Housekeeping.sweepIfDue(root: root.path, config: UserConfig(slotIdleDays: 30), force: true, now: now)
+        )
+        #expect(reportIdle.prunedCacheItems == 3)
+        #expect(!fm.fileExists(atPath: staleBucket.path))
+        #expect(!fm.fileExists(atPath: staleStat.path))
+        #expect(!fm.fileExists(atPath: staleExplicit.path))
+        #expect(fm.fileExists(atPath: activeBucket.path))
+        #expect(fm.fileExists(atPath: activeBucketFile.path))
+        #expect((try? fm.destinationOfSymbolicLink(atPath: symlinkStat.path)) == "/tmp/nonexistent-sdkstat")
+    }
 }

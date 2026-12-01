@@ -282,10 +282,13 @@ public enum Housekeeping {
                 }
             }
 
-            // Prune stale cached dSYMs and oversized compilation cache when no slot in this repo is held
+            // Prune stale cached dSYMs, orphan SourcePackages snapshot, and oversized compilation cache when no slot in this repo is held
             if !hasAnyHeldSlot(in: repoDir) {
                 let maxDsymAgeDays = max(config.slotIdleDays, 14)
                 prunedCacheItems += pruneStaleDSYMs(in: repoIdentity.dsymCacheDir, maxAgeDays: maxDsymAgeDays, now: now)
+                if existingSlotNumbers(in: repoIdentity).isEmpty {
+                    prunedCacheItems += pruneOrphanSourcePackagesSnapshot(in: repoIdentity)
+                }
                 let casMetrics = pruneCompilationCacheWithMetrics(
                     in: repoIdentity.compilationCacheDir,
                     limitMB: config.compilationCacheLimitMB
@@ -329,6 +332,15 @@ public enum Housekeeping {
             // Rotate logs (keep newest 20)
             rotatedLogs += rotateLogs(in: repoIdentity.logsDir, keep: maxLogsPerRepo)
         }
+
+        // Prune stale shared Apple SDK cache entries when no build permit is held
+        let maxSharedSDKAgeDays = max(config.slotIdleDays, 14)
+        prunedCacheItems += pruneStaleSharedSDKCaches(
+            root: root,
+            maxAgeDays: maxSharedSDKAgeDays,
+            maxConcurrent: config.maxConcurrent,
+            now: now
+        )
 
         // Prune idle simulator clones when simctl is available
         var prunedSims: [String] = []
@@ -534,6 +546,118 @@ public enum Housekeeping {
             }
         }
         return removed
+    }
+
+    @discardableResult
+    public static func pruneOrphanSourcePackagesSnapshot(in repo: RepoIdentity) -> Int {
+        let fm = FileManager.default
+        let hasSnapshot = fm.fileExists(atPath: repo.sourcePackagesSnapshotDir)
+        let hasMeta = fm.fileExists(atPath: repo.sourcePackagesSnapshotMetaPath)
+        guard hasSnapshot || hasMeta else { return 0 }
+
+        guard let held = KernelLock.tryAcquire(
+            lockPath: repo.sourcePackagesSnapshotLockPath,
+            ownerPath: repo.sourcePackagesSnapshotOwnerPath,
+            label: "xclane-hk-sp-snapshot"
+        ) else {
+            return 0
+        }
+        defer { held.release() }
+
+        // Re-validate under lock so concurrent lane creation or direct callers cannot delete an active snapshot.
+        guard !hasAnyHeldSlot(in: repo.dir), existingSlotNumbers(in: repo).isEmpty else {
+            return 0
+        }
+
+        var removedAny = false
+        for path in [repo.sourcePackagesSnapshotDir, repo.sourcePackagesSnapshotMetaPath] {
+            if fm.fileExists(atPath: path), (try? fm.removeItem(atPath: path)) != nil {
+                removedAny = true
+            }
+        }
+        return removedAny ? 1 : 0
+    }
+
+    @discardableResult
+    public static func pruneStaleSharedSDKCaches(
+        root: String,
+        maxAgeDays: Int,
+        maxConcurrent: Int,
+        now: Date = Date()
+    ) -> Int {
+        guard maxAgeDays > 0,
+              PermitPool.activeHolders(root: root, maxConcurrent: maxConcurrent).isEmpty
+        else {
+            return 0
+        }
+
+        let fm = FileManager.default
+        let sharedRoot = URL(fileURLWithPath: XCLaneLayout.sharedSDKCachesDir(root: root))
+        guard fm.fileExists(atPath: sharedRoot.path),
+              (try? sharedRoot.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true
+        else {
+            return 0
+        }
+
+        let maxAgeSeconds = TimeInterval(maxAgeDays) * 86_400
+        var removed = 0
+
+        for subdir in SharedCacheManager.sharedSDKCacheSubdirNames {
+            let dirURL = sharedRoot.appendingPathComponent(subdir)
+            guard (try? dirURL.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true,
+                  let children = try? fm.contentsOfDirectory(
+                      at: dirURL,
+                      includingPropertiesForKeys: [.contentModificationDateKey, .isDirectoryKey, .isSymbolicLinkKey],
+                      options: []
+                  )
+            else {
+                continue
+            }
+
+            for childURL in children {
+                guard let newest = newestModificationDate(at: childURL, fileManager: fm),
+                      now.timeIntervalSince(newest) > maxAgeSeconds
+                else {
+                    continue
+                }
+                guard PermitPool.activeHolders(root: root, maxConcurrent: maxConcurrent).isEmpty else {
+                    return removed
+                }
+                if (try? fm.removeItem(at: childURL)) != nil {
+                    removed += 1
+                }
+            }
+        }
+        return removed
+    }
+
+    private static func newestModificationDate(at url: URL, fileManager fm: FileManager) -> Date? {
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .isDirectoryKey, .isSymbolicLinkKey]
+        guard let rootVals = try? url.resourceValues(forKeys: keys),
+              rootVals.isSymbolicLink != true
+        else {
+            return nil
+        }
+
+        var newest: Date? = rootVals.contentModificationDate
+        if rootVals.isDirectory == true,
+           let enumerator = fm.enumerator(
+               at: url,
+               includingPropertiesForKeys: [.contentModificationDateKey, .isSymbolicLinkKey],
+               options: []
+           )
+        {
+            for case let itemURL as URL in enumerator {
+                guard let vals = try? itemURL.resourceValues(forKeys: [.contentModificationDateKey, .isSymbolicLinkKey]),
+                      vals.isSymbolicLink != true,
+                      let mtime = vals.contentModificationDate
+                else {
+                    continue
+                }
+                newest = newest.map { max($0, mtime) } ?? mtime
+            }
+        }
+        return newest
     }
 
     public static func formatByteSize(_ bytes: Int64) -> String {

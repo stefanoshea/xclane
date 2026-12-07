@@ -284,6 +284,18 @@ def eval_mcp_concurrency_cancel_and_jobs(xclane_bin: str, sandbox: Path) -> tupl
         if tool_names != expected_tools:
             return False, f"Tool mismatch: got {sorted(tool_names)}"
 
+        send({"jsonrpc": "2.0", "id": 3, "method": "resources/list"})
+        res_list_resp = read_for_id(3)
+        resources = res_list_resp.get("result", {}).get("resources", [])
+        if not any(r.get("uri") == "ui://xclane/app.html" for r in resources):
+            return False, f"Missing ui://xclane/app.html in resources/list: {res_list_resp}"
+
+        send({"jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": {"uri": "ui://xclane/app.html"}})
+        res_read_resp = read_for_id(4)
+        contents = res_read_resp.get("result", {}).get("contents", [])
+        if not contents or "<!doctype html>" not in contents[0].get("text", ""):
+            return False, f"Invalid resources/read response: {res_read_resp}"
+
         # Launch long-running xclane_run (30s) and verify xclane_status does NOT block
         send({
             "jsonrpc": "2.0", "id": 10, "method": "tools/call",
@@ -300,7 +312,9 @@ def eval_mcp_concurrency_cancel_and_jobs(xclane_bin: str, sandbox: Path) -> tupl
             })
             status_resp = read_for_id(poll_id, timeout=5.0)
             status_ms = (time.monotonic() - t0) * 1000.0
-            status_data = json.loads(status_resp["result"]["content"][0]["text"])["data"]
+            if "### XCLane Status" not in status_resp["result"]["content"][0]["text"]:
+                return False, f"Expected Markdown status text, got: {status_resp['result']['content']}"
+            status_data = status_resp["result"]["structuredContent"]["data"]
             if len(status_data["activePermits"]) == 1:
                 break
         if len(status_data["activePermits"]) != 1:
@@ -315,7 +329,7 @@ def eval_mcp_concurrency_cancel_and_jobs(xclane_bin: str, sandbox: Path) -> tupl
                 "jsonrpc": "2.0", "id": poll_id, "method": "tools/call",
                 "params": {"name": "xclane_status", "arguments": {"cwd": str(wt1)}},
             })
-            st = json.loads(read_for_id(poll_id, timeout=5.0)["result"]["content"][0]["text"])["data"]
+            st = read_for_id(poll_id, timeout=5.0)["result"]["structuredContent"]["data"]
             if len(st["activePermits"]) == 0:
                 released = True
                 break
@@ -331,14 +345,14 @@ def eval_mcp_concurrency_cancel_and_jobs(xclane_bin: str, sandbox: Path) -> tupl
             },
         })
         bg_resp = read_for_id(30, timeout=10.0)
-        job_id = json.loads(bg_resp["result"]["content"][0]["text"])["data"]["jobId"]
+        job_id = bg_resp["result"]["structuredContent"]["data"]["jobId"]
 
         send({
             "jsonrpc": "2.0", "id": 31, "method": "tools/call",
             "params": {"name": "xclane_job", "arguments": {"action": "wait", "jobId": job_id, "timeoutSeconds": 30}},
         })
         wait_resp = read_for_id(31, timeout=35.0)
-        job_state = json.loads(wait_resp["result"]["content"][0]["text"])["data"]["state"]
+        job_state = wait_resp["result"]["structuredContent"]["data"]["state"]
         if job_state != "completed":
             return False, f"Background job did not complete: state={job_state}"
     finally:

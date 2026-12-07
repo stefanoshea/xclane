@@ -215,6 +215,30 @@ public struct JSONRPCNotification: Encodable, Sendable {
     }
 }
 
+public enum MCPLogLevel: String, CaseIterable, Sendable, Equatable {
+    case debug
+    case info
+    case notice
+    case warning
+    case error
+    case critical
+    case alert
+    case emergency
+
+    public var rank: Int {
+        switch self {
+        case .debug: 0
+        case .info: 1
+        case .notice: 2
+        case .warning: 3
+        case .error: 4
+        case .critical: 5
+        case .alert: 6
+        case .emergency: 7
+        }
+    }
+}
+
 public enum MCPProtocol {
     public static let supportedProtocolVersions = ["2025-06-18", "2025-03-26", "2024-11-05"]
     public static let defaultProtocolVersion = "2024-11-05"
@@ -231,7 +255,7 @@ public enum MCPProtocol {
 
     public static func encodeResponse(_ response: JSONRPCResponse) -> String {
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         if let data = try? encoder.encode(response), let text = String(data: data, encoding: .utf8) {
             return text
         }
@@ -240,15 +264,20 @@ public enum MCPProtocol {
 
     public static func encodeNotification(_ notification: JSONRPCNotification) -> String {
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         if let data = try? encoder.encode(notification), let text = String(data: data, encoding: .utf8) {
             return text
         }
         return #"{"jsonrpc":"2.0","method":"notifications/progress"}"#
     }
 
-    public static func toolResult(text: String, isError: Bool = false) -> JSONValue {
-        .object([
+    public static func toolResult(
+        text: String,
+        structuredContent: JSONValue? = nil,
+        meta: [String: JSONValue]? = nil,
+        isError: Bool = false
+    ) -> JSONValue {
+        var payload: [String: JSONValue] = [
             "content": .array([
                 .object([
                     "type": .string("text"),
@@ -256,7 +285,14 @@ public enum MCPProtocol {
                 ])
             ]),
             "isError": .bool(isError),
-        ])
+        ]
+        if let structuredContent {
+            payload["structuredContent"] = structuredContent
+        }
+        if let meta, !meta.isEmpty {
+            payload["_meta"] = .object(meta)
+        }
+        return .object(payload)
     }
 
     public static func toJSONValue<T: Encodable>(_ value: T) -> JSONValue? {

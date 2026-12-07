@@ -32,12 +32,8 @@ struct V051DogfoodFixesTests {
         return try #require(val.objectValue)
     }
 
-    private func extractContentText(_ response: [String: JSONValue]) throws -> String {
-        let contentVal = try #require(response["result"]?.objectValue?["content"])
-        guard case .array(let items) = contentVal else {
-            throw NSError(domain: "V051Tests", code: 1)
-        }
-        return try #require(items.first?.objectValue?["text"]?.stringValue)
+    private func extractStructuredContent(_ response: [String: JSONValue]) throws -> [String: JSONValue] {
+        try #require(response["result"]?.objectValue?["structuredContent"]?.objectValue)
     }
 
     // MARK: - 1. Diagnostics: Project/Signing Errors & Failure Tail
@@ -393,7 +389,7 @@ struct V051DogfoodFixesTests {
         // 1. Outside repo status message explains missing cwd & shows known repos
         let statusReq = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"xclane_status","arguments":{"cwd":"\#(tempDir.path)"}}}"#
         let statusResp = try decodeJSON(try #require(await server.handleLine(statusReq)))
-        let statusEnv = try decodeJSON(try extractContentText(statusResp))
+        let statusEnv = try extractStructuredContent(statusResp)
         let summaryStr = try #require(statusEnv["summary"]?.stringValue)
         #expect(summaryStr.contains("Lanes: N/A"))
         #expect(summaryStr.contains("known repos:"))
@@ -401,8 +397,7 @@ struct V051DogfoodFixesTests {
         // 2. Fast call returns synchronously (does not auto-background)
         let fastReq = #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"xclane_run","arguments":{"cwd":"\#(repoDir.path)","command":["/bin/sh","-c","echo sync-ok-marker; echo second-line"],"noYield":true,"syncTimeoutSeconds":10}}}"#
         let fastResp = try decodeJSON(try #require(await server.handleLine(fastReq)))
-        let fastText = try extractContentText(fastResp)
-        let fastEnv = try decodeJSON(fastText)
+        let fastEnv = try extractStructuredContent(fastResp)
         #expect(fastEnv["data"]?.objectValue?["exitCode"] == .int(0))
         #expect(fastEnv["data"]?.objectValue?["jobId"] == nil)
 
@@ -410,21 +405,21 @@ struct V051DogfoodFixesTests {
         let slowReq = #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"xclane_run","arguments":{"cwd":"\#(repoDir.path)","command":["/bin/sh","-c","echo slow-start; /bin/sleep 2; echo slow-finish"],"noYield":true,"syncTimeoutSeconds":1}}}"#
         let slowResp = try decodeJSON(try #require(await server.handleLine(slowReq)))
         #expect(slowResp["result"]?.objectValue?["isError"] == .bool(false))
-        let slowEnv = try decodeJSON(try extractContentText(slowResp))
+        let slowEnv = try extractStructuredContent(slowResp)
         #expect(slowEnv["summary"]?.stringValue?.contains("Still running after 1s") == true)
         let jobId = try #require(slowEnv["data"]?.objectValue?["jobId"]?.stringValue)
 
         // Wait for auto-backgrounded job to complete
         let waitReq = #"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"xclane_job","arguments":{"action":"wait","jobId":"\#(jobId)","timeoutSeconds":30}}}"#
         let waitResp = try decodeJSON(try #require(await server.handleLine(waitReq)))
-        let waitEnv = try decodeJSON(try extractContentText(waitResp))
+        let waitEnv = try extractStructuredContent(waitResp)
         #expect(waitEnv["data"]?.objectValue?["state"] == .string("completed"))
 
         // 4. xclane_job action=log reads log with grep and tailLines
         let logReq = #"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"xclane_job","arguments":{"action":"log","jobId":"\#(jobId)","grep":"SLOW-FINISH","tailLines":5}}}"#
         let logResp = try decodeJSON(try #require(await server.handleLine(logReq)))
         #expect(logResp["result"]?.objectValue?["isError"] == .bool(false))
-        let logEnv = try decodeJSON(try extractContentText(logResp))
+        let logEnv = try extractStructuredContent(logResp)
         let lines = logEnv["data"]?.objectValue?["lines"]?.stringArrayValue ?? []
         #expect(lines.count == 1)
         #expect(lines[0].contains("slow-finish"))
@@ -436,7 +431,7 @@ struct V051DogfoodFixesTests {
         }
         let listReq = #"{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"xclane_job","arguments":{"action":"list","limit":50}}}"#
         let listResp = try decodeJSON(try #require(await server.handleLine(listReq)))
-        let listEnv = try decodeJSON(try extractContentText(listResp))
+        let listEnv = try extractStructuredContent(listResp)
         guard case .array(let items) = listEnv["data"] else {
             Issue.record("Expected array data from xclane_job list")
             return
@@ -449,13 +444,13 @@ struct V051DogfoodFixesTests {
         // 6. syncTimeoutSeconds: 0 and background: false stay synchronous even when > defaultSyncTimeoutSeconds (1s)
         let syncZeroReq = #"{"jsonrpc":"2.0","id":100,"method":"tools/call","params":{"name":"xclane_run","arguments":{"cwd":"\#(repoDir.path)","command":["/bin/sh","-c","/bin/sleep 1; echo zero-timeout-sync"],"noYield":true,"syncTimeoutSeconds":0}}}"#
         let syncZeroResp = try decodeJSON(try #require(await server.handleLine(syncZeroReq)))
-        let syncZeroEnv = try decodeJSON(try extractContentText(syncZeroResp))
+        let syncZeroEnv = try extractStructuredContent(syncZeroResp)
         #expect(syncZeroEnv["data"]?.objectValue?["exitCode"] == .int(0))
         #expect(syncZeroEnv["data"]?.objectValue?["jobId"] == nil)
 
         let bgFalseReq = #"{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"xclane_run","arguments":{"cwd":"\#(repoDir.path)","command":["/bin/sh","-c","/bin/sleep 1; echo bg-false-sync"],"noYield":true,"background":false}}}"#
         let bgFalseResp = try decodeJSON(try #require(await server.handleLine(bgFalseReq)))
-        let bgFalseEnv = try decodeJSON(try extractContentText(bgFalseResp))
+        let bgFalseEnv = try extractStructuredContent(bgFalseResp)
         #expect(bgFalseEnv["data"]?.objectValue?["exitCode"] == .int(0))
         #expect(bgFalseEnv["data"]?.objectValue?["jobId"] == nil)
     }
@@ -490,8 +485,7 @@ struct V051DogfoodFixesTests {
             let listReq = #"{"jsonrpc":"2.0","id":201,"method":"tools/call","params":{"name":"xclane_job","arguments":{"action":"list"}}}"#
             if let listLine = await server.handleLine(listReq),
                let listObj = try? decodeJSON(listLine),
-               let listText = try? extractContentText(listObj),
-               let listEnv = try? decodeJSON(listText),
+               let listEnv = try? extractStructuredContent(listObj),
                case .array(let arr) = listEnv["data"],
                let jid = arr.first?.objectValue?["jobId"]?.stringValue
             {
@@ -530,7 +524,7 @@ struct V051DogfoodFixesTests {
 
         let runReq = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"xclane_run","arguments":{"cwd":"\#(repoDir.path)","command":["/bin/echo","ok"],"noYield":true}}}"#
         let runResp = try decodeJSON(try #require(await server.handleLine(runReq)))
-        let runEnv = try decodeJSON(try extractContentText(runResp))
+        let runEnv = try extractStructuredContent(runResp)
         let realLogPath = try #require(runEnv["data"]?.objectValue?["logPath"]?.stringValue)
 
         // Replace log file with a symlink outside root
@@ -539,7 +533,7 @@ struct V051DogfoodFixesTests {
 
         let listReq = #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"xclane_job","arguments":{"action":"list"}}}"#
         let listResp = try decodeJSON(try #require(await server.handleLine(listReq)))
-        let listEnv = try decodeJSON(try extractContentText(listResp))
+        let listEnv = try extractStructuredContent(listResp)
         guard case .array(let items) = listEnv["data"],
               let jobId = items.first?.objectValue?["jobId"]?.stringValue
         else {

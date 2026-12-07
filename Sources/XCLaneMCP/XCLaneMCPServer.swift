@@ -39,7 +39,7 @@ private final class ForegroundAttachState: @unchecked Sendable {
     }
 }
 
-private struct BackgroundJobRecord: Sendable {
+struct BackgroundJobRecord: Sendable {
     let id: String
     let tool: String
     let cwd: String
@@ -54,7 +54,7 @@ private struct BackgroundJobRecord: Sendable {
     var task: Task<Void, Never>?
 }
 
-private struct BackgroundJobSnapshot: Codable, Sendable {
+struct BackgroundJobSnapshot: Codable, Sendable {
     let jobId: String
     let tool: String
     let cwd: String
@@ -66,9 +66,10 @@ private struct BackgroundJobSnapshot: Codable, Sendable {
     let logPath: String?
     let isError: Bool
     let resultText: String?
+    let structuredResult: JSONValue?
 }
 
-private struct BackgroundJobListEntry: Codable, Sendable {
+struct BackgroundJobListEntry: Codable, Sendable {
     let jobId: String
     let tool: String
     let cwd: String
@@ -81,7 +82,7 @@ private struct BackgroundJobListEntry: Codable, Sendable {
     let lastStatus: String?
 }
 
-private struct JobLogResult: Codable, Sendable {
+struct JobLogResult: Codable, Sendable {
     let jobId: String
     let logPath: String
     let totalLines: Int
@@ -90,7 +91,22 @@ private struct JobLogResult: Codable, Sendable {
 }
 
 public final class XCLaneMCPServer: @unchecked Sendable {
+    public static let uiResourceURI = "ui://xclane/app.html"
+    public static let uiResourceMimeType = "text/html;profile=mcp-app"
+    public static let statusResourceURI = "xclane://status"
+    public static let jobsResourceURI = "xclane://jobs"
+    public static let doctorResourceURI = "xclane://doctor"
+    public static let jobLogTemplateURI = "xclane://jobs/{jobId}/log"
+    private static let largeResultSizeChars = 200_000
     private static let maxRetainedFinishedJobs = 20
+    public static let serverInstructions = """
+    XCLane coordinates Xcode builds, tests, and iOS simulators across git worktrees using warm fixed-path build lanes and Xcode GUI yielding.
+    - Prefer `xclane_build`, `xclane_test`, and `xclane_run` over raw `xcodebuild` commands so builds share caches, avoid DerivedData lock contention, and lease isolated simulator clones.
+    - Always pass `cwd` pointing inside the target git worktree when calling build, test, lane, status, or doctor tools.
+    - For fast agent iteration loops without dSYMs/debug dylibs, pass `fastAgent: true`. For multi-suite tests, pass `shards: N`; for focused edits, pass `affected: true`.
+    - Long `xclane_build`, `xclane_test`, `xclane_run`, and `xclane_lanes(action: "warm")` calls auto-background after 90s; monitor them with `xclane_job` (`status`, `wait`, `list`, `log`, `cancel`).
+    - Do not pass `noYield: true` unless explicitly overriding active Xcode GUI builds.
+    """
 
     public let serverName: String
     public let serverVersion: String
@@ -106,6 +122,8 @@ public final class XCLaneMCPServer: @unchecked Sendable {
     private var activeTasks: [JSONRPCID: (token: UUID, isReadOnly: Bool, task: Task<Void, Never>)] = [:]
     private let jobsLock = NSLock()
     private var jobs: [String: BackgroundJobRecord] = [:]
+    private let logLevelLock = NSLock()
+    private var minLogLevel: MCPLogLevel? = nil
 
     public init(
         serverName: String = "xclane",
@@ -345,12 +363,16 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             let result: JSONValue = .object([
                 "protocolVersion": .string(negotiated),
                 "capabilities": .object([
-                    "tools": .object(["listChanged": .bool(false)])
+                    "tools": .object(["listChanged": .bool(false)]),
+                    "resources": .object(["listChanged": .bool(false)]),
+                    "prompts": .object(["listChanged": .bool(false)]),
+                    "logging": .object([:]),
                 ]),
                 "serverInfo": .object([
                     "name": .string(serverName),
                     "version": .string(serverVersion),
                 ]),
+                "instructions": .string(Self.serverInstructions),
             ])
             return MCPProtocol.encodeResponse(JSONRPCResponse(id: id, result: result))
 
@@ -362,6 +384,149 @@ public final class XCLaneMCPServer: @unchecked Sendable {
                 "tools": .array(Self.toolDefinitions())
             ])
             return MCPProtocol.encodeResponse(JSONRPCResponse(id: id, result: result))
+
+        case "prompts/list":
+            let result: JSONValue = .object([
+                "prompts": .array(MCPPrompts.list())
+            ])
+            return MCPProtocol.encodeResponse(JSONRPCResponse(id: id, result: result))
+
+        case "prompts/get":
+            guard let promptName = request.params?["name"]?.stringValue, !promptName.isEmpty else {
+                return MCPProtocol.encodeResponse(
+                    JSONRPCResponse(
+                        id: id,
+                        error: JSONRPCError(
+                            code: JSONRPCError.invalidParamsCode,
+                            message: "Missing required parameter 'name'"
+                        )
+                    )
+                )
+            }
+            var stringArgs: [String: String] = [:]
+            if let rawArgs = request.params?["arguments"]?.objectValue {
+                for (k, v) in rawArgs {
+                    if let s = v.stringValue {
+                        stringArgs[k] = s
+                    } else if let b = v.boolValue {
+                        stringArgs[k] = b ? "true" : "false"
+                    } else if let i = v.intValue {
+                        stringArgs[k] = String(i)
+                    }
+                }
+            }
+            guard let resolved = MCPPrompts.get(name: promptName, arguments: stringArgs) else {
+                return MCPProtocol.encodeResponse(
+                    JSONRPCResponse(
+                        id: id,
+                        error: JSONRPCError(
+                            code: JSONRPCError.invalidParamsCode,
+                            message: "Unknown prompt: \(promptName)"
+                        )
+                    )
+                )
+            }
+            let result: JSONValue = .object([
+                "description": .string(resolved.description),
+                "messages": .array([
+                    .object([
+                        "role": .string("user"),
+                        "content": .object([
+                            "type": .string("text"),
+                            "text": .string(resolved.text),
+                        ]),
+                    ])
+                ]),
+            ])
+            return MCPProtocol.encodeResponse(JSONRPCResponse(id: id, result: result))
+
+        case "resources/list":
+            let resources: [JSONValue] = [
+                .object([
+                    "uri": .string(Self.uiResourceURI),
+                    "name": .string("XCLane UI"),
+                    "description": .string("Interactive XCLane build, test, lane, and simulator dashboard"),
+                    "mimeType": .string(Self.uiResourceMimeType),
+                    "_meta": .object([
+                        "ui": .object(["prefersBorder": .bool(false)])
+                    ]),
+                ]),
+                .object([
+                    "uri": .string(Self.statusResourceURI),
+                    "name": .string("XCLane Status"),
+                    "description": .string("Live machine permits, Xcode GUI status, build lanes, and managed simulators"),
+                    "mimeType": .string("text/markdown"),
+                ]),
+                .object([
+                    "uri": .string(Self.jobsResourceURI),
+                    "name": .string("XCLane Background Jobs"),
+                    "description": .string("Active and recent background xclane jobs"),
+                    "mimeType": .string("text/markdown"),
+                ]),
+                .object([
+                    "uri": .string(Self.doctorResourceURI),
+                    "name": .string("XCLane Doctor"),
+                    "description": .string("Toolchain, config, and environment stability diagnostics"),
+                    "mimeType": .string("text/markdown"),
+                ]),
+            ]
+            return MCPProtocol.encodeResponse(
+                JSONRPCResponse(id: id, result: .object(["resources": .array(resources)]))
+            )
+
+        case "resources/templates/list":
+            let templates: [JSONValue] = [
+                .object([
+                    "uriTemplate": .string(Self.jobLogTemplateURI),
+                    "name": .string("XCLane Job Log"),
+                    "description": .string("Trailing log lines for an active or recent xclane background job"),
+                    "mimeType": .string("text/plain"),
+                ])
+            ]
+            return MCPProtocol.encodeResponse(
+                JSONRPCResponse(id: id, result: .object(["resourceTemplates": .array(templates)]))
+            )
+
+        case "resources/read":
+            guard let uri = request.params?["uri"]?.stringValue, !uri.isEmpty else {
+                return MCPProtocol.encodeResponse(
+                    JSONRPCResponse(
+                        id: id,
+                        error: JSONRPCError(
+                            code: JSONRPCError.invalidParamsCode,
+                            message: "Missing required parameter 'uri'"
+                        )
+                    )
+                )
+            }
+            if uri == Self.uiResourceURI {
+                let html = EmbeddedMCPAppHTML.loadHTML(env: env)
+                return resourceReadResponse(
+                    id: id,
+                    uri: Self.uiResourceURI,
+                    mimeType: Self.uiResourceMimeType,
+                    text: html,
+                    meta: .object(["ui": .object(["prefersBorder": .bool(false)])])
+                )
+            }
+            return await handleDataResourceRead(id: id, uri: uri)
+
+        case "logging/setLevel":
+            guard let levelRaw = request.params?["level"]?.stringValue,
+                  let level = MCPLogLevel(rawValue: levelRaw.lowercased())
+            else {
+                return MCPProtocol.encodeResponse(
+                    JSONRPCResponse(
+                        id: id,
+                        error: JSONRPCError(
+                            code: JSONRPCError.invalidParamsCode,
+                            message: "Invalid or missing 'level' parameter"
+                        )
+                    )
+                )
+            }
+            setMinLogLevel(level)
+            return MCPProtocol.encodeResponse(JSONRPCResponse(id: id, result: .object([:])))
 
         case "tools/call":
             return await processToolsCall(id: id, params: request.params)
@@ -419,11 +584,14 @@ public final class XCLaneMCPServer: @unchecked Sendable {
                 let explicitBackground = arguments["background"]?.boolValue
                 if explicitBackground == true {
                     let snapshot = startBackgroundJob(name: name, cwd: cwd, arguments: arguments)
-                    let envelope = SuccessEnvelope(
+                    let summary = "Started background \(name) job \(snapshot.jobId)"
+                    return makeStructuredToolResult(
+                        tool: name,
                         data: snapshot,
-                        summary: "Started background \(name) job \(snapshot.jobId)"
+                        summary: summary,
+                        markdown: MCPMarkdownFormatter.formatJobSnapshot(snapshot, summary: summary),
+                        isError: false
                     )
-                    return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
                 }
 
                 let syncTimeout = min(
@@ -446,6 +614,7 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             let statusEmitter: @Sendable (String) -> Void = { [weak self] msg in
                 self?.writeStderrLine("[xclane] \(msg)")
                 statusObserver?(msg)
+                self?.emitLogNotification(level: .info, logger: name, message: msg)
                 if let progressToken {
                     self?.emitProgressNotification(progressToken: progressToken, tracker: tracker, message: msg)
                 }
@@ -461,6 +630,7 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             switch name {
             case "xclane_build":
                 return try await handleXcodebuildTool(
+                    toolName: name,
                     coordinator: coordinator,
                     cwd: cwd,
                     arguments: arguments,
@@ -469,6 +639,7 @@ public final class XCLaneMCPServer: @unchecked Sendable {
                 )
             case "xclane_test":
                 return try await handleXcodebuildTool(
+                    toolName: name,
                     coordinator: coordinator,
                     cwd: cwd,
                     arguments: arguments,
@@ -494,37 +665,44 @@ public final class XCLaneMCPServer: @unchecked Sendable {
                 } else {
                     summary = "Permits: \(report.activePermits.count)/\(report.maxConcurrent), GUI: \(report.gui.busy ? "busy" : "idle"), Lanes: \(report.slots.count)\(storageSuffix)"
                 }
-                let envelope = SuccessEnvelope(
+                return makeStructuredToolResult(
+                    tool: name,
                     data: report,
-                    summary: summary
+                    summary: summary,
+                    markdown: MCPMarkdownFormatter.formatStatus(report, summary: summary),
+                    isError: false
                 )
-                return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
             case "xclane_lanes", "xclane_slots":
-                return try await handleSlotsTool(coordinator: coordinator, cwd: cwd, arguments: arguments, onStatus: statusEmitter)
+                return try await handleSlotsTool(toolName: name, coordinator: coordinator, cwd: cwd, arguments: arguments, onStatus: statusEmitter)
             case "xclane_sim":
                 return try await handleSimTool(coordinator: coordinator, arguments: arguments)
             case "xclane_doctor":
                 let checkEnv = arguments["checkEnv"]?.boolValue ?? false
                 let profile = arguments["profile"]?.boolValue ?? false
                 let report = await coordinator.doctor(from: cwd, checkEnv: checkEnv, profile: profile, rawEnv: env)
-                let envelope = SuccessEnvelope(
+                let summary = report.ok ? "All doctor checks passed" : "Some doctor checks reported issues"
+                return makeStructuredToolResult(
+                    tool: name,
+                    ok: report.ok,
                     data: report,
-                    summary: report.ok ? "All doctor checks passed" : "Some doctor checks reported issues"
+                    summary: summary,
+                    markdown: MCPMarkdownFormatter.formatDoctor(report),
+                    isError: !report.ok
                 )
-                return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: !report.ok)
             default:
                 let err = XCLaneError(.usageError, "Unknown tool: \(name)")
-                return MCPProtocol.toolResult(text: err.jsonEnvelope(), isError: true)
+                return makeErrorToolResult(tool: name, error: err)
             }
         } catch let error as XCLaneError {
-            return MCPProtocol.toolResult(text: error.jsonEnvelope(), isError: true)
+            return makeErrorToolResult(tool: name, error: error)
         } catch {
             let err = XCLaneError(.internalError, error.localizedDescription)
-            return MCPProtocol.toolResult(text: err.jsonEnvelope(), isError: true)
+            return makeErrorToolResult(tool: name, error: err)
         }
     }
 
     private func handleXcodebuildTool(
+        toolName: String,
         coordinator: SlotCoordinator,
         cwd: String,
         arguments: [String: JSONValue],
@@ -599,21 +777,27 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             rawEnv: env
         )
 
+        let progressParser = XcodeBuildProgressParser(onUpdate: onStatus)
         let summary = try await coordinator.runXcodebuild(
             request,
-            onStdout: { _ in },
-            onStderr: { _ in },
+            onStdout: { data in progressParser.feed(data, stream: .stdout) },
+            onStderr: { data in progressParser.feed(data, stream: .stderr) },
             onStatus: onStatus
         )
+        progressParser.finish()
 
-        let envelope = SuccessEnvelope(
+        let summaryText = summary.ok
+            ? "xcodebuild \(defaultAction) succeeded on lane \(summary.slot) in \(String(format: "%.1fs", summary.durationSeconds))"
+            : "xcodebuild \(defaultAction) failed (exit \(summary.exitCode)) with \(summary.errors.count) error(s)"
+        return makeStructuredToolResult(
+            tool: toolName,
             ok: summary.ok,
             data: summary,
-            summary: summary.ok
-                ? "xcodebuild \(defaultAction) succeeded on lane \(summary.slot) in \(String(format: "%.1fs", summary.durationSeconds))"
-                : "xcodebuild \(defaultAction) failed (exit \(summary.exitCode)) with \(summary.errors.count) error(s)"
+            summary: summaryText,
+            markdown: MCPMarkdownFormatter.formatBuildSummary(summary, summary: summaryText),
+            maxResultSizeChars: Self.largeResultSizeChars,
+            isError: !summary.ok
         )
-        return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: !summary.ok)
     }
 
     private func handleRunTool(
@@ -637,23 +821,31 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             rawEnv: env
         )
 
+        let progressParser = XcodeBuildProgressParser(onUpdate: onStatus)
         let summary = try await coordinator.runCommand(
             request,
-            onStdout: { _ in },
-            onStderr: { _ in },
+            onStdout: { data in progressParser.feed(data, stream: .stdout) },
+            onStderr: { data in progressParser.feed(data, stream: .stderr) },
             onStatus: onStatus
         )
-        let envelope = SuccessEnvelope(
+        progressParser.finish()
+
+        let summaryText = summary.ok
+            ? "Command succeeded on lane \(summary.slot)"
+            : "Command failed (exit \(summary.exitCode))"
+        return makeStructuredToolResult(
+            tool: "xclane_run",
             ok: summary.ok,
             data: summary,
-            summary: summary.ok
-                ? "Command succeeded on lane \(summary.slot)"
-                : "Command failed (exit \(summary.exitCode))"
+            summary: summaryText,
+            markdown: MCPMarkdownFormatter.formatBuildSummary(summary, summary: summaryText),
+            maxResultSizeChars: Self.largeResultSizeChars,
+            isError: !summary.ok
         )
-        return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: !summary.ok)
     }
 
     private func handleSlotsTool(
+        toolName: String,
         coordinator: SlotCoordinator,
         cwd: String,
         arguments: [String: JSONValue],
@@ -664,8 +856,13 @@ public final class XCLaneMCPServer: @unchecked Sendable {
         case "list":
             let sizes = arguments["sizes"]?.boolValue ?? false
             let slots = try coordinator.listSlots(from: cwd, sizes: sizes)
-            let envelope = SuccessEnvelope(data: slots, summary: "\(slots.count) lane(s)")
-            return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
+            return makeStructuredToolResult(
+                tool: toolName,
+                data: slots,
+                summary: "\(slots.count) lane(s)",
+                markdown: MCPMarkdownFormatter.formatLanesList(slots),
+                isError: false
+            )
         case "remove":
             let removed = try coordinator.removeSlots(
                 from: cwd,
@@ -673,18 +870,26 @@ public final class XCLaneMCPServer: @unchecked Sendable {
                 all: arguments["all"]?.boolValue ?? false,
                 confirmed: arguments["confirm"]?.boolValue ?? false
             )
-            let envelope = SuccessEnvelope(data: removed, summary: "Removed lane(s): \(removed)")
-            return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
+            return makeStructuredToolResult(
+                tool: toolName,
+                data: removed,
+                summary: "Removed lane(s): \(removed)",
+                markdown: MCPMarkdownFormatter.formatLanesRemoved(removed),
+                isError: false
+            )
         case "prune":
             let report = Housekeeping.sweepIfDue(root: coordinator.root, config: coordinator.config, force: true)
                 ?? HousekeepingReport()
             let before = Housekeeping.formatByteSize(report.compilationCacheBytesBefore)
             let after = Housekeeping.formatByteSize(report.compilationCacheBytesAfter)
-            let envelope = SuccessEnvelope(
+            let summaryText = "Housekeeping sweep complete (compilation cache: \(before) -> \(after))"
+            return makeStructuredToolResult(
+                tool: toolName,
                 data: report,
-                summary: "Housekeeping sweep complete (compilation cache: \(before) -> \(after))"
+                summary: summaryText,
+                markdown: MCPMarkdownFormatter.formatHousekeeping(report, summary: summaryText),
+                isError: false
             )
-            return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
         case "warm":
             var explicitArgs: [String] = []
             if let project = arguments["project"]?.stringValue {
@@ -741,8 +946,14 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             } else {
                 summaryText = report.ok ? "Warmed \(warmedCount) lane(s)" : "Lane warming finished with errors"
             }
-            let envelope = SuccessEnvelope(ok: report.ok, data: report, summary: summaryText)
-            return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: !report.ok)
+            return makeStructuredToolResult(
+                tool: toolName,
+                ok: report.ok,
+                data: report,
+                summary: summaryText,
+                markdown: MCPMarkdownFormatter.formatWarmReport(report, summary: summaryText),
+                isError: !report.ok
+            )
         default:
             throw XCLaneError(.usageError, "Unknown lanes action: \(action) (expected list, remove, prune, or warm)")
         }
@@ -757,23 +968,35 @@ public final class XCLaneMCPServer: @unchecked Sendable {
         switch action {
         case "list":
             let sims = try pool.list()
-            let envelope = SuccessEnvelope(data: sims, summary: "\(sims.count) managed simulator clone(s)")
-            return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
+            return makeStructuredToolResult(
+                tool: "xclane_sim",
+                data: sims,
+                summary: "\(sims.count) managed simulator clone(s)",
+                markdown: MCPMarkdownFormatter.formatSimList(sims),
+                isError: false
+            )
         case "prune":
             let removed = try pool.prune(idleDays: arguments["idleDays"]?.intValue)
-            let envelope = SuccessEnvelope(data: removed, summary: "Pruned \(removed.count) simulator clone(s)")
-            return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
+            return makeStructuredToolResult(
+                tool: "xclane_sim",
+                data: removed,
+                summary: "Pruned \(removed.count) simulator clone(s)",
+                markdown: MCPMarkdownFormatter.formatSimPrune(removed),
+                isError: false
+            )
         case "slim":
             let udid = arguments["udid"]?.stringValue
             if let udid {
                 try SimulatorPool.validateUDID(udid)
             }
             let results = try pool.slimManagedSimulators(udid: udid)
-            let envelope = SuccessEnvelope(
+            return makeStructuredToolResult(
+                tool: "xclane_sim",
                 data: results,
-                summary: "Slimmed \(results.count) managed simulator clone(s)"
+                summary: "Slimmed \(results.count) managed simulator clone(s)",
+                markdown: MCPMarkdownFormatter.formatSimSlim(results),
+                isError: false
             )
-            return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
         default:
             throw XCLaneError(.usageError, "Unknown sim action: \(action) (expected list, prune, or slim)")
         }
@@ -788,8 +1011,13 @@ public final class XCLaneMCPServer: @unchecked Sendable {
         case "list":
             let limit = min(max(arguments["limit"]?.intValue ?? 20, 1), 100)
             let entries = listJobEntries(limit: limit)
-            let envelope = SuccessEnvelope(data: entries, summary: "\(entries.count) background job(s)")
-            return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
+            return makeStructuredToolResult(
+                tool: "xclane_job",
+                data: entries,
+                summary: "\(entries.count) background job(s)",
+                markdown: MCPMarkdownFormatter.formatJobList(entries),
+                isError: false
+            )
         case "status":
             guard let jobId = arguments["jobId"]?.stringValue, !jobId.isEmpty else {
                 throw XCLaneError(.usageError, "`xclane_job` action=status requires `jobId`")
@@ -797,69 +1025,35 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             guard let snapshot = getJobSnapshot(jobId: jobId) else {
                 throw XCLaneError(.usageError, "Unknown background jobId: \(jobId)")
             }
-            let envelope = SuccessEnvelope(
+            let summary = "Job \(jobId): \(snapshot.state) (\(String(format: "%.1fs", snapshot.elapsedSeconds)))"
+            return makeStructuredToolResult(
+                tool: "xclane_job",
                 data: snapshot,
-                summary: "Job \(jobId): \(snapshot.state) (\(String(format: "%.1fs", snapshot.elapsedSeconds)))"
+                summary: summary,
+                markdown: MCPMarkdownFormatter.formatJobSnapshot(snapshot, summary: summary),
+                maxResultSizeChars: Self.largeResultSizeChars,
+                isError: false
             )
-            return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
         case "log":
             guard let jobId = arguments["jobId"]?.stringValue, !jobId.isEmpty else {
                 throw XCLaneError(.usageError, "`xclane_job` action=log requires `jobId`")
             }
-            guard let snapshot = getJobSnapshot(jobId: jobId) else {
-                throw XCLaneError(.usageError, "Unknown background jobId: \(jobId)")
-            }
-            guard let rawLogPath = snapshot.logPath, !rawLogPath.isEmpty else {
-                throw XCLaneError(.usageError, "No log file recorded yet for job \(jobId)")
-            }
-            let canonicalRoot = URL(fileURLWithPath: coordinator.root)
-                .resolvingSymlinksInPath()
-                .standardizedFileURL
-                .path
-            let canonicalLogURL = URL(fileURLWithPath: rawLogPath)
-                .resolvingSymlinksInPath()
-                .standardizedFileURL
-            let canonicalLogPath = canonicalLogURL.path
-            guard canonicalRoot != "/",
-                  canonicalLogPath.hasPrefix(canonicalRoot + "/")
-            else {
-                throw XCLaneError(.usageError, "Job log path is outside xclane root")
-            }
-            let relativeComponents = canonicalLogPath
-                .dropFirst(canonicalRoot.count + 1)
-                .split(separator: "/")
-            guard relativeComponents.count == 3,
-                  relativeComponents[1] == "logs",
-                  relativeComponents[2].hasSuffix(".log")
-            else {
-                throw XCLaneError(.usageError, "Job log path must point to a log file under xclane repo logs/")
-            }
-            let resourceValues = try? URL(fileURLWithPath: canonicalLogPath)
-                .resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-            guard resourceValues?.isSymbolicLink != true,
-                  resourceValues?.isRegularFile == true
-            else {
-                throw XCLaneError(.usageError, "Job log path must be a regular file at \(canonicalLogPath)")
-            }
             let grep = arguments["grep"]?.stringValue
             let tailLimit = min(max(arguments["tailLines"]?.intValue ?? 80, 1), 500)
-            let streamed = try Self.readTailLines(
-                atPath: canonicalLogPath,
+            let result = try readValidatedJobLog(
+                coordinator: coordinator,
+                jobId: jobId,
                 grep: grep,
                 tailLimit: tailLimit
             )
-            let result = JobLogResult(
-                jobId: jobId,
-                logPath: canonicalLogPath,
-                totalLines: streamed.totalLines,
-                returnedLines: streamed.lines.count,
-                lines: streamed.lines
-            )
-            let envelope = SuccessEnvelope(
+            return makeStructuredToolResult(
+                tool: "xclane_job",
                 data: result,
-                summary: "Job \(jobId) log: \(streamed.lines.count) line(s) returned (of \(streamed.totalLines))"
+                summary: "Job \(jobId) log: \(result.returnedLines) line(s) returned (of \(result.totalLines))",
+                markdown: MCPMarkdownFormatter.formatJobLog(result),
+                maxResultSizeChars: Self.largeResultSizeChars,
+                isError: false
             )
-            return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
         case "wait":
             guard let jobId = arguments["jobId"]?.stringValue, !jobId.isEmpty else {
                 throw XCLaneError(.usageError, "`xclane_job` action=wait requires `jobId`")
@@ -877,11 +1071,15 @@ public final class XCLaneMCPServer: @unchecked Sendable {
                 }
                 try? await Task.sleep(for: .milliseconds(150))
             }
-            let envelope = SuccessEnvelope(
+            let summary = "Job \(jobId): \(current.state) (\(String(format: "%.1fs", current.elapsedSeconds)))"
+            return makeStructuredToolResult(
+                tool: "xclane_job",
                 data: current,
-                summary: "Job \(jobId): \(current.state) (\(String(format: "%.1fs", current.elapsedSeconds)))"
+                summary: summary,
+                markdown: MCPMarkdownFormatter.formatJobSnapshot(current, summary: summary),
+                maxResultSizeChars: Self.largeResultSizeChars,
+                isError: false
             )
-            return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
         case "cancel":
             guard let jobId = arguments["jobId"]?.stringValue, !jobId.isEmpty else {
                 throw XCLaneError(.usageError, "`xclane_job` action=cancel requires `jobId`")
@@ -889,11 +1087,14 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             guard let snapshot = cancelJob(jobId: jobId) else {
                 throw XCLaneError(.usageError, "Unknown background jobId: \(jobId)")
             }
-            let envelope = SuccessEnvelope(
+            let summary = "Cancelled background job \(jobId)"
+            return makeStructuredToolResult(
+                tool: "xclane_job",
                 data: snapshot,
-                summary: "Cancelled background job \(jobId)"
+                summary: summary,
+                markdown: MCPMarkdownFormatter.formatJobSnapshot(snapshot, summary: summary),
+                isError: false
             )
-            return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
         default:
             throw XCLaneError(.usageError, "Unknown job action: \(action) (expected status, wait, list, log, or cancel)")
         }
@@ -903,6 +1104,28 @@ public final class XCLaneMCPServer: @unchecked Sendable {
         case running
         case completed(JSONValue)
         case cancelled
+    }
+
+    private func setMinLogLevel(_ level: MCPLogLevel) {
+        logLevelLock.lock()
+        minLogLevel = level
+        logLevelLock.unlock()
+    }
+
+    private func emitLogNotification(level: MCPLogLevel, logger: String, message: String) {
+        logLevelLock.lock()
+        let threshold = minLogLevel
+        logLevelLock.unlock()
+        guard let threshold, level.rank >= threshold.rank else { return }
+        let notif = JSONRPCNotification(
+            method: "notifications/message",
+            params: .object([
+                "level": .string(level.rawValue),
+                "logger": .string(logger),
+                "data": .string(message),
+            ])
+        )
+        emitNotification(MCPProtocol.encodeNotification(notif))
     }
 
     private func emitProgressNotification(
@@ -985,18 +1208,18 @@ public final class XCLaneMCPServer: @unchecked Sendable {
         while true {
             if Task.isCancelled {
                 _ = cancelJob(jobId: snapshot.jobId)
-                return MCPProtocol.toolResult(
-                    text: XCLaneError(.internalError, "Tool call cancelled").jsonEnvelope(),
-                    isError: true
+                return makeErrorToolResult(
+                    tool: name,
+                    error: XCLaneError(.internalError, "Tool call cancelled")
                 )
             }
             switch getJobWaitStatus(jobId: snapshot.jobId) {
             case .completed(let result):
                 return result
             case .cancelled:
-                return MCPProtocol.toolResult(
-                    text: XCLaneError(.internalError, "Background job \(snapshot.jobId) was cancelled").jsonEnvelope(),
-                    isError: true
+                return makeErrorToolResult(
+                    tool: name,
+                    error: XCLaneError(.internalError, "Background job \(snapshot.jobId) was cancelled")
                 )
             case .running:
                 break
@@ -1008,11 +1231,14 @@ public final class XCLaneMCPServer: @unchecked Sendable {
         }
 
         let current = getJobSnapshot(jobId: snapshot.jobId) ?? snapshot
-        let envelope = SuccessEnvelope(
+        let summary = "Still running after \(clampedTimeout)s — moved to background job \(snapshot.jobId); poll with xclane_job(action: \"wait\", jobId: \"\(snapshot.jobId)\")"
+        return makeStructuredToolResult(
+            tool: name,
             data: current,
-            summary: "Still running after \(clampedTimeout)s — moved to background job \(snapshot.jobId); poll with xclane_job(action: \"wait\", jobId: \"\(snapshot.jobId)\")"
+            summary: summary,
+            markdown: MCPMarkdownFormatter.formatJobSnapshot(current, summary: summary),
+            isError: false
         )
-        return MCPProtocol.toolResult(text: envelope.jsonString(pretty: true), isError: false)
     }
 
     private func startBackgroundJob(
@@ -1083,7 +1309,11 @@ public final class XCLaneMCPServer: @unchecked Sendable {
         if case .array(let content) = result.objectValue?["content"] {
             text = content.first?.objectValue?["text"]?.stringValue
         }
-        let parsedLogPath = Self.extractLogPath(fromResultText: text)
+        let structuredLogPath = result.objectValue?["structuredContent"]?
+            .objectValue?["data"]?
+            .objectValue?["logPath"]?
+            .stringValue
+        let parsedLogPath = structuredLogPath ?? Self.extractLogPath(fromResultText: text)
 
         jobsLock.lock()
         if var rec = jobs[jobId] {
@@ -1314,17 +1544,218 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             recentStatus: rec.recentStatus,
             logPath: rec.logPath,
             isError: rec.isError,
-            resultText: rec.resultText
+            resultText: rec.resultText,
+            structuredResult: rec.rawResult?.objectValue?["structuredContent"]
+        )
+    }
+
+    private func makeStructuredToolResult<T: Encodable & Sendable>(
+        tool: String,
+        ok: Bool = true,
+        data: T,
+        summary: String,
+        markdown: String,
+        maxResultSizeChars: Int? = nil,
+        isError: Bool
+    ) -> JSONValue {
+        let envelope = SuccessEnvelope(ok: ok, data: data, summary: summary)
+        var obj = MCPProtocol.toJSONValue(envelope)?.objectValue ?? [
+            "ok": .bool(ok),
+            "summary": .string(summary),
+        ]
+        obj["tool"] = .string(tool)
+        let meta = maxResultSizeChars.map { ["anthropic/maxResultSizeChars": JSONValue.int($0)] }
+        return MCPProtocol.toolResult(
+            text: markdown,
+            structuredContent: .object(obj),
+            meta: meta,
+            isError: isError
+        )
+    }
+
+    private func resourceReadResponse(
+        id: JSONRPCID,
+        uri: String,
+        mimeType: String,
+        text: String,
+        meta: JSONValue? = nil
+    ) -> String {
+        var item: [String: JSONValue] = [
+            "uri": .string(uri),
+            "mimeType": .string(mimeType),
+            "text": .string(text),
+        ]
+        if let meta {
+            item["_meta"] = meta
+        }
+        return MCPProtocol.encodeResponse(
+            JSONRPCResponse(id: id, result: .object(["contents": .array([.object(item)])]))
+        )
+    }
+
+    private func readValidatedJobLog(
+        coordinator: SlotCoordinator,
+        jobId: String,
+        grep: String?,
+        tailLimit: Int
+    ) throws(XCLaneError) -> JobLogResult {
+        guard let snapshot = getJobSnapshot(jobId: jobId) else {
+            throw XCLaneError(.usageError, "Unknown background jobId: \(jobId)")
+        }
+        guard let rawLogPath = snapshot.logPath, !rawLogPath.isEmpty else {
+            throw XCLaneError(.usageError, "No log file recorded yet for job \(jobId)")
+        }
+        let canonicalRoot = URL(fileURLWithPath: coordinator.root)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+            .path
+        let canonicalLogURL = URL(fileURLWithPath: rawLogPath)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+        let canonicalLogPath = canonicalLogURL.path
+        guard canonicalRoot != "/",
+              canonicalLogPath.hasPrefix(canonicalRoot + "/")
+        else {
+            throw XCLaneError(.usageError, "Job log path is outside xclane root")
+        }
+        let relativeComponents = canonicalLogPath
+            .dropFirst(canonicalRoot.count + 1)
+            .split(separator: "/")
+        guard relativeComponents.count == 3,
+              relativeComponents[1] == "logs",
+              relativeComponents[2].hasSuffix(".log")
+        else {
+            throw XCLaneError(.usageError, "Job log path must point to a log file under xclane repo logs/")
+        }
+        let resourceValues = try? URL(fileURLWithPath: canonicalLogPath)
+            .resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard resourceValues?.isSymbolicLink != true,
+              resourceValues?.isRegularFile == true
+        else {
+            throw XCLaneError(.usageError, "Job log path must be a regular file at \(canonicalLogPath)")
+        }
+        let streamed = try Self.readTailLines(
+            atPath: canonicalLogPath,
+            grep: grep,
+            tailLimit: tailLimit
+        )
+        return JobLogResult(
+            jobId: jobId,
+            logPath: canonicalLogPath,
+            totalLines: streamed.totalLines,
+            returnedLines: streamed.lines.count,
+            lines: streamed.lines
+        )
+    }
+
+    private func handleDataResourceRead(id: JSONRPCID, uri: String) async -> String {
+        do {
+            let coordinator = try SlotCoordinator.loadDefault(env: env, home: home)
+            switch uri {
+            case Self.statusResourceURI:
+                let report = await coordinator.status(from: defaultCwd, sizes: false)
+                let summary = report.repoWorktree == nil
+                    ? "Permits: \(report.activePermits.count)/\(report.maxConcurrent), GUI: \(report.gui.busy ? "busy" : "idle"), Lanes: N/A"
+                    : "Permits: \(report.activePermits.count)/\(report.maxConcurrent), GUI: \(report.gui.busy ? "busy" : "idle"), Lanes: \(report.slots.count)"
+                return resourceReadResponse(
+                    id: id,
+                    uri: uri,
+                    mimeType: "text/markdown",
+                    text: MCPMarkdownFormatter.formatStatus(report, summary: summary)
+                )
+            case Self.jobsResourceURI:
+                let entries = listJobEntries(limit: 20)
+                return resourceReadResponse(
+                    id: id,
+                    uri: uri,
+                    mimeType: "text/markdown",
+                    text: MCPMarkdownFormatter.formatJobList(entries)
+                )
+            case Self.doctorResourceURI:
+                let report = await coordinator.doctor(from: defaultCwd, checkEnv: true, profile: false, rawEnv: env)
+                return resourceReadResponse(
+                    id: id,
+                    uri: uri,
+                    mimeType: "text/markdown",
+                    text: MCPMarkdownFormatter.formatDoctor(report)
+                )
+            default:
+                let jobPrefix = "xclane://jobs/"
+                let logSuffix = "/log"
+                if uri.hasPrefix(jobPrefix), uri.hasSuffix(logSuffix) {
+                    let start = uri.index(uri.startIndex, offsetBy: jobPrefix.count)
+                    let end = uri.index(uri.endIndex, offsetBy: -logSuffix.count)
+                    let jobId = String(uri[start..<end])
+                    if !jobId.isEmpty, !jobId.contains("/") {
+                        let logResult = try readValidatedJobLog(
+                            coordinator: coordinator,
+                            jobId: jobId,
+                            grep: nil,
+                            tailLimit: 200
+                        )
+                        return resourceReadResponse(
+                            id: id,
+                            uri: uri,
+                            mimeType: "text/plain",
+                            text: logResult.lines.joined(separator: "\n")
+                        )
+                    }
+                }
+                return MCPProtocol.encodeResponse(
+                    JSONRPCResponse(
+                        id: id,
+                        error: JSONRPCError(
+                            code: JSONRPCError.invalidParamsCode,
+                            message: "Unknown resource URI: \(uri)"
+                        )
+                    )
+                )
+            }
+        } catch {
+            return MCPProtocol.encodeResponse(
+                JSONRPCResponse(
+                    id: id,
+                    error: JSONRPCError(code: JSONRPCError.invalidParamsCode, message: error.message)
+                )
+            )
+        }
+    }
+
+    private func makeErrorToolResult(tool: String, error: XCLaneError) -> JSONValue {
+        var obj: [String: JSONValue] = [
+            "ok": .bool(false),
+            "tool": .string(tool),
+        ]
+        if let data = error.jsonEnvelope().data(using: .utf8),
+           let decoded = try? JSONDecoder().decode(JSONValue.self, from: data).objectValue
+        {
+            for (k, v) in decoded {
+                obj[k] = v
+            }
+        }
+        return MCPProtocol.toolResult(
+            text: MCPMarkdownFormatter.formatError(error),
+            structuredContent: .object(obj),
+            isError: true
         )
     }
 
     // MARK: - Tool Schemas
 
     public static func toolDefinitions() -> [JSONValue] {
-        [
+        let statusEntrypoints: JSONValue = .array([
+            .object(["type": .string("aux_pane"), "title": .string("XCLane")]),
+            .object(["type": .string("global"), "title": .string("XCLane")]),
+        ])
+        return [
             toolDef(
                 name: "xclane_build",
+                title: "Xcode Build (XCLane)",
                 description: "Run an xcodebuild build in a warm synchronized xclane build lane with shared caches and Xcode GUI yield. First cold build warms the lane; subsequent builds across worktrees run incrementally.",
+                annotations: toolAnnotations(title: "Xcode Build (XCLane)", readOnly: false, destructive: false, idempotent: false),
+                alwaysLoad: true,
+                invokingMessage: "Building Xcode scheme in XCLane lane…",
+                invokedMessage: "XCLane build finished",
                 properties: [
                     "cwd": prop("string", "Working directory inside the target git worktree"),
                     "project": prop("string", "Path to .xcodeproj"),
@@ -1350,7 +1781,12 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             ),
             toolDef(
                 name: "xclane_test",
+                title: "Xcode Test (XCLane)",
                 description: "Run xcodebuild test in a warm xclane build lane with automatic isolated simulator clone leasing and parsed test results.",
+                annotations: toolAnnotations(title: "Xcode Test (XCLane)", readOnly: false, destructive: false, idempotent: false),
+                alwaysLoad: true,
+                invokingMessage: "Running Xcode tests in XCLane simulator lane…",
+                invokedMessage: "XCLane test run finished",
                 properties: [
                     "cwd": prop("string", "Working directory inside the target git worktree"),
                     "project": prop("string", "Path to .xcodeproj"),
@@ -1383,7 +1819,11 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             ),
             toolDef(
                 name: "xclane_run",
+                title: "Run Command in Lane (XCLane)",
                 description: "Run an arbitrary command inside a warm synchronized xclane build lane.",
+                annotations: toolAnnotations(title: "Run Command in Lane (XCLane)", readOnly: false, destructive: false, idempotent: false),
+                invokingMessage: "Running command in XCLane lane…",
+                invokedMessage: "XCLane command finished",
                 properties: [
                     "cwd": prop("string", "Working directory inside the target git worktree"),
                     "command": arrayProp("Command and arguments to execute"),
@@ -1398,7 +1838,11 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             ),
             toolDef(
                 name: "xclane_job",
+                title: "Background Job Control (XCLane)",
                 description: "Inspect, wait on, list, read logs from, or cancel background jobs launched explicitly or auto-backgrounded from xclane_build, xclane_test, xclane_run, or xclane_lanes(warm).",
+                annotations: toolAnnotations(title: "Background Job Control (XCLane)", readOnly: false, destructive: false, idempotent: true),
+                invokingMessage: "Checking XCLane background job…",
+                invokedMessage: "XCLane job update ready",
                 properties: [
                     "action": prop("string", "Action to perform: status, wait, list, log, or cancel (default: status)"),
                     "jobId": prop("string", "Background job ID returned by a background/auto-backgrounded call"),
@@ -1410,7 +1854,13 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             ),
             toolDef(
                 name: "xclane_status",
+                title: "XCLane Status Dashboard",
                 description: "Inspect active machine-wide permits, Xcode GUI yield status, repo build lanes, and managed simulator clones.",
+                annotations: toolAnnotations(title: "XCLane Status Dashboard", readOnly: true, destructive: false, idempotent: true),
+                alwaysLoad: true,
+                invokingMessage: "Checking XCLane lanes and permits…",
+                invokedMessage: "XCLane status ready",
+                entrypoints: statusEntrypoints,
                 properties: [
                     "cwd": prop("string", "Working directory to resolve repo lanes"),
                     "sizes": prop("boolean", "Include disk size calculation for each lane"),
@@ -1418,7 +1868,11 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             ),
             toolDef(
                 name: "xclane_lanes",
+                title: "Manage Build Lanes (XCLane)",
                 description: "List, remove, prune, or pre-warm build lanes for a repository.",
+                annotations: toolAnnotations(title: "Manage Build Lanes (XCLane)", readOnly: false, destructive: true, idempotent: false),
+                invokingMessage: "Updating XCLane build lanes…",
+                invokedMessage: "XCLane lanes updated",
                 properties: [
                     "cwd": prop("string", "Working directory inside the target git repo"),
                     "action": prop("string", "Action to perform: list, remove, prune, or warm"),
@@ -1450,7 +1904,11 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             ),
             toolDef(
                 name: "xclane_sim",
+                title: "Manage Simulators (XCLane)",
                 description: "List, prune, or slim xclane-managed simulator clones.",
+                annotations: toolAnnotations(title: "Manage Simulators (XCLane)", readOnly: false, destructive: true, idempotent: true),
+                invokingMessage: "Managing XCLane simulator clones…",
+                invokedMessage: "XCLane simulators updated",
                 properties: [
                     "action": prop("string", "Action to perform: list, prune, or slim"),
                     "idleDays": prop("integer", "Idle days threshold for prune"),
@@ -1459,7 +1917,11 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             ),
             toolDef(
                 name: "xclane_doctor",
+                title: "XCLane Doctor",
                 description: "Run xclane environment, toolchain, configuration, build-profile, and env-stability diagnostics.",
+                annotations: toolAnnotations(title: "XCLane Doctor", readOnly: true, destructive: false, idempotent: true),
+                invokingMessage: "Running XCLane diagnostics…",
+                invokedMessage: "XCLane diagnostics ready",
                 properties: [
                     "cwd": prop("string", "Working directory to inspect"),
                     "checkEnv": prop("boolean", "Compare sanitized environment against last build"),
@@ -1469,9 +1931,30 @@ public final class XCLaneMCPServer: @unchecked Sendable {
         ]
     }
 
+    private static func toolAnnotations(
+        title: String,
+        readOnly: Bool,
+        destructive: Bool,
+        idempotent: Bool
+    ) -> JSONValue {
+        .object([
+            "title": .string(title),
+            "readOnlyHint": .bool(readOnly),
+            "destructiveHint": .bool(destructive),
+            "idempotentHint": .bool(idempotent),
+            "openWorldHint": .bool(false),
+        ])
+    }
+
     private static func toolDef(
         name: String,
+        title: String,
         description: String,
+        annotations: JSONValue,
+        alwaysLoad: Bool = false,
+        invokingMessage: String,
+        invokedMessage: String,
+        entrypoints: JSONValue? = nil,
         properties: [String: JSONValue],
         required: [String] = []
     ) -> JSONValue {
@@ -1482,10 +1965,27 @@ public final class XCLaneMCPServer: @unchecked Sendable {
         if !required.isEmpty {
             schema["required"] = .array(required.map { .string($0) })
         }
+        var meta: [String: JSONValue] = [
+            "ui": .object(["resourceUri": .string(uiResourceURI)]),
+            "ui/resourceUri": .string(uiResourceURI),
+            "openai/toolInvocation/invoking": .string(invokingMessage),
+            "openai/toolInvocation/invoked": .string(invokedMessage),
+        ]
+        if alwaysLoad {
+            meta["anthropic/alwaysLoad"] = .bool(true)
+        }
+        if let entrypoints {
+            meta["com.google.antigravity/ui"] = .object([
+                "entrypoints": entrypoints
+            ])
+        }
         return .object([
             "name": .string(name),
+            "title": .string(title),
             "description": .string(description),
+            "annotations": annotations,
             "inputSchema": .object(schema),
+            "_meta": .object(meta),
         ])
     }
 

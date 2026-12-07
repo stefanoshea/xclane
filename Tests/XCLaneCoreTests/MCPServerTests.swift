@@ -30,6 +30,10 @@ struct MCPServerTests {
         return try #require(items.first?.objectValue?["text"]?.stringValue)
     }
 
+    private func extractStructuredContent(_ response: [String: JSONValue]) throws -> [String: JSONValue] {
+        try #require(response["result"]?.objectValue?["structuredContent"]?.objectValue)
+    }
+
     @Test("Initialize negotiates 2024-11-05, 2025-03-26, and 2025-06-18 protocol versions")
     func initializeNegotiation() async throws {
         let (server, tempDir) = makeIsolatedServer()
@@ -106,19 +110,18 @@ struct MCPServerTests {
         let statusObj = try decodeJSON(statusLine)
         let statusResult = try #require(statusObj["result"]?.objectValue)
         #expect(statusResult["isError"] == .bool(false))
-        guard case .array(let content) = statusResult["content"],
-              let text = content.first?.objectValue?["text"]?.stringValue
-        else {
-            Issue.record("Missing text content in xclane_status result")
-            return
-        }
-        #expect(text.contains(#""ok" : true"#))
+        let text = try extractContentText(statusObj)
+        #expect(text.contains("### XCLane Status"))
+        let structured = try extractStructuredContent(statusObj)
+        #expect(structured["ok"] == .bool(true))
+        #expect(structured["tool"] == .string("xclane_status"))
 
         let doctorReq = #"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"xclane_doctor","arguments":{"checkEnv":true}}}"#
         let doctorLine = try #require(await server.handleLine(doctorReq))
         let doctorObj = try decodeJSON(doctorLine)
         let doctorResult = try #require(doctorObj["result"]?.objectValue)
         #expect(doctorResult["content"] != nil)
+        #expect(doctorResult["structuredContent"] != nil)
     }
 
     @Test("Invalid JSON, unknown method, and unknown tool return structured errors")
@@ -275,7 +278,8 @@ struct MCPServerTests {
         let startReq = #"{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"xclane_run","arguments":{"cwd":"\#(repoArg)","command":["/bin/sh","-c","echo bg-ok"],"background":true,"noYield":true}}}"#
         let startResp = try decodeJSON(try #require(await server.handleLine(startReq)))
         let startText = try extractContentText(startResp)
-        let startEnvelope = try decodeJSON(startText)
+        #expect(startText.contains("Started background xclane_run"))
+        let startEnvelope = try extractStructuredContent(startResp)
         let jobId = try #require(startEnvelope["data"]?.objectValue?["jobId"]?.stringValue)
 
         let listReq = #"{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"xclane_job","arguments":{"action":"list"}}}"#
@@ -285,21 +289,18 @@ struct MCPServerTests {
 
         let waitReq = #"{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"xclane_job","arguments":{"action":"wait","jobId":"\#(jobId)","timeoutSeconds":60}}}"#
         let waitResp = try decodeJSON(try #require(await server.handleLine(waitReq)))
-        let waitText = try extractContentText(waitResp)
-        let waitEnvelope = try decodeJSON(waitText)
+        let waitEnvelope = try extractStructuredContent(waitResp)
         #expect(waitEnvelope["data"]?.objectValue?["state"] == .string("completed"))
         #expect(waitEnvelope["data"]?.objectValue?["isError"] == .bool(false))
 
         // Launch a sleeping job and cancel it via xclane_job action=cancel
         let sleepReq = #"{"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"xclane_run","arguments":{"cwd":"\#(repoArg)","command":["/bin/sleep","60"],"background":true,"noYield":true}}}"#
         let sleepResp = try decodeJSON(try #require(await server.handleLine(sleepReq)))
-        let sleepText = try extractContentText(sleepResp)
-        let sleepJobId = try #require(try decodeJSON(sleepText)["data"]?.objectValue?["jobId"]?.stringValue)
+        let sleepJobId = try #require(try extractStructuredContent(sleepResp)["data"]?.objectValue?["jobId"]?.stringValue)
 
         let cancelReq = #"{"jsonrpc":"2.0","id":34,"method":"tools/call","params":{"name":"xclane_job","arguments":{"action":"cancel","jobId":"\#(sleepJobId)"}}}"#
         let cancelResp = try decodeJSON(try #require(await server.handleLine(cancelReq)))
-        let cancelText = try extractContentText(cancelResp)
-        let cancelEnvelope = try decodeJSON(cancelText)
+        let cancelEnvelope = try extractStructuredContent(cancelResp)
         #expect(cancelEnvelope["data"]?.objectValue?["state"] == .string("cancelled"))
     }
 
@@ -324,16 +325,360 @@ struct MCPServerTests {
         for toolName in ["xclane_lanes", "xclane_slots"] {
             let warmReq = #"{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"\#(toolName)","arguments":{"action":"warm","cwd":"\#(repoDir.path)","scheme":"App","ifIdle":true,"background":true}}}"#
             let warmResp = try decodeJSON(try #require(await server.handleLine(warmReq)))
-            let warmEnvelope = try decodeJSON(try extractContentText(warmResp))
+            let warmEnvelope = try extractStructuredContent(warmResp)
             let jobId = try #require(warmEnvelope["data"]?.objectValue?["jobId"]?.stringValue)
 
             let waitReq = #"{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"xclane_job","arguments":{"action":"wait","jobId":"\#(jobId)","timeoutSeconds":30}}}"#
             let waitResp = try decodeJSON(try #require(await server.handleLine(waitReq)))
-            let waitEnvelope = try decodeJSON(try extractContentText(waitResp))
+            let waitEnvelope = try extractStructuredContent(waitResp)
             #expect(waitEnvelope["data"]?.objectValue?["state"] == .string("completed"))
             let resultText = try #require(waitEnvelope["data"]?.objectValue?["resultText"]?.stringValue)
-            let inner = try decodeJSON(resultText)
+            #expect(resultText.contains("xcode_gui_busy"))
+            let inner = try #require(waitEnvelope["data"]?.objectValue?["structuredResult"]?.objectValue)
             #expect(inner["data"]?.objectValue?["skippedReason"] == .string("xcode_gui_busy"))
         }
+    }
+
+    @Test("Initialize advertises resources & logging; resources/list & resources/read serve MCP App HTML and support override")
+    func resourcesAndAppMetadata() async throws {
+        let (server, tempDir) = makeIsolatedServer()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let initReq = #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#
+        let initObj = try decodeJSON(try #require(await server.handleLine(initReq)))
+        let caps = try #require(initObj["result"]?.objectValue?["capabilities"]?.objectValue)
+        #expect(caps["tools"] != nil)
+        #expect(caps["resources"] != nil)
+        #expect(caps["logging"] != nil)
+
+        let resListReq = #"{"jsonrpc":"2.0","id":2,"method":"resources/list"}"#
+        let resListObj = try decodeJSON(try #require(await server.handleLine(resListReq)))
+        guard case .array(let resources) = resListObj["result"]?.objectValue?["resources"],
+              let firstRes = resources.first?.objectValue
+        else {
+            Issue.record("Expected resources array")
+            return
+        }
+        #expect(firstRes["uri"] == .string(XCLaneMCPServer.uiResourceURI))
+        #expect(firstRes["mimeType"] == .string(XCLaneMCPServer.uiResourceMimeType))
+        #expect(firstRes["_meta"]?.objectValue?["ui"]?.objectValue?["prefersBorder"] == .bool(false))
+
+        let resReadReq = #"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"ui://xclane/app.html"}}"#
+        let resReadObj = try decodeJSON(try #require(await server.handleLine(resReadReq)))
+        guard case .array(let contents) = resReadObj["result"]?.objectValue?["contents"],
+              let item = contents.first?.objectValue,
+              let html = item["text"]?.stringValue
+        else {
+            Issue.record("Expected contents array from resources/read")
+            return
+        }
+        #expect(item["uri"] == .string(XCLaneMCPServer.uiResourceURI))
+        #expect(item["mimeType"] == .string(XCLaneMCPServer.uiResourceMimeType))
+        #expect(html.contains("<!doctype html>"))
+        #expect(html.contains("XCLane"))
+
+        // Verify XCLANE_MCP_APP_HTML override path works
+        let customHTMLPath = tempDir.appendingPathComponent("custom.html")
+        try Data("<!doctype html><html><body>custom-xclane-ui</body></html>".utf8).write(to: customHTMLPath)
+        var customEnv = server.env
+        customEnv["XCLANE_MCP_APP_HTML"] = customHTMLPath.path
+        let customServer = XCLaneMCPServer(env: customEnv, home: tempDir.path, defaultCwd: tempDir.path)
+        let customRead = try decodeJSON(try #require(await customServer.handleLine(resReadReq)))
+        if case .array(let customContents) = customRead["result"]?.objectValue?["contents"] {
+            #expect(customContents.first?.objectValue?["text"] == .string("<!doctype html><html><body>custom-xclane-ui</body></html>"))
+        } else {
+            Issue.record("Missing custom contents")
+        }
+
+        // Verify toolDefinitions carry title, annotations, and _meta UI metadata
+        let listReq = #"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#
+        let listObj = try decodeJSON(try #require(await server.handleLine(listReq)))
+        guard case .array(let tools) = listObj["result"]?.objectValue?["tools"] else {
+            Issue.record("Expected tools array")
+            return
+        }
+        for toolVal in tools {
+            let tool = try #require(toolVal.objectValue)
+            #expect(tool["title"]?.stringValue?.isEmpty == false)
+            #expect(tool["annotations"]?.objectValue?["readOnlyHint"] != nil)
+            #expect(tool["_meta"]?.objectValue?["ui"]?.objectValue?["resourceUri"] == .string(XCLaneMCPServer.uiResourceURI))
+            #expect(tool["_meta"]?.objectValue?["ui/resourceUri"] == .string(XCLaneMCPServer.uiResourceURI))
+            if tool["name"] == .string("xclane_status") {
+                let entrypoints = tool["_meta"]?.objectValue?["com.google.antigravity/ui"]?.objectValue?["entrypoints"]
+                #expect(entrypoints != nil)
+            }
+        }
+    }
+
+    @Test("logging/setLevel gates notifications/message emission")
+    func loggingSetLevelGatesNotifications() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xclane-mcp-log-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let repoDir = tempDir.appendingPathComponent("repo")
+        try FileManager.default.createDirectory(at: repoDir, withIntermediateDirectories: true)
+        try Data("let a = 1\n".utf8).write(to: repoDir.appendingPathComponent("A.swift"))
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["init", "-b", "main"], cwd: repoDir.path)
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["config", "user.email", "test@example.com"], cwd: repoDir.path)
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["config", "user.name", "Test"], cwd: repoDir.path)
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["add", "."], cwd: repoDir.path)
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["commit", "-m", "init"], cwd: repoDir.path)
+
+        var env = ProcessInfo.processInfo.environment
+        env["XCLANE_HOME"] = tempDir.appendingPathComponent("home").path
+        env["XCLANE_CONFIG"] = tempDir.appendingPathComponent("config.json").path
+
+        final class CapturedNotifs: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [String] = []
+            func append(_ s: String) { lock.lock(); items.append(s); lock.unlock() }
+            func all() -> [String] { lock.lock(); defer { lock.unlock() }; return items }
+        }
+        let captured = CapturedNotifs()
+        let server = XCLaneMCPServer(
+            env: env,
+            home: tempDir.path,
+            defaultCwd: tempDir.path,
+            onNotification: { captured.append($0) }
+        )
+
+        // Before logging/setLevel, no notifications/message should be emitted
+        let run1 = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"xclane_run","arguments":{"cwd":"\#(repoDir.path)","command":["/bin/echo","hi"],"noYield":true}}}"#
+        _ = await server.handleLine(run1)
+        let beforeLogs = captured.all().filter { $0.contains("notifications/message") }
+        #expect(beforeLogs.isEmpty)
+
+        // Set log level to info -> info notifications should arrive
+        let setInfo = #"{"jsonrpc":"2.0","id":2,"method":"logging/setLevel","params":{"level":"info"}}"#
+        let setResp = try decodeJSON(try #require(await server.handleLine(setInfo)))
+        #expect(setResp["result"] == .object([:]))
+
+        let run2 = #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"xclane_run","arguments":{"cwd":"\#(repoDir.path)","command":["/bin/echo","hi2"],"noYield":true}}}"#
+        _ = await server.handleLine(run2)
+        let afterInfoLogs = captured.all().filter { $0.contains("notifications/message") }
+        #expect(!afterInfoLogs.isEmpty)
+    }
+
+    @Test("XcodeBuildProgressParser extracts targets, compiles, test counts, errors, and throttles")
+    func xcodeBuildProgressParserExtractsMilestones() {
+        final class Collector: @unchecked Sendable {
+            private let lock = NSLock()
+            private var list: [String] = []
+            func push(_ s: String) { lock.lock(); list.append(s); lock.unlock() }
+            func all() -> [String] { lock.lock(); defer { lock.unlock() }; return list }
+        }
+        let collector = Collector()
+        let parser = XcodeBuildProgressParser(minEmitInterval: .seconds(60)) { msg in
+            collector.push(msg)
+        }
+
+        let sample = """
+        === BUILD TARGET MyCore OF PROJECT MyApp WITH CONFIGURATION Debug ===
+        SwiftCompile normal arm64 /tmp/Foo.swift
+        SwiftCompile normal arm64 /tmp/Bar.swift
+        /tmp/Foo.swift:42:9: error: cannot find 'missingVar' in scope
+        Test Suite 'MyTests' started at 2026-12-05
+        Test Case '-[MyTests testAlpha]' passed (0.012 seconds).
+        Test Case '-[MyTests testBeta]' failed (0.020 seconds).
+        ** BUILD FAILED **
+        """
+        parser.feed(Data(sample.utf8))
+        parser.finish()
+
+        let msgs = collector.all()
+        #expect(msgs.contains("Building target MyCore"))
+        #expect(msgs.contains("Compiling Foo.swift (1 file)"))
+        // Bar.swift was throttled because minEmitInterval=60s
+        #expect(!msgs.contains("Compiling Bar.swift (2 files)"))
+        #expect(msgs.contains("Error in Foo.swift:42: cannot find 'missingVar' in scope"))
+        #expect(msgs.contains("Running suite MyTests"))
+        #expect(msgs.contains("Test failed: -[MyTests testBeta] (1 passed, 1 failed)"))
+        #expect(msgs.contains("Build failed"))
+    }
+
+    @Test("initialize instructions, prompts/list+get, xclane:// resources/templates, and anthropic/openai _meta hints")
+    func claudeAndCodexExtras() async throws {
+        let (server, tempDir) = makeIsolatedServer()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let repoDir = tempDir.appendingPathComponent("repo")
+        try FileManager.default.createDirectory(at: repoDir, withIntermediateDirectories: true)
+        try Data("let a = 1\n".utf8).write(to: repoDir.appendingPathComponent("A.swift"))
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["init", "-b", "main"], cwd: repoDir.path)
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["config", "user.email", "test@example.com"], cwd: repoDir.path)
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["config", "user.name", "Test"], cwd: repoDir.path)
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["add", "."], cwd: repoDir.path)
+        _ = try ProcessRunner.runSync(executable: "git", arguments: ["commit", "-m", "init"], cwd: repoDir.path)
+
+        // 1. initialize instructions and prompts capability
+        let initReq = #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#
+        let initObj = try decodeJSON(try #require(await server.handleLine(initReq)))
+        let initRes = try #require(initObj["result"]?.objectValue)
+        #expect(initRes["capabilities"]?.objectValue?["prompts"] != nil)
+        let instructions = try #require(initRes["instructions"]?.stringValue)
+        #expect(instructions.contains("xclane_build"))
+        #expect(instructions.contains("fastAgent"))
+
+        // 2. prompts/list and prompts/get
+        let promptsListObj = try decodeJSON(try #require(await server.handleLine(#"{"jsonrpc":"2.0","id":2,"method":"prompts/list"}"#)))
+        guard case .array(let promptItems) = promptsListObj["result"]?.objectValue?["prompts"] else {
+            Issue.record("Expected prompts array")
+            return
+        }
+        let promptNames = Set(promptItems.compactMap { $0.objectValue?["name"]?.stringValue })
+        #expect(promptNames == ["build", "test", "fix-build", "status", "doctor"])
+
+        let getReq = #"{"jsonrpc":"2.0","id":3,"method":"prompts/get","params":{"name":"test","arguments":{"scheme":"AppScheme","shards":"3","affected":"true"}}}"#
+        let getObj = try decodeJSON(try #require(await server.handleLine(getReq)))
+        guard case .array(let msgs) = getObj["result"]?.objectValue?["messages"],
+              let promptText = msgs.first?.objectValue?["content"]?.objectValue?["text"]?.stringValue
+        else {
+            Issue.record("Missing messages in prompts/get")
+            return
+        }
+        #expect(promptText.contains("AppScheme"))
+        #expect(promptText.contains("shards: 3"))
+        #expect(promptText.contains("affected: true"))
+
+        let badPromptObj = try decodeJSON(try #require(await server.handleLine(#"{"jsonrpc":"2.0","id":4,"method":"prompts/get","params":{"name":"nonexistent"}}"#)))
+        #expect(badPromptObj["error"]?.objectValue?["code"] == .int(JSONRPCError.invalidParamsCode))
+
+        // 3. tools/list _meta hints (anthropic/alwaysLoad & openai/toolInvocation)
+        let toolsObj = try decodeJSON(try #require(await server.handleLine(#"{"jsonrpc":"2.0","id":5,"method":"tools/list"}"#)))
+        guard case .array(let tools) = toolsObj["result"]?.objectValue?["tools"] else {
+            Issue.record("Expected tools array")
+            return
+        }
+        for toolVal in tools {
+            let tool = try #require(toolVal.objectValue)
+            let name = try #require(tool["name"]?.stringValue)
+            let meta = try #require(tool["_meta"]?.objectValue)
+            #expect(meta["openai/toolInvocation/invoking"]?.stringValue?.isEmpty == false)
+            #expect(meta["openai/toolInvocation/invoked"]?.stringValue?.isEmpty == false)
+            if name == "xclane_build" || name == "xclane_test" || name == "xclane_status" {
+                #expect(meta["anthropic/alwaysLoad"] == .bool(true))
+            } else {
+                #expect(meta["anthropic/alwaysLoad"] == nil)
+            }
+        }
+
+        // 4. resources/list & resources/templates/list
+        let resListObj = try decodeJSON(try #require(await server.handleLine(#"{"jsonrpc":"2.0","id":6,"method":"resources/list"}"#)))
+        guard case .array(let resArr) = resListObj["result"]?.objectValue?["resources"] else {
+            Issue.record("Expected resources array")
+            return
+        }
+        let uris = Set(resArr.compactMap { $0.objectValue?["uri"]?.stringValue })
+        #expect(uris == [
+            XCLaneMCPServer.uiResourceURI,
+            XCLaneMCPServer.statusResourceURI,
+            XCLaneMCPServer.jobsResourceURI,
+            XCLaneMCPServer.doctorResourceURI,
+        ])
+
+        let tmplObj = try decodeJSON(try #require(await server.handleLine(#"{"jsonrpc":"2.0","id":7,"method":"resources/templates/list"}"#)))
+        guard case .array(let tmpls) = tmplObj["result"]?.objectValue?["resourceTemplates"] else {
+            Issue.record("Expected resourceTemplates array")
+            return
+        }
+        #expect(tmpls.first?.objectValue?["uriTemplate"] == .string(XCLaneMCPServer.jobLogTemplateURI))
+
+        // 5. Read static/live data resources + run a job and read its log template + check maxResultSizeChars
+        for resURI in [XCLaneMCPServer.statusResourceURI, XCLaneMCPServer.jobsResourceURI, XCLaneMCPServer.doctorResourceURI] {
+            let readReq = #"{"jsonrpc":"2.0","id":8,"method":"resources/read","params":{"uri":"\#(resURI)"}}"#
+            let readObj = try decodeJSON(try #require(await server.handleLine(readReq)))
+            guard case .array(let contents) = readObj["result"]?.objectValue?["contents"],
+                  let text = contents.first?.objectValue?["text"]?.stringValue
+            else {
+                Issue.record("Missing contents for \(resURI)")
+                return
+            }
+            #expect(!text.isEmpty)
+        }
+
+        let runReq = #"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"xclane_run","arguments":{"cwd":"\#(repoDir.path)","command":["/bin/sh","-c","echo template-log-marker"],"noYield":true}}}"#
+        let runObj = try decodeJSON(try #require(await server.handleLine(runReq)))
+        #expect(runObj["result"]?.objectValue?["_meta"]?.objectValue?["anthropic/maxResultSizeChars"] == .int(200_000))
+
+        let jobListObj = try decodeJSON(try #require(await server.handleLine(#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"xclane_job","arguments":{"action":"list"}}}"#)))
+        let jobListData = try extractStructuredContent(jobListObj)["data"]
+        guard case .array(let jobsArr) = jobListData,
+              let jobId = jobsArr.first?.objectValue?["jobId"]?.stringValue
+        else {
+            Issue.record("Expected recorded job in list")
+            return
+        }
+
+        let jobLogObj = try decodeJSON(try #require(await server.handleLine(#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"xclane_job","arguments":{"action":"log","jobId":"\#(jobId)"}}}"#)))
+        #expect(jobLogObj["result"]?.objectValue?["_meta"]?.objectValue?["anthropic/maxResultSizeChars"] == .int(200_000))
+
+        let jobStatusObj = try decodeJSON(try #require(await server.handleLine(#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"xclane_job","arguments":{"action":"status","jobId":"\#(jobId)"}}}"#)))
+        #expect(jobStatusObj["result"]?.objectValue?["_meta"]?.objectValue?["anthropic/maxResultSizeChars"] == .int(200_000))
+
+        let jobWaitObj = try decodeJSON(try #require(await server.handleLine(#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"xclane_job","arguments":{"action":"wait","jobId":"\#(jobId)","timeoutSeconds":5}}}"#)))
+        #expect(jobWaitObj["result"]?.objectValue?["_meta"]?.objectValue?["anthropic/maxResultSizeChars"] == .int(200_000))
+
+        let resLogObj = try decodeJSON(try #require(await server.handleLine(#"{"jsonrpc":"2.0","id":12,"method":"resources/read","params":{"uri":"xclane://jobs/\#(jobId)/log"}}"#)))
+        guard case .array(let logContents) = resLogObj["result"]?.objectValue?["contents"],
+              let logText = logContents.first?.objectValue?["text"]?.stringValue
+        else {
+            Issue.record("Missing job log contents via resources/read")
+            return
+        }
+        #expect(logText.contains("template-log-marker"))
+
+        let badResObj = try decodeJSON(try #require(await server.handleLine(#"{"jsonrpc":"2.0","id":13,"method":"resources/read","params":{"uri":"xclane://jobs/does-not-exist/log"}}"#)))
+        #expect(badResObj["error"]?.objectValue?["code"] == .int(JSONRPCError.invalidParamsCode))
+    }
+
+    @Test("XcodeBuildProgressParser keeps interleaved stdout/stderr chunks isolated and formatter preserves shard UDID and logPath")
+    func interleavedStreamsAndShardMarkdown() {
+        final class Collector: @unchecked Sendable {
+            private let lock = NSLock()
+            private var list: [String] = []
+            func push(_ s: String) { lock.lock(); list.append(s); lock.unlock() }
+            func all() -> [String] { lock.lock(); defer { lock.unlock() }; return list }
+        }
+        let collector = Collector()
+        let parser = XcodeBuildProgressParser(minEmitInterval: .zero) { collector.push($0) }
+
+        parser.feed(Data("=== BUILD TARGET AppCore ".utf8), stream: .stdout)
+        parser.feed(Data("/tmp/Broken.swift:12:5: ".utf8), stream: .stderr)
+        parser.feed(Data("OF PROJECT App WITH CONFIGURATION Debug ===\n".utf8), stream: .stdout)
+        parser.feed(Data("error: missing return\n".utf8), stream: .stderr)
+        parser.finish()
+
+        let msgs = collector.all()
+        #expect(msgs.contains("Building target AppCore"))
+        #expect(msgs.contains("Error in Broken.swift:12: missing return"))
+
+        let summary = BuildSummary(
+            ok: false,
+            exitCode: 65,
+            slot: 1,
+            durationSeconds: 12.0,
+            syncedFiles: 1,
+            compiledSwiftFiles: 3,
+            shards: [
+                TestShardSummary(
+                    shard: 1,
+                    simulator: "UDID-SHARD-1",
+                    simulatorName: "iPhone 18 Pro #1",
+                    testCount: 10,
+                    passed: 9,
+                    failed: 1,
+                    skipped: 0,
+                    exitCode: 65,
+                    durationSeconds: 4.5,
+                    logPath: "/tmp/shard1.log"
+                )
+            ]
+        )
+        let md = MCPMarkdownFormatter.formatBuildSummary(summary, summary: "Tests failed")
+        #expect(md.contains("UDID-SHARD-1"))
+        #expect(md.contains("exit `65`"))
+        #expect(md.contains("/tmp/shard1.log"))
     }
 }

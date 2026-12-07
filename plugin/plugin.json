@@ -1,7 +1,7 @@
 {
   "name": "xclane",
   "displayName": "XCLane",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Native Xcode build coordinator with warm fixed-path build lanes, managed simulator pooling, and Xcode GUI coordination for parallel agents and git worktrees.",
   "suggestedPrompts": [
     "Build the current iOS scheme with xclane and report any warnings or errors",

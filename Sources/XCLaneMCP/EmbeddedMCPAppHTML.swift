@@ -5560,7 +5560,7 @@ enum EmbeddedMCPAppHTML {
         dW5uaW5nSm9iczpbXSxydW5uaW5nTG9nTGluZXM6W10sYWN0aXZlVGFiOiJsYW5lcyIsZGlhZ1Rh
         YjoiZXJyb3JzIixqb2JzQ2FjaGU6bnVsbCxqb2JzTG9hZGluZzohMSxvcGVuTG9nSm9iSWQ6bnVs
         bCxsb2dEYXRhOm51bGwsbG9nR3JlcDoiIix0b2FzdDpudWxsLGF1dG9SZWZyZXNoOiExLGJ1c3lB
-        Y3Rpb246ITF9LHVlPW5ldyBObyh7bmFtZToiWENMYW5lIix2ZXJzaW9uOiIwLjYuMCJ9KSxDZz1z
+        Y3Rpb246ITF9LHVlPW5ldyBObyh7bmFtZToiWENMYW5lIix2ZXJzaW9uOiIwLjcuMCJ9KSxDZz1z
         Lm9iamVjdCh7aXNFcnJvcjpzLmJvb2xlYW4oKS5vcHRpb25hbCgpfSkucGFzc3Rocm91Z2goKSxD
         bz1udWxsLE9vPW51bGwsSmM9bnVsbDtmdW5jdGlvbiBkKHQscixuKXtsZXQgaT1kb2N1bWVudC5j
         cmVhdGVFbGVtZW50KHQpO3JldHVybiByJiYoaS5jbGFzc05hbWU9ciksbiE9PXZvaWQgMCYmKGku

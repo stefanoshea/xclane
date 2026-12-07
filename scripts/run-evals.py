@@ -88,8 +88,8 @@ def eval_cli_surface(xclane_bin: str, sandbox: Path) -> tuple[bool, str]:
         res = run([xclane_bin] + args, env=env)
         if res.returncode != 0 or not res.stdout.strip():
             return False, f"Command {args} failed (exit={res.returncode}): {res.stderr}"
-        if args == ["--version"] and "0.6.0" not in res.stdout:
-            return False, f"Expected version 0.6.0, got: {res.stdout}"
+        if args == ["--version"] and "0.7.0" not in res.stdout:
+            return False, f"Expected version 0.7.0, got: {res.stdout}"
         if args == ["plugin", "--help"] and "uninstall" not in res.stdout:
             return False, f"plugin --help missing uninstall subcommand: {res.stdout}"
         if args == ["xcodebuild", "--help"]:

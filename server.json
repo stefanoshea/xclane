@@ -3,7 +3,7 @@
   "name": "io.github.stefanoshea/xclane",
   "title": "XCLane",
   "description": "Warm Xcode build lanes, shared LLVM CAS, and managed simulator pooling for AI agents",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "websiteUrl": "https://github.com/stefanoshea/xclane",
   "repository": {
     "url": "https://github.com/stefanoshea/xclane",
@@ -12,7 +12,7 @@
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/stefanoshea/xclane/releases/download/v0.6.0/xclane-v0.6.0-macos-arm64.mcpb",
+      "identifier": "https://github.com/stefanoshea/xclane/releases/download/v0.7.0/xclane-v0.7.0-macos-arm64.mcpb",
       "fileSha256": "f8ad893501052e7d6576e9d10f7b98d2184fbd67fd720b528aa016c6a779d354",
       "transport": {
         "type": "stdio"

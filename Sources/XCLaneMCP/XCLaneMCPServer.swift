@@ -127,7 +127,7 @@ public final class XCLaneMCPServer: @unchecked Sendable {
 
     public init(
         serverName: String = "xclane",
-        serverVersion: String = "0.6.0",
+        serverVersion: String = "0.7.0",
         env: [String: String] = ProcessInfo.processInfo.environment,
         home: String? = nil,
         defaultCwd: String = FileManager.default.currentDirectoryPath,

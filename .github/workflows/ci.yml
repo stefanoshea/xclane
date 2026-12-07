@@ -18,6 +18,9 @@ jobs:
       - name: Verify embedded plugin assets are in sync
         run: python3 scripts/sync-embedded-plugin.py --check
 
+      - name: Verify embedded MCP App HTML is in sync
+        run: python3 scripts/sync-mcp-app.py --check
+
       - name: Run PII, secret & metadata security audit
         run: python3 scripts/security-audit.py
 

@@ -27,7 +27,7 @@ Use `xclane` for headless builds, test runs, and parallel worktree verification 
 - `xclane_run`: Run an arbitrary command inside a synced lane with sanitized environment variables (`command`, `cwd`, `lane`, `noYield`, `background`, `syncTimeoutSeconds`).
 - `xclane_job`: Inspect, wait on (`timeoutSeconds`), list (`limit`), read logs (`action: "log"` with `tailLines` / `grep`), or cancel background jobs launched explicitly or auto-backgrounded (`action`: `status` | `wait` | `list` | `log` | `cancel`, `jobId`, `timeoutSeconds`, `limit`, `tailLines`, `grep`).
 - `xclane_status`: Inspect active build lanes, permits, simulator leases, and GUI lock state (`cwd`, `sizes`). Passing `cwd` inside the target repo resolves its lanes; outside a repo, `knownRepos` lists tracked repositories.
-- `xclane_lanes`: List, remove, prune, or pre-warm warm build lanes (`action`: `list` | `remove` | `prune` | `warm`, `cwd`, `lane`, `count`, `all`, `force`, `ifIdle`, `lowPriority`, `confirm`, `sizes`, `fastAgent`, `indexStore`, `background`, `syncTimeoutSeconds`).
+- `xclane_lanes`: List, remove, prune, clean, or pre-warm warm build lanes (`action`: `list` | `remove` | `prune` | `clean` | `warm`, `cwd`, `lane`, `count`, `all`, `keepShared`, `force`, `ifIdle`, `lowPriority`, `confirm`, `sizes`, `fastAgent`, `indexStore`, `background`, `syncTimeoutSeconds`).
 - `xclane_sim`: Inspect, prune, or slim managed simulator clones (`action`: `list` | `prune` | `slim`, `idleDays`, `udid`).
 - `xclane_doctor`: Diagnose toolchain, git repo, environment, lane health, and build.db timings (`cwd`, `checkEnv`, `profile`).
 
@@ -43,6 +43,9 @@ xclane lanes warm --if-idle --background
 xclane sim slim --all
 xclane run -- swift test
 xclane status --json
+xclane clean --yes
+xclane clean --all --keep-shared --yes
+xclane bench -- -scheme App -destination 'generic/platform=iOS Simulator' build
 xclane doctor --profile --json
 ```
 
@@ -57,4 +60,5 @@ xclane doctor --profile --json
 - **Simulator lanes & slimming**: `xclane` lazily clones baseline simulators (`xclane-<Device>-<n>`) and leases them exclusively via `flock(2)` so parallel test runs do not race on a single booted simulator. Run `xclane sim slim --all` (or configure `simPool.slimClones: true`) to disable background daemons inside managed clones for faster first-boot simulator startup.
 - **Disabling caching & avoiding mode mixing:** `--no-cache` (or `noCache: true` in MCP) forces `COMPILATION_CACHE_ENABLE_CACHING=NO`. Stick to one cache mode per repo (`--cache` vs default): switching modes in the same lane triggers a full rebuild and duplicates `DerivedData` outputs inside that lane. Use `--lane <n>` to pin a specific lane when needed (otherwise `xclane` prefers matching-mode warm lanes and waits briefly up to `warmLaneWaitSeconds` before falling back to a cold lane).
 - **Diagnostics:** Run `xclane status --json` to see held permits/lanes/simulators, `xclane doctor --env` to verify sanitized environment and toolchain paths, and `xclane doctor --profile` to inspect `build.db` slowest tasks and reclaimable `.xcbuilddata` directories.
-- **Hook bypass**: Set `XCLANE_HOOK=0` in the environment only if you need to temporarily disable the `PreToolUse`/`PostToolUse` hook.
+- **Storage limits & cleanup**: `xclane` caps dSYM cache growth (`dsymCacheLimitMB`, default `5120`), per-lane `CompilationCache.noindex` (`compilationCacheLimitMB`), and overall storage (`maxStorageGB`, default ~15% of disk clamped to `40...150 GB`), emits low-disk warnings (`lowDiskWarningGB` / `lowDiskWarningPercent`), counts APFS clones once in `xclane status --sizes`, and skips simulator dSYM caching unless `--include-simulator-dsyms` (`includeSimulatorDSYMs: true`) is passed. Use `xclane clean` (or `xclane_lanes(action: "clean")`) to wipe caches/lanes cleanly.
+- **Baselines & Hook opt-out**: Read-only `xcodebuild` commands (`-version`, `-showsdks`, `-list`, `-showBuildSettings`, `-showdestinations`) pass through the hook automatically. To measure a plain baseline against warm xclane builds, run `xclane bench -- <args>` or set `XCLANE_ALLOW_RAW_XCODEBUILD=1` on the command (logged to `<root>/raw-xcodebuild-optout.log`). Set `XCLANE_HOOK=0` in the environment only to disable the hook completely.

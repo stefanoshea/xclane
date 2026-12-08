@@ -773,6 +773,7 @@ public final class XCLaneMCPServer: @unchecked Sendable {
             simOS: arguments["simOS"]?.stringValue,
             shards: arguments["shards"]?.intValue,
             productsDir: arguments["productsDir"]?.stringValue,
+            includeSimulatorDSYMs: arguments["includeSimulatorDSYMs"]?.boolValue ?? false,
             stallTimeoutSeconds: arguments["stallTimeoutSeconds"]?.intValue,
             rawEnv: env
         )
@@ -888,6 +889,38 @@ public final class XCLaneMCPServer: @unchecked Sendable {
                 data: report,
                 summary: summaryText,
                 markdown: MCPMarkdownFormatter.formatHousekeeping(report, summary: summaryText),
+                isError: false
+            )
+        case "clean":
+            let cleanAll = arguments["all"]?.boolValue ?? false
+            let keepShared = arguments["keepShared"]?.boolValue ?? false
+            let confirmed = arguments["confirm"]?.boolValue ?? false
+            let force = arguments["force"]?.boolValue ?? false
+            let cleanReport = try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    do {
+                        let report = try Cleaner.clean(
+                            root: coordinator.root,
+                            config: coordinator.config,
+                            cwd: cwd,
+                            repoDir: cwd,
+                            all: cleanAll,
+                            keepShared: keepShared,
+                            confirmed: confirmed,
+                            force: force
+                        )
+                        continuation.resume(returning: report)
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+            let summaryText = "Cleaned \(cleanReport.removedLanes) lane(s); freed \(Housekeeping.formatByteSize(cleanReport.measuredFreedBytes))"
+            return makeStructuredToolResult(
+                tool: toolName,
+                data: cleanReport,
+                summary: summaryText,
+                markdown: MCPMarkdownFormatter.formatCleanReport(cleanReport, summary: summaryText),
                 isError: false
             )
         case "warm":
@@ -1775,6 +1808,7 @@ public final class XCLaneMCPServer: @unchecked Sendable {
                     "noSharedSDKCaches": prop("boolean", "Disable shared Apple SDK module and stat caches"),
                     "fastAgent": prop("boolean", "Skip dSYMs, debug dylib, stdlib copy & product validation"),
                     "productsDir": prop("string", "Clone built products and remapped dSYMs to this directory"),
+                    "includeSimulatorDSYMs": prop("boolean", "Include dSYM handout and caching for simulator builds"),
                     "background": prop("boolean", "Run asynchronously in the background and return a jobId immediately (poll with xclane_job). Set false to disable auto-backgrounding"),
                     "syncTimeoutSeconds": prop("integer", "Auto-background after N seconds when background is omitted (default: 90; 0 disables)"),
                 ]
@@ -1875,13 +1909,14 @@ public final class XCLaneMCPServer: @unchecked Sendable {
                 invokedMessage: "XCLane lanes updated",
                 properties: [
                     "cwd": prop("string", "Working directory inside the target git repo"),
-                    "action": prop("string", "Action to perform: list, remove, prune, or warm"),
+                    "action": prop("string", "Action to perform: list, remove, prune, clean, or warm"),
                     "lane": prop("integer", "Lane number to remove (action=remove) or warm (action=warm)"),
                     "count": prop("integer", "Maximum number of lanes to warm (action=warm, default: 1)"),
-                    "all": prop("boolean", "Remove all lanes (action=remove) or warm all eligible idle lanes (action=warm)"),
-                    "confirm": prop("boolean", "Confirm destructive lane removal"),
+                    "all": prop("boolean", "Remove all lanes (action=remove), clean all repos/caches (action=clean), or warm all eligible idle lanes (action=warm)"),
+                    "keepShared": prop("boolean", "With action=clean and all=true, retain shared-sdk caches"),
+                    "confirm": prop("boolean", "Confirm destructive lane removal or cache cleanup"),
                     "sizes": prop("boolean", "Include disk size calculation (action=list)"),
-                    "force": prop("boolean", "Re-warm lanes even if already warm at HEAD (action=warm)"),
+                    "force": prop("boolean", "Re-warm lanes even if already warm at HEAD (action=warm), or override active locks (action=clean)"),
                     "ifIdle": prop("boolean", "Skip warming if builds or Xcode GUI are active (action=warm)"),
                     "lowPriority": prop("boolean", "Throttle warming CPU/I/O with utility QoS (action=warm, default: true)"),
                     "waitSeconds": prop("integer", "Max seconds to wait for GUI yield/permit/lane (action=warm)"),

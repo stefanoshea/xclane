@@ -749,6 +749,14 @@ function renderStatusDashboard(root: HTMLElement, data: AnyRecord) {
   );
   card.appendChild(kpis);
 
+  if (Array.isArray(data.warnings) && data.warnings.length > 0) {
+    for (const w of data.warnings) {
+      const warnBox = el('div', 'alert warning');
+      warnBox.textContent = `⚠ ${String(w)}`;
+      card.appendChild(warnBox);
+    }
+  }
+
   const tabDefs = [
     { id: 'lanes', label: `Lanes (${lanes.length})` },
     { id: 'jobs', label: `Jobs${state.jobsCache ? ` (${state.jobsCache.length})` : ''}` },
@@ -919,9 +927,17 @@ function renderStatusDashboard(root: HTMLElement, data: AnyRecord) {
       card.appendChild(box);
     } else {
       const grid = el('div', 'kpi-grid');
-      grid.appendChild(makeKPI('Total', fmtBytes(st.totalPhysicalBytes)));
+      grid.appendChild(makeKPI(
+        'Total',
+        fmtBytes(st.totalPhysicalBytes),
+        st.sharedCloneSavingsBytes > 0 ? `APFS clones save ${fmtBytes(st.sharedCloneSavingsBytes)}` : undefined,
+      ));
       grid.appendChild(makeKPI('Lanes', fmtBytes(st.lanesPhysicalBytes)));
       grid.appendChild(makeKPI('Compilation Cache', fmtBytes(st.compilationCachePhysicalBytes)));
+      if ((st.laneCompilationCachePhysicalBytes ?? 0) > 0) {
+        grid.appendChild(makeKPI('Lane Xcode Cache', fmtBytes(st.laneCompilationCachePhysicalBytes)));
+      }
+      grid.appendChild(makeKPI('dSYM Cache', fmtBytes(st.dsymCachePhysicalBytes ?? 0)));
       grid.appendChild(makeKPI('Shared SDK Cache', fmtBytes(st.sharedSDKCachePhysicalBytes)));
       grid.appendChild(makeKPI('Simulators', fmtBytes(st.simulatorsPhysicalBytes)));
       grid.appendChild(makeKPI('Logs', fmtBytes(st.logsPhysicalBytes)));

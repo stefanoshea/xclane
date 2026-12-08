@@ -51,10 +51,12 @@ public enum SlotSelector {
     /// When `flavor != nil` (`xcodebuild`):
     /// - Tier 0: `sameWorktree && sameFlavor` (MRU first)
     /// - Tier 1: `!sameWorktree && state.head != nil && sameFlavor` (diffCount asc, unowned first, LRU asc)
-    /// - Tier 2: `sameWorktree && !sameFlavor` (`sameCoreFlavor` first, then MRU)
+    /// - Tier 2: `sameWorktree && !sameFlavor && samePlatform` (`sameCoreFlavor` first, then MRU)
     /// - Tier 3: Cold slot (`state.head == nil`) or unowned synced-only slot (`isUnowned && state.buildFlavor == nil`)
-    /// - Tier 4: Unowned warm slot (`isUnowned && state.head != nil && !sameFlavor`, diffCount asc, LRU asc)
-    /// - Tier 5: Active other-worktree warm slot (`!isUnowned && !sameWorktree && state.head != nil && !sameFlavor`)
+    /// - Tier 4: Owned synced-only slot (`!isUnowned && state.head != nil && state.buildFlavor == nil`)
+    /// - Tier 5: `sameWorktree && !sameFlavor && !samePlatform` (avoids mixing device/sim/watch products in one lane when a cold/matching lane exists)
+    /// - Tier 6: Cross-worktree warm different flavor, `samePlatform` (unowned/LRU)
+    /// - Tier 7: Cross-worktree warm different flavor, `!samePlatform` (unowned/LRU)
     ///
     /// When `flavor == nil` (`xclane run`):
     /// - Tier 0: `sameWorktree && state.buildFlavor == nil` (MRU)
@@ -122,24 +124,40 @@ public enum SlotSelector {
 
             let tier: Int
             let diffCount: Int
-            if let _ = flavor {
+            if let requestedFlavor = flavor {
+                let samePlatform: Bool = {
+                    guard let slotFamily = BuildFlavor.normalizedSDKFamily(state.buildFlavor?.destinationFamily),
+                          let reqFamily = BuildFlavor.normalizedSDKFamily(requestedFlavor.destinationFamily)
+                    else {
+                        return true
+                    }
+                    return slotFamily == reqFamily
+                }()
                 if sameWorktree && sameFlavor {
                     tier = 0
                     diffCount = 0
                 } else if !sameWorktree && state.head != nil && sameFlavor {
                     tier = 1
                     diffCount = trueDiffCount(for: state)
-                } else if sameWorktree {
+                } else if sameWorktree && state.buildFlavor != nil && samePlatform {
                     tier = 2
                     diffCount = 0
                 } else if state.head == nil || (isUnowned && state.buildFlavor == nil) {
                     tier = 3
                     diffCount = 0
-                } else if isUnowned {
-                    tier = 4
+                } else if state.buildFlavor == nil {
+                    tier = sameWorktree ? 2 : 4
+                    diffCount = sameWorktree ? 0 : trueDiffCount(for: state)
+                } else if sameWorktree {
+                    // Cross-platform mismatch on same worktree (e.g. iphoneos vs iphonesimulator)
+                    // yields to cold lanes (tier 3) so Build/Products does not accumulate mixed platforms.
+                    tier = 5
+                    diffCount = 0
+                } else if samePlatform {
+                    tier = 6
                     diffCount = trueDiffCount(for: state)
                 } else {
-                    tier = 5
+                    tier = 7
                     diffCount = trueDiffCount(for: state)
                 }
             } else {
@@ -215,7 +233,12 @@ public enum SlotSelector {
                 return compareByDiffAndLRU(lhs, rhs)
             case 3:
                 return lhs.slotNumber < rhs.slotNumber
-            case 4, 5:
+            case 4, 6, 7:
+                return compareByDiffAndLRU(lhs, rhs)
+            case 5:
+                if flavor != nil {
+                    return compareByMRU(lhs, rhs)
+                }
                 return compareByDiffAndLRU(lhs, rhs)
             default:
                 return lhs.slotNumber < rhs.slotNumber

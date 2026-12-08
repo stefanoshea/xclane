@@ -12,6 +12,34 @@ public struct BuildFlavor: Codable, Sendable, Equatable {
         "\(scheme ?? "")|\(configuration ?? "")|\(destinationFamily ?? "")|\(actionClass)|\(keySettingsHash)"
     }
 
+    public static func normalizedSDKFamily(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return nil }
+        switch trimmed {
+        case "ios simulator", "iphonesimulator":
+            return "iphonesimulator"
+        case "ios", "iphoneos":
+            return "iphoneos"
+        case "watchos simulator", "watchsimulator":
+            return "watchsimulator"
+        case "watchos":
+            return "watchos"
+        case "tvos simulator", "appletvsimulator":
+            return "appletvsimulator"
+        case "tvos", "appletvos":
+            return "appletvos"
+        case "visionos simulator", "xrsimulator":
+            return "xrsimulator"
+        case "visionos", "xros":
+            return "xros"
+        case "macos", "macosx", "mac catalyst", "maccatalyst":
+            return "macosx"
+        default:
+            return trimmed
+        }
+    }
+
     /// Treats `build` and `test` actions as compatible warm flavors when scheme, configuration,
     /// destination family, and key build settings match, avoiding false rebuild warnings when
     /// running `test` immediately after `build` in the same slot.
@@ -816,9 +844,15 @@ public enum XcodeBuildArgs {
         for part in value.split(separator: ",") {
             let trimmed = part.trimmingCharacters(in: .whitespaces)
             guard let eq = trimmed.firstIndex(of: "=") else { continue }
-            let key = String(trimmed[..<eq]).trimmingCharacters(in: .whitespaces)
+            let rawKey = String(trimmed[..<eq]).trimmingCharacters(in: .whitespaces)
             let val = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
-            result[key] = val
+            if rawKey.hasPrefix("generic/") {
+                let normalizedKey = String(rawKey.dropFirst("generic/".count))
+                result["generic"] = "1"
+                result[normalizedKey] = val
+            } else {
+                result[rawKey] = val
+            }
         }
         return result
     }

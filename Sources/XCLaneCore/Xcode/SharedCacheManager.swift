@@ -124,6 +124,26 @@ public enum SharedCacheManager {
         return nil
     }
 
+    public static func perLaneCompilationCacheLimitMB(config: UserConfig) -> Int {
+        guard config.compilationCacheLimitMB > 0 else {
+            return 0
+        }
+        if config.slots <= 1 {
+            return config.compilationCacheLimitMB
+        }
+        return max(1, config.compilationCacheLimitMB / config.slots)
+    }
+
+    public static func formatCompilationCacheLimit(_ limitMB: Int) -> String {
+        (limitMB % 1024 == 0) ? "\(limitMB / 1024)G" : "\(limitMB)M"
+    }
+
+    public static func laneCompilationCacheDir(for slot: SlotPaths) -> String {
+        URL(fileURLWithPath: slot.derivedData)
+            .appendingPathComponent("CompilationCache.noindex")
+            .path
+    }
+
     public static func injectCacheArgs(
         into args: [String],
         repo: RepoIdentity,
@@ -142,6 +162,10 @@ public enum SharedCacheManager {
             }
         }
 
+        let hasLimit = result.contains {
+            $0.hasPrefix("COMPILATION_CACHE_LIMIT_SIZE=") || $0.hasPrefix("COMPILATION_CACHE_LIMIT_PERCENT=")
+        }
+
         if disableCache {
             if !result.contains(where: { $0.hasPrefix("COMPILATION_CACHE_ENABLE_CACHING=") }) {
                 result.append("COMPILATION_CACHE_ENABLE_CACHING=NO")
@@ -158,14 +182,8 @@ public enum SharedCacheManager {
             if !hasCASPath {
                 result.append("COMPILATION_CACHE_CAS_PATH=\(repo.compilationCacheDir)")
             }
-            let hasLimit = result.contains {
-                $0.hasPrefix("COMPILATION_CACHE_LIMIT_SIZE=") || $0.hasPrefix("COMPILATION_CACHE_LIMIT_PERCENT=")
-            }
             if !hasLimit, config.compilationCacheLimitMB > 0 {
-                let limitValue = (config.compilationCacheLimitMB % 1024 == 0)
-                    ? "\(config.compilationCacheLimitMB / 1024)G"
-                    : "\(config.compilationCacheLimitMB)M"
-                result.append("COMPILATION_CACHE_LIMIT_SIZE=\(limitValue)")
+                result.append("COMPILATION_CACHE_LIMIT_SIZE=\(formatCompilationCacheLimit(config.compilationCacheLimitMB))")
             }
             let prefixSettings = [
                 "SWIFT_ENABLE_PREFIX_MAPPING",
@@ -180,6 +198,13 @@ public enum SharedCacheManager {
             }
             if let slotDir {
                 result = injectSlotPrefixMappings(into: result, slotDir: slotDir)
+            }
+        } else {
+            // Even when shared CAS is disabled, cap Xcode's own lane-local CompilationCache.noindex
+            // in case the project enables COMPILATION_CACHE_ENABLE_CACHING = YES in build settings.
+            let perLaneLimitMB = perLaneCompilationCacheLimitMB(config: config)
+            if !hasLimit, perLaneLimitMB > 0 {
+                result.append("COMPILATION_CACHE_LIMIT_SIZE=\(formatCompilationCacheLimit(perLaneLimitMB))")
             }
         }
 
@@ -509,11 +534,20 @@ public enum SharedCacheManager {
             return SourcePackagesBootstrapResult()
         }
 
-        guard let held = KernelLock.tryAcquire(
-            lockPath: repo.sourcePackagesSnapshotLockPath,
-            ownerPath: repo.sourcePackagesSnapshotOwnerPath,
-            label: "sp-snapshot-reader"
-        ) else {
+        var held: HeldLock? = nil
+        let deadline = Date().addingTimeInterval(5.0)
+        while Date() < deadline {
+            if let lock = KernelLock.tryAcquire(
+                lockPath: repo.sourcePackagesSnapshotLockPath,
+                ownerPath: repo.sourcePackagesSnapshotOwnerPath,
+                label: "sp-snapshot-reader"
+            ) {
+                held = lock
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        guard let held else {
             return SourcePackagesBootstrapResult()
         }
         defer { held.release() }
@@ -557,7 +591,7 @@ public enum SharedCacheManager {
     }
 
     private static func existingSourcePackageSubdirs(in rootURL: URL, fileManager fm: FileManager) -> [String] {
-        ["repositories", "checkouts", "artifacts"].filter { name in
+        ["repositories", "checkouts", "artifacts", "registry"].filter { name in
             var isDir: ObjCBool = false
             let path = rootURL.appendingPathComponent(name).path
             return fm.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
@@ -570,15 +604,22 @@ public enum SharedCacheManager {
         to targetSP: URL,
         fileManager fm: FileManager
     ) -> Bool {
-        var clonedAny = false
+        var createdPaths: [String] = []
         for name in subdirs {
             let srcPath = sourceSP.appendingPathComponent(name).path
             let dstPath = targetSP.appendingPathComponent(name).path
-            if !fm.fileExists(atPath: dstPath), Darwin.clonefile(srcPath, dstPath, 0) == 0 {
-                clonedAny = true
+            if fm.fileExists(atPath: dstPath) {
+                continue
             }
+            guard Darwin.clonefile(srcPath, dstPath, 0) == 0 else {
+                for partial in createdPaths {
+                    try? fm.removeItem(atPath: partial)
+                }
+                return false
+            }
+            createdPaths.append(dstPath)
         }
-        return clonedAny
+        return !createdPaths.isEmpty
     }
 
     private static func loadSnapshotMeta(at path: String) -> SourcePackagesSnapshotMeta? {

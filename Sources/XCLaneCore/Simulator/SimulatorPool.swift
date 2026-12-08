@@ -339,22 +339,34 @@ public struct SimulatorPool: Sendable {
         idleDays: Int? = nil,
         nowEpochMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     ) throws(XCLaneError) -> [String] {
+        try pruneWithLockMetrics(idleDays: idleDays, nowEpochMs: nowEpochMs).removedSimulators
+    }
+
+    @discardableResult
+    public func pruneWithLockMetrics(
+        idleDays: Int? = nil,
+        nowEpochMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) throws(XCLaneError) -> (removedSimulators: [String], prunedOrphanLocks: Int) {
         let days = idleDays ?? config.idleDays
         let cutoffMs = nowEpochMs - Int64(max(days, 0)) * 86_400_000
 
-        return try withRegistryLock { () throws(XCLaneError) -> [String] in
+        return try withRegistryLock { () throws(XCLaneError) -> (removedSimulators: [String], prunedOrphanLocks: Int) in
             var registry = loadRegistry()
-            guard !registry.simulators.isEmpty else {
-                return []
+            if registry.simulators.isEmpty {
+                let orphanLocks = pruneOrphanLocksLocked(registeredUDIDs: [])
+                return ([], orphanLocks)
             }
             let liveUDIDs = try? Set(simctl.listDevices().map(\.udid))
             var removed: [String] = []
             var kept: [RegistryEntry] = []
 
             for entry in registry.simulators {
+                let lp = lockPath(for: entry.udid)
+                let op = ownerPath(for: entry.udid)
                 if let liveUDIDs, !liveUDIDs.contains(entry.udid) {
-                    if !KernelLock.isHeld(lockPath: lockPath(for: entry.udid)) {
-                        try? FileManager.default.removeItem(atPath: ownerPath(for: entry.udid))
+                    if !KernelLock.isHeld(lockPath: lp) {
+                        try? FileManager.default.removeItem(atPath: op)
+                        try? FileManager.default.removeItem(atPath: lp)
                     }
                     removed.append(entry.udid)
                     continue
@@ -366,8 +378,6 @@ public struct SimulatorPool: Sendable {
                     continue
                 }
 
-                let lp = lockPath(for: entry.udid)
-                let op = ownerPath(for: entry.udid)
                 guard let held = KernelLock.tryAcquire(
                     lockPath: lp,
                     ownerPath: op,
@@ -378,12 +388,23 @@ public struct SimulatorPool: Sendable {
                     continue
                 }
 
-                defer { held.release() }
-                try? simctl.shutdown(udid: entry.udid)
+                var didDelete = false
                 do {
+                    try? simctl.shutdown(udid: entry.udid)
                     try simctl.delete(udid: entry.udid)
-                    removed.append(entry.udid)
+                    didDelete = true
                 } catch {
+                    didDelete = false
+                }
+                held.release()
+
+                if didDelete {
+                    if !KernelLock.isHeld(lockPath: lp) {
+                        try? FileManager.default.removeItem(atPath: op)
+                        try? FileManager.default.removeItem(atPath: lp)
+                    }
+                    removed.append(entry.udid)
+                } else {
                     // If delete failed, keep entry so it isn't orphaned in registry
                     kept.append(entry)
                 }
@@ -391,8 +412,63 @@ public struct SimulatorPool: Sendable {
 
             registry.simulators = kept
             saveRegistry(registry)
-            return removed
+            let orphanLocks = pruneOrphanLocksLocked(registeredUDIDs: Set(kept.map(\.udid)))
+            return (removed, orphanLocks)
         }
+    }
+
+    /// Removes `sim-<UDID>.lock` and `sim-<UDID>.owner.json` files whose UDID is not in
+    /// `registry.json` and is not currently locked by a live process.
+    @discardableResult
+    public func pruneOrphanLocks() -> Int {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: simulatorsDir) else {
+            return 0
+        }
+        return (try? withRegistryLock { () throws(XCLaneError) -> Int in
+            let registry = loadRegistry()
+            let registered = Set(registry.simulators.map(\.udid))
+            return pruneOrphanLocksLocked(registeredUDIDs: registered)
+        }) ?? 0
+    }
+
+    private func pruneOrphanLocksLocked(registeredUDIDs: Set<String>) -> Int {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(atPath: simulatorsDir) else {
+            return 0
+        }
+        var orphanUDIDs = Set<String>()
+        for name in entries where name.hasPrefix("sim-") {
+            if name.hasSuffix(".lock") {
+                let udid = String(name.dropFirst(4).dropLast(5))
+                if !udid.isEmpty && !registeredUDIDs.contains(udid) {
+                    orphanUDIDs.insert(udid)
+                }
+            } else if name.hasSuffix(".owner.json") {
+                let udid = String(name.dropFirst(4).dropLast(11))
+                if !udid.isEmpty && !registeredUDIDs.contains(udid) {
+                    orphanUDIDs.insert(udid)
+                }
+            }
+        }
+        var removedCount = 0
+        for udid in orphanUDIDs.sorted() {
+            let lp = lockPath(for: udid)
+            let op = ownerPath(for: udid)
+            guard !KernelLock.isHeld(lockPath: lp) else {
+                continue
+            }
+            var deletedForUDID = false
+            for path in [lp, op] where fm.fileExists(atPath: path) {
+                if (try? fm.removeItem(atPath: path)) != nil {
+                    deletedForUDID = true
+                }
+            }
+            if deletedForUDID {
+                removedCount += 1
+            }
+        }
+        return removedCount
     }
 
     // MARK: - Private

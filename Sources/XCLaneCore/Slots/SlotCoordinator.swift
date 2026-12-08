@@ -15,6 +15,7 @@ public struct SlotInfo: Codable, Sendable, Equatable {
     public let buildFlavor: BuildFlavor?
     public let dirtyCount: Int
     public let sizeBytes: Int64?
+    public let compilationCacheBytes: Int64?
 
     private enum CodingKeys: String, CodingKey {
         case slot = "lane"
@@ -31,6 +32,7 @@ public struct SlotInfo: Codable, Sendable, Equatable {
         case buildFlavor
         case dirtyCount
         case sizeBytes
+        case compilationCacheBytes
     }
 
     public init(
@@ -47,7 +49,8 @@ public struct SlotInfo: Codable, Sendable, Equatable {
         lastCacheEnabled: Bool? = nil,
         buildFlavor: BuildFlavor?,
         dirtyCount: Int,
-        sizeBytes: Int64? = nil
+        sizeBytes: Int64? = nil,
+        compilationCacheBytes: Int64? = nil
     ) {
         self.slot = slot
         self.busy = busy
@@ -63,6 +66,7 @@ public struct SlotInfo: Codable, Sendable, Equatable {
         self.buildFlavor = buildFlavor
         self.dirtyCount = dirtyCount
         self.sizeBytes = sizeBytes
+        self.compilationCacheBytes = compilationCacheBytes
     }
 }
 
@@ -74,10 +78,13 @@ public struct StorageBreakdown: Codable, Sendable, Equatable {
     public let sourcePackagesSnapshotPhysicalBytes: Int64
     public let dsymCachePhysicalBytes: Int64
     public let otherCachePhysicalBytes: Int64
+    public let laneCompilationCachePhysicalBytes: Int64
     public let sharedSDKCachePhysicalBytes: Int64
     public let logsPhysicalBytes: Int64
     public let simulatorsPhysicalBytes: Int64
     public let totalPhysicalBytes: Int64
+    public let totalApparentBytes: Int64
+    public let sharedCloneSavingsBytes: Int64
 
     private enum CodingKeys: String, CodingKey {
         case slotsPhysicalBytes = "lanesPhysicalBytes"
@@ -87,10 +94,13 @@ public struct StorageBreakdown: Codable, Sendable, Equatable {
         case sourcePackagesSnapshotPhysicalBytes
         case dsymCachePhysicalBytes
         case otherCachePhysicalBytes
+        case laneCompilationCachePhysicalBytes
         case sharedSDKCachePhysicalBytes
         case logsPhysicalBytes
         case simulatorsPhysicalBytes
         case totalPhysicalBytes
+        case totalApparentBytes
+        case sharedCloneSavingsBytes
     }
 
     public init(
@@ -101,9 +111,12 @@ public struct StorageBreakdown: Codable, Sendable, Equatable {
         sourcePackagesSnapshotPhysicalBytes: Int64 = 0,
         dsymCachePhysicalBytes: Int64 = 0,
         otherCachePhysicalBytes: Int64? = nil,
+        laneCompilationCachePhysicalBytes: Int64 = 0,
         sharedSDKCachePhysicalBytes: Int64 = 0,
         logsPhysicalBytes: Int64,
-        simulatorsPhysicalBytes: Int64
+        simulatorsPhysicalBytes: Int64,
+        totalApparentBytes: Int64? = nil,
+        sharedCloneSavingsBytes: Int64 = 0
     ) {
         self.slotsPhysicalBytes = slotsPhysicalBytes
         self.cachePhysicalBytes = cachePhysicalBytes
@@ -116,10 +129,14 @@ public struct StorageBreakdown: Codable, Sendable, Equatable {
             + sourcePackagesSnapshotPhysicalBytes
             + dsymCachePhysicalBytes
         self.otherCachePhysicalBytes = otherCachePhysicalBytes ?? max(0, cachePhysicalBytes - knownCache)
+        self.laneCompilationCachePhysicalBytes = laneCompilationCachePhysicalBytes
         self.sharedSDKCachePhysicalBytes = sharedSDKCachePhysicalBytes
         self.logsPhysicalBytes = logsPhysicalBytes
         self.simulatorsPhysicalBytes = simulatorsPhysicalBytes
-        self.totalPhysicalBytes = slotsPhysicalBytes + cachePhysicalBytes + sharedSDKCachePhysicalBytes + logsPhysicalBytes + simulatorsPhysicalBytes
+        let uniqueTotal = slotsPhysicalBytes + cachePhysicalBytes + sharedSDKCachePhysicalBytes + logsPhysicalBytes + simulatorsPhysicalBytes
+        self.totalPhysicalBytes = uniqueTotal
+        self.totalApparentBytes = totalApparentBytes ?? uniqueTotal
+        self.sharedCloneSavingsBytes = sharedCloneSavingsBytes
     }
 }
 
@@ -134,6 +151,8 @@ public struct StatusReport: Codable, Sendable, Equatable {
     public let slots: [SlotInfo]
     public let simulators: [ManagedSimulatorInfo]
     public let storage: StorageBreakdown?
+    public let diskSpace: DiskSpaceInfo?
+    public let warnings: [String]
 
     private enum CodingKeys: String, CodingKey {
         case root
@@ -146,6 +165,8 @@ public struct StatusReport: Codable, Sendable, Equatable {
         case slots = "lanes"
         case simulators
         case storage
+        case diskSpace
+        case warnings
     }
 
     public init(
@@ -158,7 +179,9 @@ public struct StatusReport: Codable, Sendable, Equatable {
         knownRepos: [String]? = nil,
         slots: [SlotInfo],
         simulators: [ManagedSimulatorInfo],
-        storage: StorageBreakdown? = nil
+        storage: StorageBreakdown? = nil,
+        diskSpace: DiskSpaceInfo? = nil,
+        warnings: [String] = []
     ) {
         self.root = root
         self.maxConcurrent = maxConcurrent
@@ -170,6 +193,8 @@ public struct StatusReport: Codable, Sendable, Equatable {
         self.slots = slots
         self.simulators = simulators
         self.storage = storage
+        self.diskSpace = diskSpace
+        self.warnings = warnings
     }
 }
 
@@ -357,6 +382,7 @@ public struct XcodeBuildRunRequest: Sendable {
     public let shards: Int?
     public let lowPriority: Bool
     public let productsDir: String?
+    public let includeSimulatorDSYMs: Bool
     public let stallTimeoutSeconds: Int?
     public let rawEnv: [String: String]
 
@@ -379,6 +405,7 @@ public struct XcodeBuildRunRequest: Sendable {
         shards: Int? = nil,
         lowPriority: Bool = false,
         productsDir: String? = nil,
+        includeSimulatorDSYMs: Bool = false,
         stallTimeoutSeconds: Int? = nil,
         rawEnv: [String: String] = ProcessInfo.processInfo.environment
     ) {
@@ -400,6 +427,7 @@ public struct XcodeBuildRunRequest: Sendable {
         self.shards = shards
         self.lowPriority = lowPriority
         self.productsDir = productsDir
+        self.includeSimulatorDSYMs = includeSimulatorDSYMs
         self.stallTimeoutSeconds = stallTimeoutSeconds
         self.rawEnv = rawEnv
     }
@@ -560,7 +588,12 @@ public struct SlotCoordinator: Sendable {
         let effectiveWait = request.waitSeconds ?? config.waitSeconds
         let shouldYield = !request.noYield && config.yieldToXcodeGUI
 
-        // 1) Daily housekeeping sweep
+        // 1) Daily housekeeping sweep + low-disk check
+        if let diskInfo = Housekeeping.checkDiskSpace(at: root, config: config),
+           let warning = diskInfo.lowDiskWarning
+        {
+            onStatus?("⚠️ \(warning)")
+        }
         let didResetCache = await runDailySweepAndReport(
             repo: repo,
             reportCacheEvents: currentCacheEnabled,
@@ -712,14 +745,21 @@ public struct SlotCoordinator: Sendable {
 
         // 6) Bootstrap shared SourcePackages, inject shared cache args, acquire simulator lease
         let hasExplicitClonedSourcePackages = SharedCacheManager.hasExplicitClonedSourcePackagesDirPath(in: rewritten.args)
-        let bootstrapResult = hasExplicitClonedSourcePackages
-            ? SourcePackagesBootstrapResult()
-            : SharedCacheManager.bootstrapSourcePackagesIfNeeded(
-                repo: repo,
-                targetSlot: slotPaths,
-                slotCount: config.slots,
-                containerRelPath: rewritten.containerRelativePath
-            )
+        let bootstrapResult: SourcePackagesBootstrapResult
+        if hasExplicitClonedSourcePackages {
+            bootstrapResult = SourcePackagesBootstrapResult()
+        } else {
+            let slotCount = config.slots
+            let containerRelPath = rewritten.containerRelativePath
+            bootstrapResult = try await Self.runBlockingOffPool {
+                SharedCacheManager.bootstrapSourcePackagesIfNeeded(
+                    repo: repo,
+                    targetSlot: slotPaths,
+                    slotCount: slotCount,
+                    containerRelPath: containerRelPath
+                )
+            }.get()
+        }
         if bootstrapResult.bootstrapped, let desc = bootstrapResult.sourceDescription {
             onStatus?("Lane \(slotPaths.n): bootstrapped SourcePackages from \(desc)")
         }
@@ -1071,47 +1111,45 @@ public struct SlotCoordinator: Sendable {
 
         var handedOutProducts: [String] = []
         if processOut.exitCode == 0 {
+            let includeDSYMs = shouldIncludeDSYMs(rewritten: rewritten, includeSimulatorDSYMs: request.includeSimulatorDSYMs)
             if let productsDir = request.productsDir {
                 let dest = resolvePath(productsDir, against: request.cwd)
-                if let cloned = try? ProductHandout.cloneProducts(derivedData: slotPaths.derivedData, destination: dest) {
-                    handedOutProducts.append(contentsOf: cloned)
-                    ProductHandout.embedDebugSymbols(
-                        productsDir: dest,
-                        slotSrc: slotPaths.src,
-                        worktree: repo.worktree,
-                        dsymCacheDir: repo.dsymCacheDir
-                    )
-                }
+                handedOutProducts.append(contentsOf: handOutProducts(
+                    from: URL(fileURLWithPath: slotPaths.derivedData).appendingPathComponent("Build/Products").path,
+                    to: dest,
+                    useCloneProducts: true,
+                    derivedData: slotPaths.derivedData,
+                    slotSrc: slotPaths.src,
+                    repo: repo,
+                    includeDSYMs: includeDSYMs
+                ))
             }
             if let ddAsked = rewritten.derivedDataAsked {
                 let destProducts = URL(fileURLWithPath: ddAsked)
                     .appendingPathComponent("Build")
                     .appendingPathComponent("Products")
                     .path
-                if let cloned = try? ProductHandout.cloneProducts(
+                handedOutProducts.append(contentsOf: handOutProducts(
+                    from: URL(fileURLWithPath: slotPaths.derivedData).appendingPathComponent("Build/Products").path,
+                    to: destProducts,
+                    useCloneProducts: true,
                     derivedData: slotPaths.derivedData,
-                    destination: destProducts
-                ) {
-                    handedOutProducts.append(contentsOf: cloned)
-                    ProductHandout.embedDebugSymbols(
-                        productsDir: destProducts,
-                        slotSrc: slotPaths.src,
-                        worktree: repo.worktree,
-                        dsymCacheDir: repo.dsymCacheDir
-                    )
-                }
+                    slotSrc: slotPaths.src,
+                    repo: repo,
+                    includeDSYMs: includeDSYMs
+                ))
             }
             for mapping in rewritten.handOut {
-                if FileManager.default.fileExists(atPath: mapping.from),
-                   let merged = try? ProductHandout.mergeProducts(from: mapping.from, to: mapping.to)
-                {
-                    handedOutProducts.append(contentsOf: merged)
-                    ProductHandout.embedDebugSymbols(
-                        productsDir: mapping.to,
+                if FileManager.default.fileExists(atPath: mapping.from) {
+                    handedOutProducts.append(contentsOf: handOutProducts(
+                        from: mapping.from,
+                        to: mapping.to,
+                        useCloneProducts: false,
+                        derivedData: slotPaths.derivedData,
                         slotSrc: slotPaths.src,
-                        worktree: repo.worktree,
-                        dsymCacheDir: repo.dsymCacheDir
-                    )
+                        repo: repo,
+                        includeDSYMs: includeDSYMs
+                    ))
                 }
             }
         }
@@ -1369,63 +1407,148 @@ public struct SlotCoordinator: Sendable {
         let guiWatcher = XcodeGUIWatcher(root: root, config: config)
         let guiStatus = await guiWatcher.status(sampleProcessCPU: false)
 
-        let repo = try? GitClient.resolveRepo(from: cwd, root: root)
-        let slots: [SlotInfo]
-        if let repo {
-            slots = (try? listSlots(for: repo, sizes: sizes)) ?? []
-        } else {
-            slots = []
-        }
-
-        let simPool = SimulatorPool(root: root, config: config.simPool, simctl: simctl)
-        let sims = (try? simPool.list()) ?? []
-
-        let storage: StorageBreakdown?
-        if sizes {
-            let slotsBytes = slots.compactMap(\.sizeBytes).reduce(0, +)
-            let cacheBytes = repo.flatMap { Housekeeping.directoryPhysicalSizeBytes(at: $0.cacheDir) } ?? 0
-            let compilationCacheBytes = repo.flatMap { Housekeeping.directoryPhysicalSizeBytes(at: $0.compilationCacheDir) } ?? 0
-            let packageCacheBytes = repo.flatMap { Housekeeping.directoryPhysicalSizeBytes(at: $0.packageCacheDir) } ?? 0
-            let sourcePackagesSnapshotBytes = repo.flatMap { Housekeeping.directoryPhysicalSizeBytes(at: $0.sourcePackagesSnapshotDir) } ?? 0
-            let dsymCacheBytes = repo.flatMap { Housekeeping.directoryPhysicalSizeBytes(at: $0.dsymCacheDir) } ?? 0
-            let logsBytes = repo.flatMap { Housekeeping.directoryPhysicalSizeBytes(at: $0.logsDir) } ?? 0
-            let devicesRoot = URL(fileURLWithPath: XCLaneLayout.effectiveHome())
-                .appendingPathComponent("Library/Developer/CoreSimulator/Devices")
-            let simsBytes = sims.reduce(Int64(0)) { acc, sim in
-                let simDir = devicesRoot.appendingPathComponent(sim.udid).path
-                return acc + (Housekeeping.directoryPhysicalSizeBytes(at: simDir) ?? 0)
+        let coordinator = self
+        let snapshot = try? await Self.runBlockingOffPool { () -> StatusReport in
+            let repo = try? GitClient.resolveRepo(from: cwd, root: coordinator.root)
+            // Always fetch slot metadata without sizes first so APFSStorageAccounting walks each lane once.
+            var slots: [SlotInfo] = if let repo {
+                (try? coordinator.listSlots(for: repo, sizes: false)) ?? []
+            } else {
+                []
             }
-            let sharedSDKBytes = Housekeeping.directoryPhysicalSizeBytes(
-                at: XCLaneLayout.sharedSDKCachesDir(root: root)
-            ) ?? 0
-            storage = StorageBreakdown(
-                slotsPhysicalBytes: slotsBytes,
-                cachePhysicalBytes: cacheBytes,
-                compilationCachePhysicalBytes: compilationCacheBytes,
-                packageCachePhysicalBytes: packageCacheBytes,
-                sourcePackagesSnapshotPhysicalBytes: sourcePackagesSnapshotBytes,
-                dsymCachePhysicalBytes: dsymCacheBytes,
-                sharedSDKCachePhysicalBytes: sharedSDKBytes,
-                logsPhysicalBytes: logsBytes,
-                simulatorsPhysicalBytes: simsBytes
+
+            let simPool = SimulatorPool(root: coordinator.root, config: coordinator.config.simPool, simctl: coordinator.simctl)
+            let sims = (try? simPool.list()) ?? []
+            let diskSpace = Housekeeping.checkDiskSpace(at: coordinator.root, config: coordinator.config)
+            let warnings: [String] = diskSpace?.lowDiskWarning.map { [$0] } ?? []
+
+            let storage: StorageBreakdown?
+            if sizes {
+                var buckets: [APFSStorageAccounting.BucketInput] = []
+                if let repo {
+                    for slot in slots {
+                        buckets.append(.init(key: "lane:\(slot.slot)", path: repo.slotPaths(slot.slot).dir))
+                    }
+                    buckets.append(.init(key: "cache:compilation", path: repo.compilationCacheDir))
+                    buckets.append(.init(key: "cache:packages", path: repo.packageCacheDir))
+                    buckets.append(.init(key: "cache:snapshot", path: repo.sourcePackagesSnapshotDir))
+                    buckets.append(.init(key: "cache:dsym", path: repo.dsymCacheDir))
+                    buckets.append(.init(
+                        key: "cache:other",
+                        path: repo.cacheDir,
+                        excludingSubpaths: [
+                            repo.compilationCacheDir,
+                            repo.packageCacheDir,
+                            repo.sourcePackagesSnapshotDir,
+                            repo.dsymCacheDir,
+                        ]
+                    ))
+                    buckets.append(.init(key: "logs", path: repo.logsDir))
+                }
+                buckets.append(.init(key: "sharedSDK", path: XCLaneLayout.sharedSDKCachesDir(root: coordinator.root)))
+                let devicesRoot = URL(fileURLWithPath: XCLaneLayout.coreSimulatorDevicesDir())
+                for sim in sims {
+                    buckets.append(.init(
+                        key: "sim:\(sim.udid)",
+                        path: devicesRoot.appendingPathComponent(sim.udid).path
+                    ))
+                }
+
+                let measurement = APFSStorageAccounting.measure(buckets: buckets)
+                let fm = FileManager.default
+                var laneCasTotal: Int64 = 0
+                if let repo {
+                    slots = slots.map { slot in
+                        let paths = repo.slotPaths(slot.slot)
+                        let dirExists = fm.fileExists(atPath: paths.dir)
+                        let uniqueLaneBytes: Int64? = dirExists ? (measurement.uniqueByBucket["lane:\(slot.slot)"] ?? 0) : nil
+                        let laneCasDir = SharedCacheManager.laneCompilationCacheDir(for: paths)
+                        let laneCasBytes = APFSStorageAccounting.measureDirectory(at: laneCasDir)?.uniqueBytes
+                        if let laneCasBytes {
+                            laneCasTotal += laneCasBytes
+                        }
+                        return SlotInfo(
+                            slot: slot.slot,
+                            busy: slot.busy,
+                            status: slot.status,
+                            holder: slot.holder,
+                            source: slot.source,
+                            sourceMissing: slot.sourceMissing,
+                            head: slot.head,
+                            usedAtEpochMs: slot.usedAtEpochMs,
+                            lastBuiltAtEpochMs: slot.lastBuiltAtEpochMs,
+                            lastCommandSeconds: slot.lastCommandSeconds,
+                            lastCacheEnabled: slot.lastCacheEnabled,
+                            buildFlavor: slot.buildFlavor,
+                            dirtyCount: slot.dirtyCount,
+                            sizeBytes: uniqueLaneBytes,
+                            compilationCacheBytes: laneCasBytes
+                        )
+                    }
+                }
+
+                let slotsBytes = slots.compactMap(\.sizeBytes).reduce(0, +)
+                let compilationCacheBytes = measurement.uniqueByBucket["cache:compilation"] ?? 0
+                let packageCacheBytes = measurement.uniqueByBucket["cache:packages"] ?? 0
+                let sourcePackagesSnapshotBytes = measurement.uniqueByBucket["cache:snapshot"] ?? 0
+                let dsymCacheBytes = measurement.uniqueByBucket["cache:dsym"] ?? 0
+                let otherCacheBytes = measurement.uniqueByBucket["cache:other"] ?? 0
+                let cacheBytes = compilationCacheBytes
+                    + packageCacheBytes
+                    + sourcePackagesSnapshotBytes
+                    + dsymCacheBytes
+                    + otherCacheBytes
+                let logsBytes = measurement.uniqueByBucket["logs"] ?? 0
+                let simsBytes = sims.reduce(Int64(0)) { acc, sim in
+                    acc + (measurement.uniqueByBucket["sim:\(sim.udid)"] ?? 0)
+                }
+                let sharedSDKBytes = measurement.uniqueByBucket["sharedSDK"] ?? 0
+                storage = StorageBreakdown(
+                    slotsPhysicalBytes: slotsBytes,
+                    cachePhysicalBytes: cacheBytes,
+                    compilationCachePhysicalBytes: compilationCacheBytes,
+                    packageCachePhysicalBytes: packageCacheBytes,
+                    sourcePackagesSnapshotPhysicalBytes: sourcePackagesSnapshotBytes,
+                    dsymCachePhysicalBytes: dsymCacheBytes,
+                    otherCachePhysicalBytes: otherCacheBytes,
+                    laneCompilationCachePhysicalBytes: laneCasTotal,
+                    sharedSDKCachePhysicalBytes: sharedSDKBytes,
+                    logsPhysicalBytes: logsBytes,
+                    simulatorsPhysicalBytes: simsBytes,
+                    totalApparentBytes: measurement.totalApparentBytes,
+                    sharedCloneSavingsBytes: measurement.sharedCloneSavingsBytes
+                )
+            } else {
+                storage = nil
+            }
+
+            let knownRepos: [String]? = (repo == nil) ? Housekeeping.listKnownRepos(in: coordinator.root) : nil
+
+            return StatusReport(
+                root: coordinator.root,
+                maxConcurrent: coordinator.config.maxConcurrent,
+                configuredSlots: coordinator.config.slots,
+                activePermits: permits,
+                gui: guiStatus,
+                repoWorktree: repo?.worktree,
+                knownRepos: knownRepos,
+                slots: slots,
+                simulators: sims,
+                storage: storage,
+                diskSpace: diskSpace,
+                warnings: warnings
             )
-        } else {
-            storage = nil
-        }
+        }.get()
 
-        let knownRepos: [String]? = (repo == nil) ? Housekeeping.listKnownRepos(in: root) : nil
-
-        return StatusReport(
+        return snapshot ?? StatusReport(
             root: root,
             maxConcurrent: config.maxConcurrent,
             configuredSlots: config.slots,
             activePermits: permits,
             gui: guiStatus,
-            repoWorktree: repo?.worktree,
-            knownRepos: knownRepos,
-            slots: slots,
-            simulators: sims,
-            storage: storage
+            repoWorktree: nil,
+            slots: [],
+            simulators: []
         )
     }
 
@@ -1446,6 +1569,9 @@ public struct SlotCoordinator: Sendable {
             let holder = busy ? KernelLock.holder(lockPath: paths.lock, ownerPath: paths.owner) : nil
             let sourceMissing = state.source.map { !$0.isEmpty && !fm.fileExists(atPath: $0) } ?? false
             let sizeBytes: Int64? = sizes ? Housekeeping.directoryPhysicalSizeBytes(at: paths.dir) : nil
+            let laneCasBytes: Int64? = sizes
+                ? APFSStorageAccounting.measureDirectory(at: SharedCacheManager.laneCompilationCacheDir(for: paths))?.uniqueBytes
+                : nil
 
             return SlotInfo(
                 slot: n,
@@ -1460,7 +1586,8 @@ public struct SlotCoordinator: Sendable {
                 lastCacheEnabled: state.lastCacheEnabled,
                 buildFlavor: state.buildFlavor,
                 dirtyCount: state.dirtyPaths.count,
-                sizeBytes: sizeBytes
+                sizeBytes: sizeBytes,
+                compilationCacheBytes: laneCasBytes
             )
         }
     }
@@ -2184,6 +2311,19 @@ public struct SlotCoordinator: Sendable {
         let sweepReport = (try? await Self.runBlockingOffPool {
             Housekeeping.sweepIfDue(root: rootPath, config: cfg)
         }.get()) ?? nil
+        // Enforce total storage cap even when daily housekeeping was skipped within 24h.
+        if sweepReport == nil,
+           let limitBytes = Housekeeping.effectiveMaxStorageBytes(root: rootPath, config: cfg)
+        {
+            let eviction = try? await Self.runBlockingOffPool {
+                Housekeeping.enforceStorageLimit(root: rootPath, config: cfg, limitBytes: limitBytes)
+            }.get()
+            if let eviction, !eviction.evictedSlots.isEmpty {
+                onStatus?(
+                    "Storage cap enforced: cleared DerivedData on \(eviction.evictedSlots.joined(separator: ", ")) (\(Housekeeping.formatByteSize(eviction.reclaimedBytes)) reclaimed)"
+                )
+            }
+        }
         guard reportCacheEvents else { return false }
         let normRepoDir = URL(fileURLWithPath: repo.dir).standardizedFileURL.path
         let resolvedRepoDir = URL(fileURLWithPath: repo.dir).resolvingSymlinksInPath().standardizedFileURL.path
@@ -2679,16 +2819,17 @@ public struct SlotCoordinator: Sendable {
 
         var handedOutProducts: [String] = []
         if allShardsOK, let productsDir = request.productsDir {
+            let includeDSYMs = shouldIncludeDSYMs(rewritten: rewritten, includeSimulatorDSYMs: request.includeSimulatorDSYMs)
             let dest = resolvePath(productsDir, against: request.cwd)
-            if let cloned = try? ProductHandout.cloneProducts(derivedData: slotPaths.derivedData, destination: dest) {
-                handedOutProducts.append(contentsOf: cloned)
-                ProductHandout.embedDebugSymbols(
-                    productsDir: dest,
-                    slotSrc: slotPaths.src,
-                    worktree: repo.worktree,
-                    dsymCacheDir: repo.dsymCacheDir
-                )
-            }
+            handedOutProducts.append(contentsOf: handOutProducts(
+                from: URL(fileURLWithPath: slotPaths.derivedData).appendingPathComponent("Build/Products").path,
+                to: dest,
+                useCloneProducts: true,
+                derivedData: slotPaths.derivedData,
+                slotSrc: slotPaths.src,
+                repo: repo,
+                includeDSYMs: includeDSYMs
+            ))
         }
         let endTime = Date()
 
@@ -2985,5 +3126,67 @@ public struct SlotCoordinator: Sendable {
             }
         }
         return nil
+    }
+
+    private func shouldIncludeDSYMs(
+        rewritten: RewrittenXcodeBuildArgs,
+        includeSimulatorDSYMs: Bool
+    ) -> Bool {
+        let isSimulator = rewritten.flavor.destinationFamily?
+            .localizedCaseInsensitiveContains("simulator") == true
+        return !isSimulator || includeSimulatorDSYMs || config.includeSimulatorDSYMs
+    }
+
+    private func handOutProducts(
+        from sourceDir: String,
+        to destinationDir: String,
+        useCloneProducts: Bool,
+        derivedData: String,
+        slotSrc: String,
+        repo: RepoIdentity,
+        includeDSYMs: Bool
+    ) -> [String] {
+        let copied: [String]?
+        if useCloneProducts {
+            copied = try? ProductHandout.cloneProducts(
+                derivedData: derivedData,
+                destination: destinationDir,
+                skipDSYMs: !includeDSYMs
+            )
+        } else {
+            copied = try? ProductHandout.mergeProducts(
+                from: sourceDir,
+                to: destinationDir,
+                skipDSYMs: !includeDSYMs
+            )
+        }
+        guard let copied else { return [] }
+        if includeDSYMs {
+            embedDebugSymbolsIfAllowed(
+                productsDir: destinationDir,
+                slotSrc: slotSrc,
+                repo: repo
+            )
+        }
+        return copied
+    }
+
+    private func embedDebugSymbolsIfAllowed(
+        productsDir: String,
+        slotSrc: String,
+        repo: RepoIdentity
+    ) {
+        ProductHandout.embedDebugSymbols(
+            productsDir: productsDir,
+            slotSrc: slotSrc,
+            worktree: repo.worktree,
+            dsymCacheDir: repo.dsymCacheDir
+        )
+        _ = Housekeeping.pruneStaleDSYMsWithMetrics(
+            in: repo.dsymCacheDir,
+            maxAgeDays: max(config.slotIdleDays, 14),
+            limitMB: config.dsymCacheLimitMB,
+            now: Date()
+        )
     }
 }

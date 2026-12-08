@@ -80,6 +80,8 @@ def eval_cli_surface(xclane_bin: str, sandbox: Path) -> tuple[bool, str]:
         ["doctor", "--help"],
         ["lanes", "--help"],
         ["lanes", "warm", "--help"],
+        ["clean", "--help"],
+        ["bench", "--help"],
         ["slots", "--help"],
         ["gui-lock", "--help"],
         ["plugin", "--help"],
@@ -491,7 +493,47 @@ def eval_hook_contract(xclane_bin: str, hook_path: Path, sandbox: Path) -> tuple
     if json.loads(run([xclane_bin, "gui-lock", "status", "--json"], env=env).stdout)["data"]["busy"]:
         return False, "Hook did not release gui-lock on mcp__xcode__BuildProject PostToolUse"
 
-    return True, "All 8 Antigravity, Claude Code & Codex hook checks passed"
+    # 9. Shell-aware tokenization: allow quoted text & read-only xcodebuild flags, deny env/compound raw xcodebuild with accurate suggestion, allow opt-out
+    for allowed_cmd in (
+        "pgrep -fl 'xclane xcodebuild|xcodebuild .*App.xcworkspace' | grep -v pgrep",
+        "sysctl -n hw.ncpu; xcodebuild -version | head -2",
+        'echo "xcodebuild"',
+        "xcodebuild -list -scheme App",
+        "xcodebuild -showBuildSettings -scheme App",
+        "xcodebuild -showdestinations -scheme App",
+        "xcodebuild -showsdks",
+    ):
+        r_ok = invoke({
+            "hook_event_name": "PreToolUse", "cwd": str(wt1), "tool_use_id": "tu-allow",
+            "tool_name": "Bash", "tool_input": {"command": allowed_cmd},
+        })
+        if r_ok.returncode != 0 or r_ok.stdout != "":
+            return False, f"Command should have been allowed ({allowed_cmd}): {r_ok.stdout!r}"
+
+    for raw_cmd, expected_sugg in (
+        ("cd x && xcodebuild build", "cd x && xclane xcodebuild build"),
+        ("env FOO=1 xcodebuild test", "env FOO=1 xclane xcodebuild test"),
+        ("xcrun xcodebuild -scheme App build", "xclane xcodebuild -scheme App build"),
+    ):
+        r_blk = invoke({
+            "hook_event_name": "PreToolUse", "cwd": str(wt1), "tool_use_id": "tu-deny",
+            "tool_name": "Bash", "tool_input": {"command": raw_cmd},
+        })
+        d_blk = json.loads(r_blk.stdout).get("hookSpecificOutput") or {}
+        if d_blk.get("permissionDecision") != "deny" or expected_sugg not in d_blk.get("permissionDecisionReason", ""):
+            return False, f"Command ({raw_cmd}) missing expected suggestion ({expected_sugg}): {r_blk.stdout!r}"
+
+    r_optout = invoke({
+        "hook_event_name": "PreToolUse", "cwd": str(wt1), "tool_use_id": "tu-optout",
+        "tool_name": "Bash", "tool_input": {"command": "XCLANE_ALLOW_RAW_XCODEBUILD=1 xcodebuild -scheme App build"},
+    })
+    if r_optout.returncode != 0 or r_optout.stdout != "":
+        return False, f"Opt-out env var did not allow raw xcodebuild: {r_optout.stdout!r}"
+    optout_log = Path(env["XCLANE_HOME"]) / "raw-xcodebuild-optout.log"
+    if not optout_log.is_file():
+        return False, "Opt-out log raw-xcodebuild-optout.log was not created"
+
+    return True, "All 9 Antigravity, Claude Code & Codex hook checks (incl. shell tokenization & opt-out) passed"
 
 
 def eval_multi_client_install(xclane_bin: str, hook_path: Path, sandbox: Path) -> tuple[bool, str]:

@@ -33,6 +33,37 @@ public struct RepoCompilationCacheSweep: Codable, Sendable, Equatable {
     }
 }
 
+public struct RetainedStorageItem: Codable, Sendable, Equatable {
+    public let label: String
+    public let bytes: Int64
+    public let reason: String
+
+    public init(label: String, bytes: Int64, reason: String) {
+        self.label = label
+        self.bytes = bytes
+        self.reason = reason
+    }
+}
+
+public struct DiskSpaceInfo: Codable, Sendable, Equatable {
+    public let availableBytes: Int64
+    public let totalBytes: Int64
+    public let freePercent: Double
+    public let lowDiskWarning: String?
+
+    public init(
+        availableBytes: Int64,
+        totalBytes: Int64,
+        freePercent: Double,
+        lowDiskWarning: String? = nil
+    ) {
+        self.availableBytes = availableBytes
+        self.totalBytes = totalBytes
+        self.freePercent = freePercent
+        self.lowDiskWarning = lowDiskWarning
+    }
+}
+
 public struct HousekeepingReport: Codable, Sendable, Equatable {
     public let removedOrphanRepos: [String]
     public let expiredSlots: [String]
@@ -40,13 +71,25 @@ public struct HousekeepingReport: Codable, Sendable, Equatable {
     public let prunedDerivedDataSlots: [String]
     public let rotatedLogs: Int
     public let prunedSimulators: [String]
+    public let prunedSimulatorLocks: Int
     public let prunedCacheItems: Int
+    public let prunedDSYMCount: Int
+    public let reclaimedDSYMBytes: Int64
     public let compilationCacheBytesBefore: Int64
     public let compilationCacheBytesAfter: Int64
     public let compilationCacheReset: Bool
     public let compilationCacheDetails: [RepoCompilationCacheSweep]
+    public let laneCompilationCacheBytesBefore: Int64
+    public let laneCompilationCacheBytesAfter: Int64
+    public let laneCompilationCacheReset: Bool
     public let prunedXCBuildDataCount: Int
     public let reclaimedXCBuildDataBytes: Int64
+    public let prunedProductDirs: [String]
+    public let reclaimedProductDirBytes: Int64
+    public let evictedStorageLimitSlots: [String]
+    public let reclaimedStorageLimitBytes: Int64
+    public let keptItems: [RetainedStorageItem]
+    public let diskSpace: DiskSpaceInfo?
 
     private enum CodingKeys: String, CodingKey {
         case removedOrphanRepos
@@ -55,13 +98,25 @@ public struct HousekeepingReport: Codable, Sendable, Equatable {
         case prunedDerivedDataSlots = "prunedDerivedDataLanes"
         case rotatedLogs
         case prunedSimulators
+        case prunedSimulatorLocks
         case prunedCacheItems
+        case prunedDSYMCount
+        case reclaimedDSYMBytes
         case compilationCacheBytesBefore
         case compilationCacheBytesAfter
         case compilationCacheReset
         case compilationCacheDetails
+        case laneCompilationCacheBytesBefore
+        case laneCompilationCacheBytesAfter
+        case laneCompilationCacheReset
         case prunedXCBuildDataCount
         case reclaimedXCBuildDataBytes
+        case prunedProductDirs
+        case reclaimedProductDirBytes
+        case evictedStorageLimitSlots = "evictedStorageLimitLanes"
+        case reclaimedStorageLimitBytes
+        case keptItems
+        case diskSpace
     }
 
     public init(
@@ -71,13 +126,25 @@ public struct HousekeepingReport: Codable, Sendable, Equatable {
         prunedDerivedDataSlots: [String] = [],
         rotatedLogs: Int = 0,
         prunedSimulators: [String] = [],
+        prunedSimulatorLocks: Int = 0,
         prunedCacheItems: Int = 0,
+        prunedDSYMCount: Int = 0,
+        reclaimedDSYMBytes: Int64 = 0,
         compilationCacheBytesBefore: Int64 = 0,
         compilationCacheBytesAfter: Int64 = 0,
         compilationCacheReset: Bool = false,
         compilationCacheDetails: [RepoCompilationCacheSweep] = [],
+        laneCompilationCacheBytesBefore: Int64 = 0,
+        laneCompilationCacheBytesAfter: Int64 = 0,
+        laneCompilationCacheReset: Bool = false,
         prunedXCBuildDataCount: Int = 0,
-        reclaimedXCBuildDataBytes: Int64 = 0
+        reclaimedXCBuildDataBytes: Int64 = 0,
+        prunedProductDirs: [String] = [],
+        reclaimedProductDirBytes: Int64 = 0,
+        evictedStorageLimitSlots: [String] = [],
+        reclaimedStorageLimitBytes: Int64 = 0,
+        keptItems: [RetainedStorageItem] = [],
+        diskSpace: DiskSpaceInfo? = nil
     ) {
         self.removedOrphanRepos = removedOrphanRepos
         self.expiredSlots = expiredSlots
@@ -85,13 +152,25 @@ public struct HousekeepingReport: Codable, Sendable, Equatable {
         self.prunedDerivedDataSlots = prunedDerivedDataSlots
         self.rotatedLogs = rotatedLogs
         self.prunedSimulators = prunedSimulators
+        self.prunedSimulatorLocks = prunedSimulatorLocks
         self.prunedCacheItems = prunedCacheItems
+        self.prunedDSYMCount = prunedDSYMCount
+        self.reclaimedDSYMBytes = reclaimedDSYMBytes
         self.compilationCacheBytesBefore = compilationCacheBytesBefore
         self.compilationCacheBytesAfter = compilationCacheBytesAfter
         self.compilationCacheReset = compilationCacheReset
         self.compilationCacheDetails = compilationCacheDetails
+        self.laneCompilationCacheBytesBefore = laneCompilationCacheBytesBefore
+        self.laneCompilationCacheBytesAfter = laneCompilationCacheBytesAfter
+        self.laneCompilationCacheReset = laneCompilationCacheReset
         self.prunedXCBuildDataCount = prunedXCBuildDataCount
         self.reclaimedXCBuildDataBytes = reclaimedXCBuildDataBytes
+        self.prunedProductDirs = prunedProductDirs
+        self.reclaimedProductDirBytes = reclaimedProductDirBytes
+        self.evictedStorageLimitSlots = evictedStorageLimitSlots
+        self.reclaimedStorageLimitBytes = reclaimedStorageLimitBytes
+        self.keptItems = keptItems
+        self.diskSpace = diskSpace
     }
 }
 
@@ -102,7 +181,7 @@ public enum Housekeeping {
     public static let compilationCacheHardResetMultiplier: Int64 = 2
     public static let maxLogsPerRepo = 20
 
-    private static let reservedRootEntries: Set<String> = [
+    static let reservedRootEntries: Set<String> = [
         "permits",
         "gui-leases",
         "simulators",
@@ -120,13 +199,12 @@ public enum Housekeeping {
         }
     }
 
-    public static func listKnownRepos(in root: String) -> [String] {
+    static func enumerateRepoDirs(in root: String) -> [(entry: String, path: String, record: RepoRecord?)] {
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(atPath: root) else {
             return []
         }
-        var seen = Set<String>()
-        var repos: [String] = []
+        var results: [(entry: String, path: String, record: RepoRecord?)] = []
         for entry in entries.sorted() {
             if reservedRootEntries.contains(entry) || entry.hasPrefix(".") {
                 continue
@@ -137,14 +215,22 @@ public enum Housekeeping {
                 continue
             }
             let recordPath = URL(fileURLWithPath: repoDir).appendingPathComponent("repo.json").path
+            let record = (try? Data(contentsOf: URL(fileURLWithPath: recordPath)))
+                .flatMap { try? JSONDecoder().decode(RepoRecord.self, from: $0) }
+            results.append((entry, repoDir, record))
+        }
+        return results
+    }
+
+    public static func listKnownRepos(in root: String) -> [String] {
+        var seen = Set<String>()
+        var repos: [String] = []
+        for item in enumerateRepoDirs(in: root) {
             let name: String
-            if let data = try? Data(contentsOf: URL(fileURLWithPath: recordPath)),
-               let record = try? JSONDecoder().decode(RepoRecord.self, from: data),
-               !record.main.isEmpty
-            {
+            if let record = item.record, !record.main.isEmpty {
                 name = record.main
             } else {
-                name = entry
+                name = item.entry
             }
             if seen.insert(name).inserted {
                 repos.append(name)
@@ -182,26 +268,23 @@ public enum Housekeeping {
         var prunedDerivedDataSlots: [String] = []
         var rotatedLogs = 0
         var prunedCacheItems = 0
+        var prunedDSYMCount = 0
+        var reclaimedDSYMBytes: Int64 = 0
         var totalCacheBefore: Int64 = 0
         var totalCacheAfter: Int64 = 0
         var cacheDetails: [RepoCompilationCacheSweep] = []
+        var totalLaneCacheBefore: Int64 = 0
+        var totalLaneCacheAfter: Int64 = 0
+        var laneCacheReset = false
         var prunedXCBuildDataCount = 0
         var reclaimedXCBuildDataBytes: Int64 = 0
+        var prunedProductDirs: [String] = []
+        var reclaimedProductDirBytes: Int64 = 0
 
-        let entries = (try? fm.contentsOfDirectory(atPath: root)) ?? []
-        for entry in entries.sorted() {
-            if reservedRootEntries.contains(entry) || entry.hasPrefix(".") {
-                continue
-            }
-            let repoDir = URL(fileURLWithPath: root).appendingPathComponent(entry).path
-            var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: repoDir, isDirectory: &isDir), isDir.boolValue else {
-                continue
-            }
-
-            let recordPath = URL(fileURLWithPath: repoDir).appendingPathComponent("repo.json").path
-            let record = (try? Data(contentsOf: URL(fileURLWithPath: recordPath)))
-                .flatMap { try? JSONDecoder().decode(RepoRecord.self, from: $0) }
+        for item in enumerateRepoDirs(in: root) {
+            let entry = item.entry
+            let repoDir = item.path
+            let record = item.record
 
             if let record, !fm.fileExists(atPath: record.main) {
                 if !hasAnyHeldSlot(in: repoDir) {
@@ -282,10 +365,18 @@ public enum Housekeeping {
                 }
             }
 
-            // Prune stale cached dSYMs, orphan SourcePackages snapshot, and oversized compilation cache when no slot in this repo is held
+            // Prune stale cached dSYMs (by age and LRU size cap), orphan SourcePackages snapshot, and oversized compilation cache when no slot in this repo is held
             if !hasAnyHeldSlot(in: repoDir) {
                 let maxDsymAgeDays = max(config.slotIdleDays, 14)
-                prunedCacheItems += pruneStaleDSYMs(in: repoIdentity.dsymCacheDir, maxAgeDays: maxDsymAgeDays, now: now)
+                let dsymSweep = pruneStaleDSYMsWithMetrics(
+                    in: repoIdentity.dsymCacheDir,
+                    maxAgeDays: maxDsymAgeDays,
+                    limitMB: config.dsymCacheLimitMB,
+                    now: now
+                )
+                prunedDSYMCount += dsymSweep.removedCount
+                reclaimedDSYMBytes += dsymSweep.reclaimedBytes
+                prunedCacheItems += dsymSweep.removedCount
                 if existingSlotNumbers(in: repoIdentity).isEmpty {
                     prunedCacheItems += pruneOrphanSourcePackagesSnapshot(in: repoIdentity)
                 }
@@ -312,6 +403,20 @@ public enum Housekeeping {
                 let currentCasBytes = directoryPhysicalSizeBytes(at: repoIdentity.compilationCacheDir) ?? 0
                 totalCacheBefore += currentCasBytes
                 totalCacheAfter += currentCasBytes
+            }
+
+            let laneCasMetrics = pruneLaneCompilationCaches(repo: repoIdentity, config: config)
+            totalLaneCacheBefore += laneCasMetrics.beforeBytes
+            totalLaneCacheAfter += laneCasMetrics.afterBytes
+            if laneCasMetrics.reset {
+                laneCacheReset = true
+            }
+            prunedCacheItems += laneCasMetrics.prunedCount
+
+            if config.productDirIdleDays > 0 {
+                let prodSweep = pruneStaleProductDirs(repo: repoIdentity, idleDays: config.productDirIdleDays, now: now)
+                prunedProductDirs.append(contentsOf: prodSweep.prunedDirs)
+                reclaimedProductDirBytes += prodSweep.reclaimedBytes
             }
 
             for n in existingSlotNumbers(in: repoIdentity) {
@@ -342,14 +447,29 @@ public enum Housekeeping {
             now: now
         )
 
-        // Prune idle simulator clones when simctl is available
+        // Prune idle simulator clones & orphan sim locks when simctl is available
         var prunedSims: [String] = []
+        var prunedSimLocks = 0
         if ProcessRunner.resolveExecutable("xcrun", env: ProcessInfo.processInfo.environment) != nil {
             let pool = SimulatorPool(root: root, config: config.simPool)
-            if let removed = try? pool.prune(idleDays: config.simPool.idleDays, nowEpochMs: nowMs) {
-                prunedSims = removed
+            if let simSweep = try? pool.pruneWithLockMetrics(idleDays: config.simPool.idleDays, nowEpochMs: nowMs) {
+                prunedSims = simSweep.removedSimulators
+                prunedSimLocks = simSweep.prunedOrphanLocks
+            } else {
+                prunedSimLocks = pool.pruneOrphanLocks()
             }
         }
+
+        var evictedStorageLimitSlots: [String] = []
+        var reclaimedStorageLimitBytes: Int64 = 0
+        if let maxStorageBytes = effectiveMaxStorageBytes(root: root, config: config) {
+            let eviction = enforceStorageLimit(root: root, config: config, limitBytes: maxStorageBytes)
+            evictedStorageLimitSlots = eviction.evictedSlots
+            reclaimedStorageLimitBytes = eviction.reclaimedBytes
+        }
+
+        let keptItems = collectKeptItems(root: root, config: config, now: now)
+        let diskSpace = checkDiskSpace(at: root, config: config)
 
         return HousekeepingReport(
             removedOrphanRepos: removedOrphans,
@@ -358,13 +478,25 @@ public enum Housekeeping {
             prunedDerivedDataSlots: prunedDerivedDataSlots,
             rotatedLogs: rotatedLogs,
             prunedSimulators: prunedSims,
+            prunedSimulatorLocks: prunedSimLocks,
             prunedCacheItems: prunedCacheItems,
+            prunedDSYMCount: prunedDSYMCount,
+            reclaimedDSYMBytes: reclaimedDSYMBytes,
             compilationCacheBytesBefore: totalCacheBefore,
             compilationCacheBytesAfter: totalCacheAfter,
             compilationCacheReset: cacheDetails.contains(where: \.reset),
             compilationCacheDetails: cacheDetails,
+            laneCompilationCacheBytesBefore: totalLaneCacheBefore,
+            laneCompilationCacheBytesAfter: totalLaneCacheAfter,
+            laneCompilationCacheReset: laneCacheReset,
             prunedXCBuildDataCount: prunedXCBuildDataCount,
-            reclaimedXCBuildDataBytes: reclaimedXCBuildDataBytes
+            reclaimedXCBuildDataBytes: reclaimedXCBuildDataBytes,
+            prunedProductDirs: prunedProductDirs,
+            reclaimedProductDirBytes: reclaimedProductDirBytes,
+            evictedStorageLimitSlots: evictedStorageLimitSlots,
+            reclaimedStorageLimitBytes: reclaimedStorageLimitBytes,
+            keptItems: keptItems,
+            diskSpace: diskSpace
         )
     }
 
@@ -525,27 +657,481 @@ public enum Housekeeping {
     public static func pruneStaleDSYMs(
         in dsymCacheDir: String,
         maxAgeDays: Int,
+        limitMB: Int = 0,
         now: Date = Date()
     ) -> Int {
-        guard maxAgeDays > 0 else { return 0 }
+        pruneStaleDSYMsWithMetrics(
+            in: dsymCacheDir,
+            maxAgeDays: maxAgeDays,
+            limitMB: limitMB,
+            now: now
+        ).removedCount
+    }
+
+    @discardableResult
+    public static func pruneStaleDSYMsWithMetrics(
+        in dsymCacheDir: String,
+        maxAgeDays: Int,
+        limitMB: Int = 0,
+        now: Date = Date()
+    ) -> (removedCount: Int, reclaimedBytes: Int64) {
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(atPath: dsymCacheDir) else {
-            return 0
+            return (0, 0)
         }
-        let maxAgeSeconds = TimeInterval(maxAgeDays) * 86_400
-        var removed = 0
+        struct DSYMEntry {
+            let path: String
+            let mtime: Date
+            let bytes: Int64
+        }
+
+        var dsyms: [DSYMEntry] = []
         for entry in entries where entry.hasSuffix(".dSYM") {
             let full = URL(fileURLWithPath: dsymCacheDir).appendingPathComponent(entry).path
-            if let attrs = try? fm.attributesOfItem(atPath: full),
-               let mtime = attrs[.modificationDate] as? Date,
-               now.timeIntervalSince(mtime) > maxAgeSeconds
-            {
-                if (try? fm.removeItem(atPath: full)) != nil {
+            let mtime = (try? fm.attributesOfItem(atPath: full)[.modificationDate] as? Date) ?? .distantPast
+            // Use apparentBytes so cached dSYMs still trigger LRU eviction even when clones live in productsDir.
+            let bytes = APFSStorageAccounting.measureDirectory(at: full)?.apparentBytes ?? 0
+            dsyms.append(DSYMEntry(path: full, mtime: mtime, bytes: bytes))
+        }
+
+        var removed = 0
+        var reclaimed: Int64 = 0
+        var kept: [DSYMEntry] = []
+        let maxAgeSeconds = maxAgeDays > 0 ? TimeInterval(maxAgeDays) * 86_400 : nil
+
+        for item in dsyms {
+            if let maxAgeSeconds, now.timeIntervalSince(item.mtime) > maxAgeSeconds {
+                if (try? fm.removeItem(atPath: item.path)) != nil {
                     removed += 1
+                    reclaimed += item.bytes
+                    continue
+                }
+            }
+            kept.append(item)
+        }
+
+        if limitMB > 0 {
+            let limitBytes = Int64(limitMB) * 1024 * 1024
+            var totalRemaining = kept.reduce(Int64(0)) { $0 + $1.bytes }
+            if totalRemaining > limitBytes {
+                let oldestFirst = kept.sorted { lhs, rhs in
+                    if lhs.mtime != rhs.mtime {
+                        return lhs.mtime < rhs.mtime
+                    }
+                    return lhs.path < rhs.path
+                }
+                for item in oldestFirst where totalRemaining > limitBytes {
+                    if (try? fm.removeItem(atPath: item.path)) != nil {
+                        removed += 1
+                        reclaimed += item.bytes
+                        totalRemaining -= item.bytes
+                    }
                 }
             }
         }
-        return removed
+
+        return (removed, reclaimed)
+    }
+
+    @discardableResult
+    public static func pruneLaneCompilationCaches(
+        repo: RepoIdentity,
+        config: UserConfig
+    ) -> (beforeBytes: Int64, afterBytes: Int64, reset: Bool, prunedCount: Int) {
+        let fm = FileManager.default
+        let perLaneLimitMB = SharedCacheManager.perLaneCompilationCacheLimitMB(config: config)
+        let limitBytes = perLaneLimitMB > 0 ? Int64(perLaneLimitMB) * 1024 * 1024 : 0
+        var totalBefore: Int64 = 0
+        var totalAfter: Int64 = 0
+        var anyReset = false
+        var prunedCount = 0
+
+        for n in existingSlotNumbers(in: repo) {
+            let paths = repo.slotPaths(n)
+            let casDir = SharedCacheManager.laneCompilationCacheDir(for: paths)
+            guard fm.fileExists(atPath: casDir) else { continue }
+
+            let initial = directoryPhysicalSizeBytes(at: casDir) ?? 0
+            totalBefore += initial
+
+            guard limitBytes > 0, initial > limitBytes else {
+                totalAfter += initial
+                continue
+            }
+
+            guard let held = KernelLock.tryAcquire(
+                lockPath: paths.lock,
+                ownerPath: paths.owner,
+                label: "xclane-hk-lane-cas"
+            ) else {
+                totalAfter += initial
+                continue
+            }
+            defer { held.release() }
+
+            var casMetrics = pruneCompilationCacheWithMetrics(in: casDir, limitMB: perLaneLimitMB)
+            if casMetrics.afterBytes > limitBytes {
+                if let contents = try? fm.contentsOfDirectory(atPath: casDir) {
+                    var cleared = false
+                    for entry in contents {
+                        let full = URL(fileURLWithPath: casDir).appendingPathComponent(entry).path
+                        if (try? fm.removeItem(atPath: full)) != nil {
+                            cleared = true
+                        }
+                    }
+                    if cleared {
+                        let afterClear = directoryPhysicalSizeBytes(at: casDir) ?? 0
+                        casMetrics = (1, true, casMetrics.beforeBytes, afterClear)
+                    }
+                }
+            }
+
+            totalAfter += casMetrics.afterBytes
+            if casMetrics.reset { anyReset = true }
+            prunedCount += casMetrics.pruned
+        }
+
+        return (totalBefore, totalAfter, anyReset, prunedCount)
+    }
+
+    @discardableResult
+    public static func pruneStaleProductDirs(
+        repo: RepoIdentity,
+        idleDays: Int,
+        now: Date = Date()
+    ) -> (prunedDirs: [String], reclaimedBytes: Int64) {
+        guard idleDays > 0 else { return ([], 0) }
+        let fm = FileManager.default
+        let cutoffSeconds = TimeInterval(idleDays) * 86_400
+        let repoName = URL(fileURLWithPath: repo.dir).lastPathComponent
+        var prunedDirs: [String] = []
+        var reclaimedBytes: Int64 = 0
+
+        for n in existingSlotNumbers(in: repo) {
+            let paths = repo.slotPaths(n)
+            let productsURL = URL(fileURLWithPath: paths.derivedData)
+                .appendingPathComponent("Build")
+                .appendingPathComponent("Products")
+            guard fm.fileExists(atPath: productsURL.path) else { continue }
+
+            guard let held = KernelLock.tryAcquire(
+                lockPath: paths.lock,
+                ownerPath: paths.owner,
+                label: "xclane-hk-products"
+            ) else {
+                continue
+            }
+            defer { held.release() }
+
+            let state = SlotState.loadMetadata(from: paths.state)
+            let activeFamily = BuildFlavor.normalizedSDKFamily(state.buildFlavor?.destinationFamily)
+            let activeConfig = state.buildFlavor?.configuration?.lowercased()
+            let activeDirName: String? = {
+                if let activeFamily {
+                    return "\(activeConfig ?? "debug")-\(activeFamily)"
+                }
+                return nil
+            }()
+
+            guard let children = try? fm.contentsOfDirectory(
+                at: productsURL,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                options: [.skipsHiddenFiles]
+            ) else {
+                continue
+            }
+
+            let candidateDirs = children.filter { url in
+                guard let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                      vals.isSymbolicLink != true,
+                      vals.isDirectory == true
+                else {
+                    return false
+                }
+                return url.lastPathComponent.contains("-")
+            }
+            guard candidateDirs.count > 1 else { continue }
+
+            for dirURL in candidateDirs {
+                let nameLower = dirURL.lastPathComponent.lowercased()
+                if let activeDirName, nameLower == activeDirName {
+                    continue
+                }
+                if let activeFamily, nameLower.hasSuffix("-\(activeFamily)") {
+                    continue
+                }
+                guard let newest = newestModificationDate(at: dirURL, fileManager: fm),
+                      now.timeIntervalSince(newest) > cutoffSeconds
+                else {
+                    continue
+                }
+                let size = directoryPhysicalSizeBytes(at: dirURL.path) ?? 0
+                if (try? fm.removeItem(at: dirURL)) != nil {
+                    prunedDirs.append("\(repoName)#\(n)/\(dirURL.lastPathComponent)")
+                    reclaimedBytes += size
+                }
+            }
+        }
+
+        return (prunedDirs, reclaimedBytes)
+    }
+
+    public static func checkDiskSpace(
+        at path: String,
+        config: UserConfig,
+        overrideAvailableBytes: Int64? = nil,
+        overrideTotalBytes: Int64? = nil
+    ) -> DiskSpaceInfo? {
+        let space: (availableBytes: Int64, totalBytes: Int64)?
+        if let avail = overrideAvailableBytes, let total = overrideTotalBytes {
+            space = (avail, total)
+        } else {
+            space = APFSStorageAccounting.volumeSpace(at: path)
+        }
+        guard let space, space.totalBytes > 0 else { return nil }
+
+        let freePercent = (Double(space.availableBytes) / Double(space.totalBytes)) * 100.0
+        let gbThresholdBytes = Int64(config.lowDiskWarningGB) * 1024 * 1024 * 1024
+        let belowGB = config.lowDiskWarningGB > 0 && space.availableBytes < gbThresholdBytes
+        let belowPct = config.lowDiskWarningPercent > 0 && freePercent < Double(config.lowDiskWarningPercent)
+
+        let warning: String?
+        if belowGB || belowPct {
+            let pctStr = String(format: "%.1f%%", freePercent)
+            warning = "Low disk space: \(formatByteSize(space.availableBytes)) free (\(pctStr) of \(formatByteSize(space.totalBytes))). Run `xclane lanes prune` or `xclane clean` to reclaim space."
+        } else {
+            warning = nil
+        }
+
+        return DiskSpaceInfo(
+            availableBytes: space.availableBytes,
+            totalBytes: space.totalBytes,
+            freePercent: freePercent,
+            lowDiskWarning: warning
+        )
+    }
+
+    public static func effectiveMaxStorageBytes(
+        root: String,
+        config: UserConfig
+    ) -> Int64? {
+        if let configured = config.maxStorageGB {
+            if configured <= 0 { return nil }
+            return Int64(configured) * 1024 * 1024 * 1024
+        }
+        guard let totalBytes = APFSStorageAccounting.volumeSpace(at: root)?.totalBytes,
+              totalBytes > 0
+        else {
+            return nil
+        }
+        let derived = Int64(Double(totalBytes) * 0.15)
+        let floorBytes: Int64 = 40 * 1024 * 1024 * 1024
+        let capBytes: Int64 = 150 * 1024 * 1024 * 1024
+        return min(capBytes, max(floorBytes, derived))
+    }
+
+    @discardableResult
+    public static func enforceStorageLimit(
+        root: String,
+        config: UserConfig,
+        limitBytes: Int64
+    ) -> (evictedSlots: [String], reclaimedBytes: Int64) {
+        guard limitBytes > 0 else { return ([], 0) }
+        let pool = SimulatorPool(root: root, config: config.simPool)
+        let sims = (try? pool.list()) ?? []
+        let buckets = allStorageBuckets(root: root, sims: sims)
+        let measurement = APFSStorageAccounting.measure(buckets: buckets)
+        var currentTotal = measurement.totalUniqueBytes
+        guard currentTotal > limitBytes else { return ([], 0) }
+
+        struct EvictionCandidate {
+            let label: String
+            let paths: SlotPaths
+            let usedAtEpochMs: Int64
+        }
+
+        let fm = FileManager.default
+        var candidates: [EvictionCandidate] = []
+        for item in enumerateRepoDirs(in: root) {
+            let entry = item.entry
+            let repoDir = item.path
+            let repo = RepoIdentity(worktree: "", main: "", dir: repoDir)
+            for n in existingSlotNumbers(in: repo) {
+                let paths = repo.slotPaths(n)
+                guard fm.fileExists(atPath: paths.derivedData), !KernelLock.isHeld(lockPath: paths.lock) else {
+                    continue
+                }
+                let state = SlotState.loadMetadata(from: paths.state)
+                candidates.append(
+                    EvictionCandidate(
+                        label: "\(entry)#\(n)",
+                        paths: paths,
+                        usedAtEpochMs: state.usedAtEpochMs ?? 0
+                    )
+                )
+            }
+        }
+
+        candidates.sort { lhs, rhs in
+            if lhs.usedAtEpochMs != rhs.usedAtEpochMs {
+                return lhs.usedAtEpochMs < rhs.usedAtEpochMs
+            }
+            return lhs.label < rhs.label
+        }
+
+        var evicted: [String] = []
+        var reclaimed: Int64 = 0
+
+        for candidate in candidates {
+            guard currentTotal > limitBytes else { break }
+            guard let held = KernelLock.tryAcquire(
+                lockPath: candidate.paths.lock,
+                ownerPath: candidate.paths.owner,
+                label: "xclane-storage-limit-evict"
+            ) else {
+                continue
+            }
+            defer { held.release() }
+
+            var state = SlotState.loadMetadata(from: candidate.paths.state)
+            let ddSize = directoryPhysicalSizeBytes(at: candidate.paths.derivedData) ?? 0
+            if clearSlotDerivedData(paths: candidate.paths, state: &state, fileManager: fm) {
+                try? state.saveMetadata(to: candidate.paths.state)
+                evicted.append(candidate.label)
+                reclaimed += ddSize
+                currentTotal = max(0, currentTotal - ddSize)
+            }
+        }
+
+        return (evicted, reclaimed)
+    }
+
+    static func allStorageBuckets(root: String, sims: [ManagedSimulatorInfo]) -> [APFSStorageAccounting.BucketInput] {
+        var buckets: [APFSStorageAccounting.BucketInput] = []
+        for item in enumerateRepoDirs(in: root) {
+            let entry = item.entry
+            let repoDir = item.path
+            let repo = RepoIdentity(worktree: "", main: "", dir: repoDir)
+            for n in existingSlotNumbers(in: repo) {
+                buckets.append(.init(key: "repo:\(entry):lane:\(n)", path: repo.slotPaths(n).dir))
+            }
+            buckets.append(.init(key: "repo:\(entry):compilation", path: repo.compilationCacheDir))
+            buckets.append(.init(key: "repo:\(entry):packages", path: repo.packageCacheDir))
+            buckets.append(.init(key: "repo:\(entry):snapshot", path: repo.sourcePackagesSnapshotDir))
+            buckets.append(.init(key: "repo:\(entry):dsym", path: repo.dsymCacheDir))
+            buckets.append(.init(key: "repo:\(entry):logs", path: repo.logsDir))
+        }
+        buckets.append(.init(key: "sharedSDK", path: XCLaneLayout.sharedSDKCachesDir(root: root)))
+        let devicesRoot = URL(fileURLWithPath: XCLaneLayout.coreSimulatorDevicesDir())
+        for sim in sims {
+            buckets.append(.init(
+                key: "sim:\(sim.udid)",
+                path: devicesRoot.appendingPathComponent(sim.udid).path
+            ))
+        }
+        return buckets
+    }
+
+    public static func collectKeptItems(
+        root: String,
+        config: UserConfig,
+        now: Date = Date()
+    ) -> [RetainedStorageItem] {
+        let pool = SimulatorPool(root: root, config: config.simPool)
+        let sims = (try? pool.list()) ?? []
+        let measurement = APFSStorageAccounting.measure(buckets: allStorageBuckets(root: root, sims: sims))
+
+        var items: [RetainedStorageItem] = []
+        for item in enumerateRepoDirs(in: root) {
+            let entry = item.entry
+            let repoDir = item.path
+            let repo = RepoIdentity(worktree: "", main: "", dir: repoDir)
+
+            for n in existingSlotNumbers(in: repo) {
+                let bytes = measurement.uniqueByBucket["repo:\(entry):lane:\(n)"] ?? 0
+                if bytes > 0 {
+                    let paths = repo.slotPaths(n)
+                    let busy = KernelLock.isHeld(lockPath: paths.lock)
+                    let state = SlotState.loadMetadata(from: paths.state)
+                    let reason: String
+                    if busy {
+                        reason = "busy (active lock)"
+                    } else if let used = state.usedAtEpochMs, used > 0 {
+                        let ageDays = max(0, Int(now.timeIntervalSince1970 - Double(used) / 1000.0) / 86_400)
+                        reason = "used \(ageDays)d ago (laneIdleDays \(config.slotIdleDays))"
+                    } else {
+                        reason = "idle lane"
+                    }
+                    items.append(RetainedStorageItem(label: "\(entry) lane \(n)", bytes: bytes, reason: reason))
+
+                    let laneCasDir = SharedCacheManager.laneCompilationCacheDir(for: paths)
+                    if let laneCasBytes = directoryPhysicalSizeBytes(at: laneCasDir), laneCasBytes > 0 {
+                        let perLaneMB = SharedCacheManager.perLaneCompilationCacheLimitMB(config: config)
+                        let casReason = perLaneMB > 0
+                            ? "lane-local Xcode compilation cache (limit \(perLaneMB) MB/lane)"
+                            : "lane-local Xcode compilation cache (unlimited)"
+                        items.append(RetainedStorageItem(label: "\(entry) lane \(n) Xcode compilation cache", bytes: laneCasBytes, reason: casReason))
+                    }
+                }
+            }
+
+            let dsymBytes = measurement.uniqueByBucket["repo:\(entry):dsym"] ?? 0
+            if dsymBytes > 0 {
+                let ageDays = max(config.slotIdleDays, 14)
+                let limitNote = config.dsymCacheLimitMB > 0 ? "\(config.dsymCacheLimitMB) MB limit, " : ""
+                items.append(RetainedStorageItem(
+                    label: "\(entry) dsym-cache",
+                    bytes: dsymBytes,
+                    reason: "within \(limitNote)\(ageDays)d retention"
+                ))
+            }
+
+            let snapBytes = measurement.uniqueByBucket["repo:\(entry):snapshot"] ?? 0
+            if snapBytes > 0 {
+                items.append(RetainedStorageItem(
+                    label: "\(entry) source-packages-snapshot",
+                    bytes: snapBytes,
+                    reason: "shared APFS clone baseline for lanes"
+                ))
+            }
+
+            let casBytes = measurement.uniqueByBucket["repo:\(entry):compilation"] ?? 0
+            if casBytes > 0 {
+                let casReason = config.compilationCacheLimitMB > 0
+                    ? "within \(config.compilationCacheLimitMB) MB limit"
+                    : "unlimited"
+                items.append(RetainedStorageItem(
+                    label: "\(entry) compilation-cache",
+                    bytes: casBytes,
+                    reason: casReason
+                ))
+            }
+        }
+
+        let sharedSDKBytes = measurement.uniqueByBucket["sharedSDK"] ?? 0
+        if sharedSDKBytes > 0 {
+            items.append(RetainedStorageItem(
+                label: "shared-sdk",
+                bytes: sharedSDKBytes,
+                reason: "shared SDK caches within \(max(config.slotIdleDays, 14))d retention"
+            ))
+        }
+
+        let simsTotal = sims.reduce(Int64(0)) { acc, sim in
+            acc + (measurement.uniqueByBucket["sim:\(sim.udid)"] ?? 0)
+        }
+        if simsTotal > 0 {
+            items.append(RetainedStorageItem(
+                label: "simulators (\(sims.count))",
+                bytes: simsTotal,
+                reason: "idleDays \(config.simPool.idleDays)"
+            ))
+        }
+
+        return Array(items.sorted { lhs, rhs in
+            if lhs.bytes != rhs.bytes { return lhs.bytes > rhs.bytes }
+            return lhs.label < rhs.label
+        }.prefix(12))
     }
 
     @discardableResult
@@ -717,32 +1303,7 @@ public enum Housekeeping {
     }
 
     public static func directoryPhysicalSizeBytes(at path: String) -> Int64? {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: path) else { return nil }
-        var total: Int64 = 0
-        let keys: [URLResourceKey] = [
-            .totalFileAllocatedSizeKey,
-            .fileAllocatedSizeKey,
-            .fileSizeKey,
-            .isRegularFileKey,
-            .isSymbolicLinkKey,
-        ]
-        if let enumerator = fm.enumerator(
-            at: URL(fileURLWithPath: path),
-            includingPropertiesForKeys: keys,
-            options: []
-        ) {
-            for case let fileURL as URL in enumerator {
-                if let vals = try? fileURL.resourceValues(forKeys: Set(keys)),
-                   vals.isSymbolicLink != true,
-                   vals.isRegularFile == true
-                {
-                    let allocated = vals.totalFileAllocatedSize ?? vals.fileAllocatedSize ?? vals.fileSize ?? 0
-                    total += Int64(allocated)
-                }
-            }
-        }
-        return total
+        APFSStorageAccounting.measureDirectory(at: path)?.uniqueBytes
     }
 
     @discardableResult

@@ -18,6 +18,7 @@ public struct XcodeBuildCommandOptions: Sendable, Equatable {
     public var simOS: String?
     public var shards: Int?
     public var productsDir: String?
+    public var includeSimulatorDSYMs: Bool
     public var json: Bool
     public var summary: Bool
     public var quiet: Bool
@@ -41,6 +42,7 @@ public struct XcodeBuildCommandOptions: Sendable, Equatable {
         simOS: String? = nil,
         shards: Int? = nil,
         productsDir: String? = nil,
+        includeSimulatorDSYMs: Bool = false,
         json: Bool = false,
         summary: Bool = false,
         quiet: Bool = false,
@@ -63,6 +65,7 @@ public struct XcodeBuildCommandOptions: Sendable, Equatable {
         self.simOS = simOS
         self.shards = shards
         self.productsDir = productsDir
+        self.includeSimulatorDSYMs = includeSimulatorDSYMs
         self.json = json
         self.summary = summary
         self.quiet = quiet
@@ -215,12 +218,76 @@ public enum PluginSubcommand: Sendable, Equatable {
     )
 }
 
+public struct CleanCommandOptions: Sendable, Equatable {
+    public var fromDir: String?
+    public var repoDir: String?
+    public var all: Bool
+    public var keepShared: Bool
+    public var yes: Bool
+    public var force: Bool
+    public var json: Bool
+
+    public init(
+        fromDir: String? = nil,
+        repoDir: String? = nil,
+        all: Bool = false,
+        keepShared: Bool = false,
+        yes: Bool = false,
+        force: Bool = false,
+        json: Bool = false
+    ) {
+        self.fromDir = fromDir
+        self.repoDir = repoDir
+        self.all = all
+        self.keepShared = keepShared
+        self.yes = yes
+        self.force = force
+        self.json = json
+    }
+}
+
+public struct BenchCommandOptions: Sendable, Equatable {
+    public var fromDir: String?
+    public var noYield: Bool
+    public var fastAgent: Bool?
+    public var forceCache: Bool
+    public var noCache: Bool
+    public var keepTemp: Bool
+    public var json: Bool
+    public var quiet: Bool
+    public var xcodebuildArgs: [String]
+
+    public init(
+        fromDir: String? = nil,
+        noYield: Bool = false,
+        fastAgent: Bool? = nil,
+        forceCache: Bool = false,
+        noCache: Bool = false,
+        keepTemp: Bool = false,
+        json: Bool = false,
+        quiet: Bool = false,
+        xcodebuildArgs: [String] = []
+    ) {
+        self.fromDir = fromDir
+        self.noYield = noYield
+        self.fastAgent = fastAgent
+        self.forceCache = forceCache
+        self.noCache = noCache
+        self.keepTemp = keepTemp
+        self.json = json
+        self.quiet = quiet
+        self.xcodebuildArgs = xcodebuildArgs
+    }
+}
+
 public enum CLICommand: Sendable, Equatable {
     case xcodebuild(XcodeBuildCommandOptions)
     case run(RunCommandOptions)
     case mcp
     case status(fromDir: String?, json: Bool, sizes: Bool)
     case slots(SlotsSubcommand)
+    case clean(CleanCommandOptions)
+    case bench(BenchCommandOptions)
     case sim(SimSubcommand)
     case guiLock(GUILockSubcommand)
     case doctor(fromDir: String?, json: Bool, checkEnv: Bool, profile: Bool)
@@ -255,7 +322,7 @@ public enum CLIParser {
                 boolFlags: [
                     "--no-wait", "--no-yield", "--cache", "--no-cache",
                     "--index-store", "--no-index-store", "--no-shared-sdk-caches",
-                    "--fast-agent", "--no-fast-agent", "--affected",
+                    "--fast-agent", "--no-fast-agent", "--affected", "--include-simulator-dsyms",
                     "--sim-lane", "--no-sim-lane", "--sim-slot", "--no-sim-slot", "--json", "--summary", "--quiet",
                 ]
             ) {
@@ -365,6 +432,23 @@ public enum CLIParser {
                 return .help(topic: "plugin")
             }
             return .plugin(try parsePlugin(rest))
+        case "clean":
+            if rest.contains("--help") || rest.contains("-h") {
+                return .help(topic: "clean")
+            }
+            return .clean(try parseClean(rest))
+        case "bench":
+            if wantsHelpBeforePassthrough(
+                rest,
+                valueFlags: ["--from"],
+                boolFlags: [
+                    "--no-yield", "--fast-agent", "--no-fast-agent",
+                    "--cache", "--no-cache", "--keep-temp", "--json", "--quiet",
+                ]
+            ) {
+                return .help(topic: "bench")
+            }
+            return .bench(try parseBench(rest))
         default:
             throw XCLaneError(
                 .usageError,
@@ -428,6 +512,8 @@ public enum CLIParser {
                 opts.shards = try parseIntValue(args: args, index: &i, flag: "--shards", min: 1, max: 16)
             case "--products", "--products-to":
                 opts.productsDir = try parseStringValue(args: args, index: &i, flag: arg)
+            case "--include-simulator-dsyms":
+                opts.includeSimulatorDSYMs = true
             case "--json":
                 opts.json = true
             case "--summary":
@@ -909,6 +995,74 @@ public enum CLIParser {
         }
     }
 
+    private static func parseClean(_ args: [String]) throws(XCLaneError) -> CleanCommandOptions {
+        var opts = CleanCommandOptions()
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
+            switch arg {
+            case "--from":
+                opts.fromDir = try parseStringValue(args: args, index: &i, flag: "--from")
+            case "--repo":
+                opts.repoDir = try parseStringValue(args: args, index: &i, flag: "--repo")
+            case "--all":
+                opts.all = true
+            case "--keep-shared":
+                opts.keepShared = true
+            case "--yes", "-y", "--confirm":
+                opts.yes = true
+            case "--force":
+                opts.force = true
+            case "--json":
+                opts.json = true
+            default:
+                throw XCLaneError(.usageError, "Unknown option for `clean`: \(arg)")
+            }
+            i += 1
+        }
+        return opts
+    }
+
+    private static func parseBench(_ args: [String]) throws(XCLaneError) -> BenchCommandOptions {
+        var opts = BenchCommandOptions()
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
+            if arg == "--" {
+                opts.xcodebuildArgs.append(contentsOf: args[(i + 1)...])
+                break
+            }
+            switch arg {
+            case "--from":
+                opts.fromDir = try parseStringValue(args: args, index: &i, flag: "--from")
+            case "--no-yield":
+                opts.noYield = true
+            case "--fast-agent":
+                opts.fastAgent = true
+            case "--no-fast-agent":
+                opts.fastAgent = false
+            case "--cache":
+                opts.forceCache = true
+                opts.noCache = false
+            case "--no-cache":
+                opts.noCache = true
+                opts.forceCache = false
+            case "--keep-temp":
+                opts.keepTemp = true
+            case "--json":
+                opts.json = true
+            case "--quiet":
+                opts.quiet = true
+            default:
+                opts.xcodebuildArgs.append(contentsOf: args[i...])
+                i = args.count
+                continue
+            }
+            i += 1
+        }
+        return opts
+    }
+
     private static func parseIntValue(
         args: [String],
         index: inout Int,
@@ -993,6 +1147,8 @@ public enum CLIParser {
               --sim-os <version>      Override simulator OS version
               --shards <n>            Build once (build-for-testing) and fan tests across N simulators
               --products-to <dir>     Clone built products and remapped dSYMs to <dir>
+              --include-simulator-dsyms
+                                      Include dSYM handout & cache for simulator builds
               --stall-timeout <secs>  Kill stalled build after N idle seconds (0 disables)
               --summary               Print compact build summary instead of raw xcodebuild logs
               --json                  Output structured BuildSummary JSON envelope
@@ -1089,6 +1245,37 @@ public enum CLIParser {
                 --remove-binary         Also remove ~/.local/bin/xclane (Homebrew installs use `brew uninstall`)
                 --json                  Output structured JSON envelope
             """
+        case "clean":
+            return """
+            Usage: xclane clean [options]
+
+            Clear cached lanes, dSYMs, snapshots, package caches, simulators, and shared SDK caches.
+            Waits/refuses when builds are active unless --force is specified.
+
+            Options:
+              --from <dir>            Worktree directory (defaults to current directory)
+              --repo <dir>            Repository worktree directory to clean
+              --all                   Clean all repositories, managed simulators, and shared caches
+              --keep-shared           With --all, retain shared-sdk caches across repos
+              --yes, -y               Confirm destructive cleanup
+              --force                 Override active permit / lock checks
+              --json                  Output structured CleanReport JSON envelope
+            """
+        case "bench":
+            return """
+            Usage: xclane bench [options] [--] <xcodebuild args...>
+
+            Benchmark plain xcodebuild (temporary DerivedData) against warm xclane build & no-op rebuilds.
+
+            Options:
+              --from <dir>            Worktree directory (defaults to current directory)
+              --no-yield              Do not yield to Xcode GUI builds
+              --cache / --no-cache    Override shared CAS compilation cache
+              --fast-agent / --no-fast-agent
+              --keep-temp             Retain temporary plain DerivedData directory after benchmarking
+              --json                  Output structured BenchReport JSON envelope
+              --quiet                 Suppress progress messages
+            """
         default:
             return """
             xclane \(versionString) — Warm build lane orchestrator, simulator pool, and MCP server for Xcode
@@ -1099,6 +1286,8 @@ public enum CLIParser {
               xclane mcp
               xclane status [--json] [--sizes]
               xclane lanes list|remove|prune|warm
+              xclane clean [--repo <dir> | --all] [--keep-shared] [--yes] [--force] [--json]
+              xclane bench [--from <dir>] [--cache] [--fast-agent] [--json] [--] <args...>
               xclane sim list|lease|release|prune|slim
               xclane gui-lock acquire|release|status
               xclane doctor [--json] [--env] [--profile]

@@ -61,6 +61,8 @@ struct XCLaneCLI {
                 CommandInfo(name: "mcp", summary: "Start the built-in stdio MCP JSON-RPC 2.0 server"),
                 CommandInfo(name: "status", summary: "Inspect active permits, Xcode GUI status, lanes, and simulators"),
                 CommandInfo(name: "lanes", summary: "Manage repository build lanes (list, remove, prune, warm)"),
+                CommandInfo(name: "clean", summary: "Clear build lanes, dSYMs, snapshots, simulators, and caches"),
+                CommandInfo(name: "bench", summary: "Benchmark plain xcodebuild baseline against warm xclane lanes"),
                 CommandInfo(name: "sim", summary: "Manage isolated simulator clones (list, lease, release, prune, slim)"),
                 CommandInfo(name: "gui-lock", summary: "Acquire, release, or inspect Xcode GUI yield leases"),
                 CommandInfo(name: "doctor", summary: "Check toolchain, config, build DB profile, and env stability"),
@@ -102,6 +104,7 @@ struct XCLaneCLI {
                 simOS: opts.simOS,
                 shards: opts.shards,
                 productsDir: opts.productsDir,
+                includeSimulatorDSYMs: opts.includeSimulatorDSYMs,
                 stallTimeoutSeconds: opts.stallTimeoutSeconds,
                 rawEnv: env
             )
@@ -190,6 +193,12 @@ struct XCLaneCLI {
                 if !report.simulators.isEmpty {
                     writeStdoutLine("simulators: \(report.simulators.count) managed")
                 }
+                if let disk = report.diskSpace {
+                    writeStdoutLine("disk free: \(Housekeeping.formatByteSize(disk.availableBytes)) (\(String(format: "%.1f%%", disk.freePercent)) of \(Housekeeping.formatByteSize(disk.totalBytes)))")
+                }
+                for warning in report.warnings {
+                    writeStderrLine("[xclane] warning: \(warning)")
+                }
                 if let storage = report.storage {
                     let mb = { (bytes: Int64) in (bytes + (512 * 1024)) / (1024 * 1024) }
                     var cacheParts = [
@@ -201,8 +210,14 @@ struct XCLaneCLI {
                     if mb(storage.otherCachePhysicalBytes) > 0 {
                         cacheParts.append("other=\(mb(storage.otherCachePhysicalBytes)) MB")
                     }
+                    let laneCasPart = storage.laneCompilationCachePhysicalBytes > 0
+                        ? ", laneXcodeCache=\(mb(storage.laneCompilationCachePhysicalBytes)) MB"
+                        : ""
+                    let clonePart = storage.sharedCloneSavingsBytes > 0
+                        ? " (apparent \(mb(storage.totalApparentBytes)) MB; APFS clones save \(mb(storage.sharedCloneSavingsBytes)) MB)"
+                        : ""
                     writeStdoutLine(
-                        "storage (physical): lanes=\(mb(storage.slotsPhysicalBytes)) MB, cache=\(mb(storage.cachePhysicalBytes)) MB (\(cacheParts.joined(separator: ", "))), sharedSDK=\(mb(storage.sharedSDKCachePhysicalBytes)) MB, logs=\(mb(storage.logsPhysicalBytes)) MB, simulators=\(mb(storage.simulatorsPhysicalBytes)) MB, total=\(mb(storage.totalPhysicalBytes)) MB"
+                        "storage (deduplicated physical): lanes=\(mb(storage.slotsPhysicalBytes)) MB\(laneCasPart), cache=\(mb(storage.cachePhysicalBytes)) MB (\(cacheParts.joined(separator: ", "))), sharedSDK=\(mb(storage.sharedSDKCachePhysicalBytes)) MB, logs=\(mb(storage.logsPhysicalBytes)) MB, simulators=\(mb(storage.simulatorsPhysicalBytes)) MB, total=\(mb(storage.totalPhysicalBytes)) MB\(clonePart)"
                     )
                 }
             }
@@ -242,12 +257,35 @@ struct XCLaneCLI {
                 if json {
                     writeStdoutLine(SuccessEnvelope(data: report, summary: "Prune complete").jsonString())
                 } else {
-                    writeStdoutLine("Pruned \(report.removedOrphanRepos.count) orphan repo(s), \(report.expiredSlots.count) lane(s), \(report.rotatedLogs) old log(s), \(report.prunedCacheItems) stale cache item(s), \(report.prunedSimulators.count) simulator(s), \(report.prunedXCBuildDataCount) stale .xcbuilddata dir(s) (\(Housekeeping.formatByteSize(report.reclaimedXCBuildDataBytes)))")
+                    writeStdoutLine("Pruned \(report.removedOrphanRepos.count) orphan repo(s), \(report.expiredSlots.count) lane(s), \(report.rotatedLogs) old log(s), \(report.prunedCacheItems) stale cache item(s), \(report.prunedSimulators.count) simulator(s), \(report.prunedSimulatorLocks) orphan sim lock(s), \(report.prunedXCBuildDataCount) stale .xcbuilddata dir(s) (\(Housekeeping.formatByteSize(report.reclaimedXCBuildDataBytes)))")
+                    if report.prunedDSYMCount > 0 {
+                        writeStdoutLine("dSYM cache: pruned \(report.prunedDSYMCount) item(s) (\(Housekeeping.formatByteSize(report.reclaimedDSYMBytes)))")
+                    }
+                    if !report.prunedProductDirs.isEmpty {
+                        writeStdoutLine("Stale product dirs: pruned \(report.prunedProductDirs.count) (\(Housekeeping.formatByteSize(report.reclaimedProductDirBytes)))")
+                    }
+                    if !report.evictedStorageLimitSlots.isEmpty {
+                        writeStdoutLine("Storage limit evictions: cleared DerivedData on \(report.evictedStorageLimitSlots.joined(separator: ", ")) (\(Housekeeping.formatByteSize(report.reclaimedStorageLimitBytes)))")
+                    }
                     if !report.releasedOrphanSlots.isEmpty || !report.prunedDerivedDataSlots.isEmpty {
                         writeStdoutLine("Orphan-worktree lanes: detached \(report.releasedOrphanSlots.count), cleared DerivedData on \(report.prunedDerivedDataSlots.count)")
                     }
                     let resetTag = report.compilationCacheReset ? " [RESET]" : ""
                     writeStdoutLine("Compilation cache: \(Housekeeping.formatByteSize(report.compilationCacheBytesBefore)) -> \(Housekeeping.formatByteSize(report.compilationCacheBytesAfter)) (limit: \(coordinator.config.compilationCacheLimitMB) MB/repo)\(resetTag)")
+                    if report.laneCompilationCacheBytesBefore > 0 || report.laneCompilationCacheBytesAfter > 0 {
+                        let laneResetTag = report.laneCompilationCacheReset ? " [RESET]" : ""
+                        let perLaneLimit = SharedCacheManager.perLaneCompilationCacheLimitMB(config: coordinator.config)
+                        writeStdoutLine("Lane Xcode compilation cache: \(Housekeeping.formatByteSize(report.laneCompilationCacheBytesBefore)) -> \(Housekeeping.formatByteSize(report.laneCompilationCacheBytesAfter)) (limit: \(perLaneLimit) MB/lane)\(laneResetTag)")
+                    }
+                    if !report.keptItems.isEmpty {
+                        writeStdoutLine("Kept:")
+                        for item in report.keptItems {
+                            writeStdoutLine("  - \(item.label) (\(Housekeeping.formatByteSize(item.bytes))): \(item.reason)")
+                        }
+                    }
+                    if let warn = report.diskSpace?.lowDiskWarning {
+                        writeStderrLine("[xclane] warning: \(warn)")
+                    }
                 }
                 return 0
             case .warm(let opts):
@@ -377,6 +415,90 @@ struct XCLaneCLI {
                 }
                 return report.ok ? 0 : 1
             }
+
+        case .clean(let opts):
+            let coordinator = try SlotCoordinator.loadDefault(env: env, home: home)
+            let effectiveCwd = resolveDir(opts.fromDir, against: cwd)
+            let effectiveRepo = opts.repoDir.map { resolveDir($0, against: cwd) }
+            let report = try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    do {
+                        let res = try Cleaner.clean(
+                            root: coordinator.root,
+                            config: coordinator.config,
+                            cwd: effectiveCwd,
+                            repoDir: effectiveRepo,
+                            all: opts.all,
+                            keepShared: opts.keepShared,
+                            confirmed: opts.yes,
+                            force: opts.force
+                        )
+                        continuation.resume(returning: res)
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+            if opts.json {
+                writeStdoutLine(
+                    SuccessEnvelope(
+                        data: report,
+                        summary: "Cleaned \(report.removedLanes) lane(s); freed \(Housekeeping.formatByteSize(report.measuredFreedBytes)) (measured)"
+                    ).jsonString()
+                )
+            } else {
+                writeStdoutLine("Clean complete (scope=\(report.scope)):")
+                writeStdoutLine("  removed repos:      \(report.removedRepos.isEmpty ? "0" : report.removedRepos.joined(separator: ", "))")
+                writeStdoutLine("  removed lanes:      \(report.removedLanes)")
+                writeStdoutLine("  removed simulators: \(report.removedSimulators.count)")
+                writeStdoutLine("  removed caches:     \(report.removedCaches.isEmpty ? "none" : report.removedCaches.joined(separator: ", "))")
+                writeStdoutLine("  freed (measured):   \(Housekeeping.formatByteSize(report.measuredFreedBytes)) (estimated: \(Housekeeping.formatByteSize(report.estimatedRemovedBytes)))")
+            }
+            return 0
+
+        case .bench(let opts):
+            let coordinator = try SlotCoordinator.loadDefault(env: env, home: home)
+            let effectiveCwd = resolveDir(opts.fromDir, against: cwd)
+            let report = try await BenchmarkRunner.run(
+                coordinator: coordinator,
+                cwd: effectiveCwd,
+                xcodebuildArgs: opts.xcodebuildArgs,
+                noYield: opts.noYield,
+                fastAgent: opts.fastAgent,
+                forceCache: opts.forceCache,
+                noCache: opts.noCache,
+                keepTemp: opts.keepTemp,
+                rawEnv: env,
+                onStatus: { msg in
+                    if !opts.quiet { writeStderrLine("[xclane] \(msg)") }
+                }
+            )
+            if opts.json {
+                let sCold = report.speedupOverPlainCold.map { String(format: "%.2fx", $0) } ?? "-"
+                writeStdoutLine(
+                    SuccessEnvelope(
+                        ok: report.ok,
+                        data: report,
+                        summary: "Benchmark complete (warm speedup vs plain cold: \(sCold))"
+                    ).jsonString()
+                )
+            } else {
+                writeStdoutLine("Benchmark (\(report.worktree)):")
+                for c in report.cases {
+                    let laneLabel = c.lane.map { "lane \($0)" } ?? "plain"
+                    writeStdoutLine("  \(c.name.padding(toLength: 14, withPad: " ", startingAt: 0)) \(String(format: "%7.2fs", c.durationSeconds))  exit=\(c.exitCode)  \(laneLabel)  swift=\(c.compiledSwiftFiles)")
+                }
+                if let s = report.speedupOverPlainCold {
+                    writeStdoutLine(String(format: "Speedup vs plain cold: %.2fx", s))
+                }
+                if let sNoop = report.speedupNoop {
+                    writeStdoutLine(String(format: "No-op ratio (plain/xclane): %.2fx", sNoop))
+                }
+                if let td = report.tempDir {
+                    writeStdoutLine("Kept temp DerivedData: \(td)")
+                }
+            }
+            return report.ok ? 0 : 1
 
         case .sim(let sub):
             let coordinator = try SlotCoordinator.loadDefault(env: env, home: home)
@@ -1413,7 +1535,8 @@ struct XCLaneCLI {
             }
             stateDesc = parts.isEmpty ? "warm" : "warm (\(parts.joined(separator: ", ")))"
         }
-        let sizeStr = slot.sizeBytes.map { " (\($0 / (1024 * 1024)) MB)" } ?? ""
+        let laneCacheDesc = slot.compilationCacheBytes.map { ", cache=\($0 / (1024 * 1024)) MB" } ?? ""
+        let sizeStr = slot.sizeBytes.map { " (\($0 / (1024 * 1024)) MB\(laneCacheDesc))" } ?? ""
         let sourceStr: String
         if let src = slot.source, !src.isEmpty {
             sourceStr = src + (slot.sourceMissing ? " (source missing)" : "")

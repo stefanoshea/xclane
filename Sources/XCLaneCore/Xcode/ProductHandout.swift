@@ -71,7 +71,8 @@ public enum ProductHandout {
     @discardableResult
     public static func cloneProducts(
         derivedData: String,
-        destination: String
+        destination: String,
+        skipDSYMs: Bool = false
     ) throws(XCLaneError) -> [String] {
         try checkProductsDestination(destination)
 
@@ -102,14 +103,15 @@ public enum ProductHandout {
             return []
         }
 
-        return try mergeProducts(from: sourceProducts, to: destination)
+        return try mergeProducts(from: sourceProducts, to: destination, skipDSYMs: skipDSYMs)
     }
 
     @discardableResult
     public static func mergeProducts(
         from sourceDir: String,
         to destDir: String,
-        skipPaths: Set<String> = []
+        skipPaths: Set<String> = [],
+        skipDSYMs: Bool = false
     ) throws(XCLaneError) -> [String] {
         let fm = FileManager.default
         do {
@@ -128,6 +130,7 @@ public enum ProductHandout {
             to: destDir,
             relativePrefix: "",
             skipPaths: skipPaths,
+            skipDSYMs: skipDSYMs,
             written: &written
         )
         return written
@@ -174,7 +177,10 @@ public enum ProductHandout {
 
             if fm.fileExists(atPath: cachedDsym) {
                 try? fm.removeItem(atPath: targetDsym)
-                _ = try? cloneItem(from: cachedDsym, to: targetDsym)
+                if (try? cloneItem(from: cachedDsym, to: targetDsym)) != nil {
+                    // Refresh cached dSYM mtime on hit so dsymCacheLimitMB evicts strictly by LRU.
+                    try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: cachedDsym)
+                }
             } else {
                 try? fm.removeItem(atPath: targetDsym)
                 if let result = try? ProcessRunner.runSync(
@@ -240,6 +246,7 @@ public enum ProductHandout {
         to dstDir: String,
         relativePrefix: String,
         skipPaths: Set<String>,
+        skipDSYMs: Bool,
         written: inout [String]
     ) throws(XCLaneError) {
         let fm = FileManager.default
@@ -256,6 +263,7 @@ public enum ProductHandout {
 
         for name in items {
             if name == WorktreeMirror.productsMarker { continue }
+            if skipDSYMs && name.hasSuffix(".dSYM") { continue }
             let relPath = relativePrefix.isEmpty ? name : "\(relativePrefix)/\(name)"
             if skipPaths.contains(name) || skipPaths.contains(relPath) {
                 continue
@@ -280,7 +288,7 @@ public enum ProductHandout {
                 written.append(dstPath)
             } else {
                 if !fm.fileExists(atPath: dstPath) {
-                    if Darwin.clonefile(srcPath, dstPath, 0) == 0 {
+                    if !skipDSYMs && Darwin.clonefile(srcPath, dstPath, 0) == 0 {
                         written.append(dstPath)
                         continue
                     }
@@ -299,6 +307,7 @@ public enum ProductHandout {
                     to: dstPath,
                     relativePrefix: relPath,
                     skipPaths: skipPaths,
+                    skipDSYMs: skipDSYMs,
                     written: &written
                 )
             }

@@ -136,6 +136,12 @@ enum MCPMarkdownFormatter {
 
         let guiReasons = r.gui.reasons.isEmpty ? "" : " (\(r.gui.reasons.joined(separator: ", ")))"
         lines.append("- **Xcode GUI:** \(r.gui.busy ? "🟡 busy" : "🟢 idle")\(guiReasons)")
+        if let disk = r.diskSpace {
+            lines.append("- **Disk Free:** \(Housekeeping.formatByteSize(disk.availableBytes)) (\(String(format: "%.1f%%", disk.freePercent)) of \(Housekeeping.formatByteSize(disk.totalBytes)))")
+        }
+        for warning in r.warnings {
+            lines.append("- ⚠️ **Warning:** \(warning)")
+        }
 
         if let repo = r.repoWorktree {
             lines.append("- **Worktree:** `\(repo)`")
@@ -158,9 +164,24 @@ enum MCPMarkdownFormatter {
 
         if let st = r.storage {
             lines.append("\n#### Storage")
-            lines.append(
-                "Total: **\(Housekeeping.formatByteSize(st.totalPhysicalBytes))** · Lanes: \(Housekeeping.formatByteSize(st.slotsPhysicalBytes)) · Cache: \(Housekeeping.formatByteSize(st.cachePhysicalBytes)) · Shared SDK: \(Housekeeping.formatByteSize(st.sharedSDKCachePhysicalBytes)) · Logs: \(Housekeeping.formatByteSize(st.logsPhysicalBytes)) · Simulators: \(Housekeeping.formatByteSize(st.simulatorsPhysicalBytes))"
-            )
+            var parts = [
+                "Total (deduplicated): **\(Housekeeping.formatByteSize(st.totalPhysicalBytes))**",
+                "Lanes: \(Housekeeping.formatByteSize(st.slotsPhysicalBytes))",
+            ]
+            if st.laneCompilationCachePhysicalBytes > 0 {
+                parts.append("Lane Xcode Cache: \(Housekeeping.formatByteSize(st.laneCompilationCachePhysicalBytes))")
+            }
+            parts.append(contentsOf: [
+                "Cache: \(Housekeeping.formatByteSize(st.cachePhysicalBytes))",
+                "dSYM: \(Housekeeping.formatByteSize(st.dsymCachePhysicalBytes))",
+                "Shared SDK: \(Housekeeping.formatByteSize(st.sharedSDKCachePhysicalBytes))",
+                "Logs: \(Housekeeping.formatByteSize(st.logsPhysicalBytes))",
+                "Simulators: \(Housekeeping.formatByteSize(st.simulatorsPhysicalBytes))",
+            ])
+            if st.sharedCloneSavingsBytes > 0 {
+                parts.append("Apparent: \(Housekeeping.formatByteSize(st.totalApparentBytes)) (APFS clones save \(Housekeeping.formatByteSize(st.sharedCloneSavingsBytes)))")
+            }
+            lines.append(parts.joined(separator: " · "))
         }
 
         return lines.joined(separator: "\n")
@@ -202,16 +223,55 @@ enum MCPMarkdownFormatter {
     static func formatHousekeeping(_ report: HousekeepingReport, summary: String) -> String {
         var lines: [String] = [
             "### 🧹 \(summary)",
-            "- **Compilation Cache:** \(Housekeeping.formatByteSize(report.compilationCacheBytesBefore)) → \(Housekeeping.formatByteSize(report.compilationCacheBytesAfter))",
-            "- **Pruned DerivedData Lanes:** \(report.prunedDerivedDataSlots.count)",
-            "- **Pruned Simulators:** \(report.prunedSimulators.count)",
-            "- **Pruned Cache Items:** \(report.prunedCacheItems)",
-            "- **Rotated Logs:** \(report.rotatedLogs)",
+            "- **Shared Compilation Cache:** \(Housekeeping.formatByteSize(report.compilationCacheBytesBefore)) → \(Housekeeping.formatByteSize(report.compilationCacheBytesAfter))",
         ]
+        if report.laneCompilationCacheBytesBefore > 0 || report.laneCompilationCacheBytesAfter > 0 {
+            lines.append("- **Lane Xcode Compilation Cache:** \(Housekeeping.formatByteSize(report.laneCompilationCacheBytesBefore)) → \(Housekeeping.formatByteSize(report.laneCompilationCacheBytesAfter))")
+        }
+        lines.append(contentsOf: [
+            "- **Pruned DerivedData Lanes:** \(report.prunedDerivedDataSlots.count)",
+            "- **Pruned Simulators:** \(report.prunedSimulators.count) (orphan locks removed: \(report.prunedSimulatorLocks))",
+            "- **Pruned Cache Items:** \(report.prunedCacheItems) (dSYMs: \(report.prunedDSYMCount), \(Housekeeping.formatByteSize(report.reclaimedDSYMBytes)))",
+            "- **Rotated Logs:** \(report.rotatedLogs)",
+        ])
         if report.prunedXCBuildDataCount > 0 {
             lines.append(
                 "- **Pruned XCBuildData:** \(report.prunedXCBuildDataCount) (\(Housekeeping.formatByteSize(report.reclaimedXCBuildDataBytes)) reclaimed)"
             )
+        }
+        if !report.prunedProductDirs.isEmpty {
+            lines.append(
+                "- **Pruned Stale Product Dirs:** \(report.prunedProductDirs.count) (\(Housekeeping.formatByteSize(report.reclaimedProductDirBytes)) reclaimed)"
+            )
+        }
+        if !report.evictedStorageLimitSlots.isEmpty {
+            lines.append(
+                "- **Storage-Limit Evictions:** \(report.evictedStorageLimitSlots.joined(separator: ", ")) (\(Housekeeping.formatByteSize(report.reclaimedStorageLimitBytes)) reclaimed)"
+            )
+        }
+        if !report.keptItems.isEmpty {
+            lines.append("\n#### Kept")
+            for item in report.keptItems {
+                lines.append("- **\(item.label)** (\(Housekeeping.formatByteSize(item.bytes))): \(item.reason)")
+            }
+        }
+        if let warn = report.diskSpace?.lowDiskWarning {
+            lines.append("\n> ⚠️ **Warning:** \(warn)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    static func formatCleanReport(_ report: CleanReport, summary: String) -> String {
+        var lines: [String] = [
+            "### 🧹 \(summary)",
+            "- **Scope:** `\(report.scope)`",
+            "- **Removed Lanes:** \(report.removedLanes)",
+            "- **Removed Simulators:** \(report.removedSimulators.count)",
+            "- **Removed Caches:** \(report.removedCaches.isEmpty ? "none" : report.removedCaches.map { "`\($0)`" }.joined(separator: ", "))",
+            "- **Measured Freed Space:** \(Housekeeping.formatByteSize(report.measuredFreedBytes)) (estimated: \(Housekeeping.formatByteSize(report.estimatedRemovedBytes)))",
+        ]
+        if !report.removedRepos.isEmpty {
+            lines.append("- **Repos:** \(report.removedRepos.map { "`\($0)`" }.joined(separator: ", "))")
         }
         return lines.joined(separator: "\n")
     }

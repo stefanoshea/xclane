@@ -148,6 +148,12 @@ public enum XCLaneLayout {
         URL(fileURLWithPath: root).appendingPathComponent("simulators").path
     }
 
+    public static func coreSimulatorDevicesDir(home: String = effectiveHome()) -> String {
+        URL(fileURLWithPath: home)
+            .appendingPathComponent("Library/Developer/CoreSimulator/Devices")
+            .path
+    }
+
     public static func sharedSDKCachesDir(root: String) -> String {
         URL(fileURLWithPath: root).appendingPathComponent("shared-sdk").path
     }

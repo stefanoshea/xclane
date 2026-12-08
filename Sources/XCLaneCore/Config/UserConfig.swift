@@ -11,7 +11,7 @@ public struct SimPoolConfig: Codable, Sendable, Equatable {
         autoLease: Bool = true,
         maxClones: Int = 3,
         defaultDeviceName: String? = nil,
-        idleDays: Int = 7,
+        idleDays: Int = 3,
         slimClones: Bool = false
     ) {
         self.autoLease = autoLease
@@ -30,7 +30,7 @@ public struct SimPoolConfig: Codable, Sendable, Equatable {
         self.autoLease = try c.decodeIfPresent(Bool.self, forKey: .autoLease) ?? true
         self.maxClones = try c.decodeIfPresent(Int.self, forKey: .maxClones) ?? 3
         self.defaultDeviceName = try c.decodeIfPresent(String.self, forKey: .defaultDeviceName)
-        self.idleDays = try c.decodeIfPresent(Int.self, forKey: .idleDays) ?? 7
+        self.idleDays = try c.decodeIfPresent(Int.self, forKey: .idleDays) ?? 3
         self.slimClones = try c.decodeIfPresent(Bool.self, forKey: .slimClones) ?? false
     }
 }
@@ -74,6 +74,12 @@ public struct UserConfig: Codable, Sendable, Equatable {
     public var externalGuiLocks: [String]
     public var enableCompilationCache: Bool
     public var compilationCacheLimitMB: Int
+    public var dsymCacheLimitMB: Int
+    public var includeSimulatorDSYMs: Bool
+    public var maxStorageGB: Int?
+    public var lowDiskWarningGB: Int
+    public var lowDiskWarningPercent: Int
+    public var productDirIdleDays: Int
     public var sharePackageCache: Bool
     public var disableIndexStore: Bool
     public var shareSDKCaches: Bool
@@ -95,6 +101,12 @@ public struct UserConfig: Codable, Sendable, Equatable {
         externalGuiLocks: [String] = [],
         enableCompilationCache: Bool = false,
         compilationCacheLimitMB: Int = 10_240,
+        dsymCacheLimitMB: Int = 5_120,
+        includeSimulatorDSYMs: Bool = false,
+        maxStorageGB: Int? = nil,
+        lowDiskWarningGB: Int = 30,
+        lowDiskWarningPercent: Int = 10,
+        productDirIdleDays: Int = 7,
         sharePackageCache: Bool = true,
         disableIndexStore: Bool = true,
         shareSDKCaches: Bool = true,
@@ -115,6 +127,12 @@ public struct UserConfig: Codable, Sendable, Equatable {
         self.externalGuiLocks = externalGuiLocks
         self.enableCompilationCache = enableCompilationCache
         self.compilationCacheLimitMB = compilationCacheLimitMB
+        self.dsymCacheLimitMB = dsymCacheLimitMB
+        self.includeSimulatorDSYMs = includeSimulatorDSYMs
+        self.maxStorageGB = maxStorageGB
+        self.lowDiskWarningGB = lowDiskWarningGB
+        self.lowDiskWarningPercent = lowDiskWarningPercent
+        self.productDirIdleDays = productDirIdleDays
         self.sharePackageCache = sharePackageCache
         self.disableIndexStore = disableIndexStore
         self.shareSDKCaches = shareSDKCaches
@@ -137,6 +155,12 @@ public struct UserConfig: Codable, Sendable, Equatable {
         case externalGuiLocks
         case enableCompilationCache
         case compilationCacheLimitMB
+        case dsymCacheLimitMB
+        case includeSimulatorDSYMs
+        case maxStorageGB
+        case lowDiskWarningGB
+        case lowDiskWarningPercent
+        case productDirIdleDays
         case sharePackageCache
         case disableIndexStore
         case shareSDKCaches
@@ -171,6 +195,12 @@ public struct UserConfig: Codable, Sendable, Equatable {
         self.externalGuiLocks = try c.decodeIfPresent([String].self, forKey: .externalGuiLocks) ?? []
         self.enableCompilationCache = try c.decodeIfPresent(Bool.self, forKey: .enableCompilationCache) ?? false
         self.compilationCacheLimitMB = try c.decodeIfPresent(Int.self, forKey: .compilationCacheLimitMB) ?? 10_240
+        self.dsymCacheLimitMB = try c.decodeIfPresent(Int.self, forKey: .dsymCacheLimitMB) ?? 5_120
+        self.includeSimulatorDSYMs = try c.decodeIfPresent(Bool.self, forKey: .includeSimulatorDSYMs) ?? false
+        self.maxStorageGB = try c.decodeIfPresent(Int.self, forKey: .maxStorageGB)
+        self.lowDiskWarningGB = try c.decodeIfPresent(Int.self, forKey: .lowDiskWarningGB) ?? 30
+        self.lowDiskWarningPercent = try c.decodeIfPresent(Int.self, forKey: .lowDiskWarningPercent) ?? 10
+        self.productDirIdleDays = try c.decodeIfPresent(Int.self, forKey: .productDirIdleDays) ?? 7
         self.sharePackageCache = try c.decodeIfPresent(Bool.self, forKey: .sharePackageCache) ?? true
         self.disableIndexStore = try c.decodeIfPresent(Bool.self, forKey: .disableIndexStore) ?? true
         self.shareSDKCaches = try c.decodeIfPresent(Bool.self, forKey: .shareSDKCaches) ?? true
@@ -241,6 +271,21 @@ public struct UserConfig: Codable, Sendable, Equatable {
         }
         if compilationCacheLimitMB < 0 {
             throw XCLaneError(.stateInvalid, "\(path): compilationCacheLimitMB must be >= 0", details: ["path": path])
+        }
+        if dsymCacheLimitMB < 0 {
+            throw XCLaneError(.stateInvalid, "\(path): dsymCacheLimitMB must be >= 0", details: ["path": path])
+        }
+        if let maxStorageGB, maxStorageGB < 0 {
+            throw XCLaneError(.stateInvalid, "\(path): maxStorageGB must be >= 0", details: ["path": path])
+        }
+        if lowDiskWarningGB < 0 {
+            throw XCLaneError(.stateInvalid, "\(path): lowDiskWarningGB must be >= 0", details: ["path": path])
+        }
+        if !(0...100).contains(lowDiskWarningPercent) {
+            throw XCLaneError(.stateInvalid, "\(path): lowDiskWarningPercent must be between 0 and 100", details: ["path": path])
+        }
+        if productDirIdleDays < 0 {
+            throw XCLaneError(.stateInvalid, "\(path): productDirIdleDays must be >= 0", details: ["path": path])
         }
         if slotIdleDays < 0 {
             throw XCLaneError(.stateInvalid, "\(path): laneIdleDays must be >= 0", details: ["path": path])

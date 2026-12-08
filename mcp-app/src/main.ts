@@ -51,7 +51,7 @@ const state: AppState = {
   busyAction: false,
 };
 
-const app = new App({ name: 'XCLane', version: '0.7.0' });
+const app = new App({ name: 'XCLane', version: '0.8.0' });
 const ToggleAuxPaneSchema = z.object({ isError: z.boolean().optional() }).passthrough();
 
 let runningPollTimer: number | null = null;

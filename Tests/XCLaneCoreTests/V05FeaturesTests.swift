@@ -510,7 +510,7 @@ struct V05FeaturesTests {
         let initResp = try #require(await server.handleLine(initReq))
         let initVal = try JSONDecoder().decode(JSONValue.self, from: Data(initResp.utf8)).objectValue
         let serverVersion = initVal?["result"]?.objectValue?["serverInfo"]?.objectValue?["version"]?.stringValue
-        #expect(serverVersion == "0.7.0")
+        #expect(serverVersion == "0.8.0")
 
         let listReq = #"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#
         let listResp = try #require(await server.handleLine(listReq))
